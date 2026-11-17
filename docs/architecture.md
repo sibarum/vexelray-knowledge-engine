@@ -313,6 +313,12 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 - **Vector indexes:** their own files (HNSW layers, quantised blocks) with a per-index log position, rebuilt or
   caught up from the log after a crash.
 - **Page and file format:** versioned from the first release; every file carries a format version and checksum.
+- **Record encoding:** log records and segment metadata are candidates for intrabuf, sharing schemas with the wire
+  where they describe the same thing (a row change is the same record in the log, in replication and in a
+  changefeed). Intrabuf's default promise is only that the same build reads what it wrote, so every on-disk schema
+  must declare an explicit compatibility mode: a new build must read files and logs written by older ones.
+  Row payloads themselves stay in the engine's own column layout, since table schemas are user-defined at runtime,
+  not compile-time records.
 
 ---
 
@@ -406,9 +412,15 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
 | **Server** | One process, clients connect over the network. |
 | **Cluster** | Gateways, shard replicas and index nodes. Any node can play several roles. |
 
-- **Wire protocol:** typed, reflection-free messages. [elektro-Q](../../atchung/elektroq/README.md) is the leading
-  candidate, as it already provides compile-time codecs, pluggable transports (in-VM, TCP, UDP) and proven
-  native-image builds.
+- **Wire protocol:** typed, reflection-free messages over [elektro-Q](../../atchung/elektroq/README.md), the leading
+  candidate. It provides pluggable transports (in-VM, TCP, UDP), request/reply correlation and proven native-image
+  builds. Since envelope v2 its frame header is an [intrabuf](../../intrabuf/README.md) record, and message payloads
+  can be intrabuf `@IntrabufMessage` records.
+- **Message schemas:** every protocol message is an intrabuf record with a declared compatibility mode, normally
+  `BACKWARD` or `FULL`. A cluster in the middle of a rolling upgrade then has nodes on adjacent builds that still
+  understand each other, and a peer whose schema it cannot read (another major version, or a schema changed without
+  a version bump, caught by the fingerprint) is refused before decoding instead of misread. The engine's protocol
+  version policy (which build pairs must interoperate) is set on top of this.
 - **Client API:** a native Java client (sessions, transactions, commit futures, changefeed streams) for both embedded
   and remote use.
 - **Compatibility:** JDBC driver and/or the Postgres wire protocol, for existing tools. Later; see §17.
@@ -482,6 +494,8 @@ Distribution (M8+) is designed in throughout but switched on afterwards.
 6. **Vector API under native-image.** Verify support; decide whether SIMD is in the MVP.
 7. **Shard split and rebalancing policy** (automatic by size and load, or manual).
 8. **Untrusted clients and streaming.** May untrusted clients use streamed micro-commits, and with what limits?
+9. **Intrabuf on disk.** Use intrabuf for log and segment records (§9), or a hand-written format there and intrabuf
+   only on the wire? Depends on how its compatibility modes hold up over many releases of stored data.
 
 ---
 
