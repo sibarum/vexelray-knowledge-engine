@@ -1,0 +1,309 @@
+# Slice 1: the single-node core
+
+Status: **ready to start** (2026-11-17). This is the first slice of [architecture.md](../architecture.md), turned into
+work: what is built, the decisions taken for it, the order to build it in, and how each step is shown to be done.
+
+The slice is the engine's foundation: typed tables in an MVCC row store with a write-ahead log, hybrid-timestamp
+transactions with the full conflict model, and secondary indexes maintained inside the writing transaction. It is
+architecture.md's M0, M1 and M2, on one node with no network.
+
+It deliberately does **not** wait for `vexelray-runtime`. The engine's logic is plain libraries that own no threads
+(§3), so the runtime can host them as daemons later (architecture.md §11.0) without rewriting them.
+
+---
+
+## 1. Done when
+
+All of these are green, checked by tests, not by eye:
+
+1. **The bar.** `mvn verify` on `develop` passes, including the architecture guards (§9), each shown red on a
+   planted violation when it was written.
+2. **Native.** `mvn -Pnative verify` builds `knowledge-acceptance` with **empty** reachability config, and its
+   workload passes as a native binary.
+3. **Crash safety.** The randomized crash suite (§8.2) passes thousands of seeded runs: every acknowledged commit
+   survives, no partial commit is ever visible, and recovered state is a prefix of commit order. The native binary
+   also survives being killed mid-workload (`Process.destroyForcibly`) and verifies on restart.
+4. **Isolation.** The anomaly suite (§8.3) shows no lost updates and no inconsistent snapshots under `SNAPSHOT`, and
+   demonstrates (as a passing test that documents it) that write skew is possible under `SNAPSHOT`.
+5. **The conflict model.** Each ranking tier, the deadline rule, the timestamp cache, trusted-clock windows and
+   idempotent retries have deterministic tests (§8.1).
+
+---
+
+## 2. Scope
+
+**In:**
+
+- Tables with typed columns, primary keys, `NOT NULL`, and unique and non-unique secondary indexes.
+- Types: `bool`, `int4`, `int8`, `float8`, `text`, `bytes`, `uuid`, `timestamp` (UTC microseconds).
+- The catalog as system tables (everything is a row, architecture.md §1). DDL: create table (with its indexes), drop
+  table, add a nullable column.
+- Point reads, primary-key range scans and index scans, at a snapshot.
+- Transactions: `SNAPSHOT` (default) and `READ COMMITTED`; read-set recording for `SERIALIZABLE` later.
+- The commit pipeline: validation, ranking (architecture.md §6.4), group commit, durable or asynchronous
+  acknowledgement, the deadline X, idempotency keys, trusted and untrusted timestamps, the timestamp cache.
+- Storage: write-ahead log, memtable, immutable segment files, manifest, flush, merge with version GC, recovery.
+- A programmatic Java API (§6). No query language yet.
+
+**Out, and where it goes:**
+
+| Not in slice 1 | Where |
+|---|---|
+| SQL | Slice 2 (architecture.md M3) |
+| Foreign keys and check constraints | Slice 2. FK checks race with deletes under MVCC and want the read-set machinery exercised first. |
+| Online `CREATE INDEX` on a populated table | Slice 2. It is the same catch-up-from-the-log pattern remote indexes need (architecture.md §11.3). |
+| `SERIALIZABLE` validation, `READ UNCOMMITTED` | Later. Read sets are recorded from the start. |
+| Priority transactions, streamed micro-commits, changefeeds | With the server slice: they need privileges and a wire. |
+| `decimal`, `json`, arrays, `vector` | Later slices. The row format reserves type tags for them. |
+| Graph, vectors, auth, wire, replication, sharding | Later slices. |
+| `vexelray-runtime` daemons | When the runtime reaches R3 to R5 (its `docs/plans/clean-slate.md` §4.1, R6). |
+
+---
+
+## 3. Rules that hold for the whole slice
+
+- **Libraries own no threads.** No module outside `knowledge-testkit` constructs a `Thread`, an executor or a timer.
+  Work that runs over time (the commit sequencer, the flusher, the compactor) is an object with a step method that
+  something else calls. In tests the testkit's `LocalDriver` calls them on plain threads; later each becomes a
+  `@Daemon`. Reads are safe from any thread.
+- **No reflection, no runtime discovery.** No `java.lang.reflect`, `Class.forName`, `ServiceLoader`, proxies or
+  serialization frameworks. Codecs are hand-written. Guarded by constant pool (§9).
+- **Everything that touches the outside is an interface:** the file system (`FileIO`), physical time (`PhysicalClock`)
+  and randomness (`Entropy`). That is what makes the crash and anomaly suites deterministic and seeded.
+- **Every file format is versioned and checksummed** from the first byte written.
+
+---
+
+## 4. Decisions taken for this slice
+
+These settle architecture.md's open questions where the slice needs an answer. Each is a default that is easy to
+revisit, and the doc says so where it matters.
+
+| Question | Decision for slice 1 |
+|---|---|
+| Committed wins, or a tentative window? (arch. Q1) | **Committed always wins.** No tentative window. |
+| X, R, `max_offset` (arch. Q2) | **X = 10 s, R = 5 min (hard cap 1 h), `max_offset` = 500 ms.** Per engine, configurable. Per-role or per-session X is later. |
+| Intrabuf on disk? (arch. Q9) | **Not yet.** Log and segment formats are hand-written, versioned binary. Revisit when the wire uses intrabuf and its compatibility modes have a track record. |
+| Idempotency window | **10 min**, configurable. Keys are logged, so deduplication survives a restart within the window. |
+| Snapshot in the future | A read at a snapshot above the node's HLC waits until the clock passes it (bounded by `max_offset`), so a future snapshot never sees a past that later changes. |
+
+---
+
+## 5. Modules
+
+Maven, groupId `dev.vexelray.knowledge`, Java 25, packages `dev.vexelray.knowledge.<module>`. Dependencies point
+downward only.
+
+| Module | Contents | Depends on |
+|---|---|---|
+| `knowledge-api` | Value types, column types, table and index definitions, the public interfaces of §6 (`Engine`, `Txn`, `Outcome`), error types | JDK only |
+| `knowledge-encoding` | Order-preserving key encoding, row codec, varints, CRC32C framing | `-api` |
+| `knowledge-time` | `Hlc`, `Timestamp`, `PhysicalClock`, `TimestampCache` | `-api` |
+| `knowledge-storage` | `FileIO`, log writer and reader, memtable, segment writer and reader, manifest, merge iterator, flusher and compactor (step-driven), recovery | `-encoding`, `-time` |
+| `knowledge-index` | The index SPI (architecture.md §10) and the B-tree secondary index over the version store | `-storage` |
+| `knowledge-txn` | Catalog, transactions, read path, write buffer, the commit sequencer (validation, ranking, group commit), idempotency table, deadline | `-index` |
+| `knowledge-shard` | One shard assembled: `ShardEngine` implementing `Engine`, wiring storage, indexes and txn. What a shard-replica runtime's daemons will host later. | `-txn` |
+| `knowledge-testkit` | `LocalDriver` (plain threads stepping the shard), `FaultyFileIO`, `ManualClock`, the history recorder and checkers | `-shard` (test-scope users only) |
+| `knowledge-acceptance` | The native workload binary and the kill test | `-shard`, `-testkit` |
+| `knowledge-architecture` | Guards (§9), test scope only | everything |
+
+`knowledge-api` stays JDK-only so the later runtime and client modules can take it without the storage engine.
+
+---
+
+## 6. The API (indicative)
+
+```java
+Engine engine = ShardEngine.open(ShardConfig.at(dir), driver);
+
+engine.ddl(Ddl.createTable("person")
+        .column("id", ColumnType.INT8).notNull()
+        .column("name", ColumnType.TEXT).notNull()
+        .column("email", ColumnType.TEXT)
+        .primaryKey("id")
+        .uniqueIndex("person_email", "email"));
+
+try (Txn t = engine.begin(TxnOptions.snapshot())) {          // snapshot = now, server-assigned
+    t.insert("person", Row.of(1L, "Ada", "ada@example.org"));
+    Outcome o = t.commit(CommitOptions.sync().idempotencyKey(key)); // blocks until durable
+}
+
+try (Txn t = engine.begin(TxnOptions.snapshot())) {
+    Optional<Row> ada = t.get("person", Key.of(1L));
+    try (Cursor c = t.scanIndex("person_email", KeyRange.prefix("ada"))) { ... }
+    CompletableFuture<Outcome> f = t.commitAsync(CommitOptions.async());
+}
+```
+
+- `Outcome` is `Committed(commitTs)`, `Conflict(rows, winner)`, `DeadlineExceeded`, `ConstraintViolated(...)` or
+  `Duplicate(original)`. A failure is always reported, never silent.
+- `TxnOptions` carries isolation, an optional trusted client timestamp and the caller's trust, which the server and
+  auth slices will later fill from the session.
+
+---
+
+## 7. Design, by component
+
+### 7.1 Keys and rows (`knowledge-encoding`)
+
+- **Order-preserving keys:** each column encodes to bytes whose unsigned lexicographic order equals the value order.
+  A type tag per column, nulls first, integers big-endian with the sign bit flipped, floats with the standard
+  sign-and-invert transform, text and bytes with `0x00` escaped as `0x00 0xFF` and terminated by `0x00 0x01`.
+- **Version keys:** `tableId | encodedKey | ~commitTs`. The inverted timestamp sorts newest first, so "newest version
+  at or below S" is one seek.
+- **Index keys:** `indexId | encodedIndexColumns | encodedPrimaryKey | ~commitTs`, versioned exactly like rows, with
+  tombstones when an update moves an entry. Index reads at S are exact, with no recheck against the row.
+- **Row codec:** format byte, column count, null bitmap, fixed-width columns, then variable-width columns behind an
+  offset table. Column count in the row is what makes adding a nullable column free for existing rows.
+
+### 7.2 Time (`knowledge-time`)
+
+- `Timestamp` is wall microseconds plus a logical counter, totally ordered, 12 bytes encoded.
+- `Hlc` follows the standard hybrid-logical-clock rules over a `PhysicalClock`, and refuses (stops issuing) if an
+  observed timestamp is ahead by more than `max_offset`.
+- `TimestampCache`: highest read timestamp per key and per scanned range, bounded, with a low-water mark that
+  rises as entries are evicted. A commit writing a key gets a timestamp above the cache's value for it.
+
+### 7.3 Storage (`knowledge-storage`)
+
+- **`FileIO`** abstracts open, append, positional read, `force`, atomic rename, list and delete. The real one uses
+  `FileChannel`; `FaultyFileIO` loses unforced bytes and can tear the last write at a simulated crash.
+- **Log:** segment files of bounded size. Each record is `length (varint) | CRC32C | type | payload`. A commit
+  record holds the transaction id, commit timestamp, idempotency key and write set (table or index id, key bytes,
+  row bytes or tombstone). DDL commits are ordinary writes to the system tables. Recovery reads forward and stops at
+  the first bad checksum or short record, which is a torn tail and is truncated.
+- **Memtable:** a concurrent skip list keyed by version key. One writer (the sequencer), any number of readers.
+- **Segments:** immutable sorted files of blocks with a block index and footer (format version, checksum). Bloom
+  filters are later.
+- **Manifest:** the live segments and the log position they cover, replaced by write-temp, force, atomic rename.
+- **Flush:** a full memtable becomes immutable, a new one takes writes, the flusher writes a segment and the
+  manifest, and log segments wholly covered are deleted.
+- **Merge and GC:** the compactor merges segments (size-tiered to start). For each key it keeps every version above
+  the GC horizon and the newest version at or below it, and drops tombstones that hide nothing older.
+  **Horizon** = min(oldest open snapshot, now − R). Write transactions cannot hold it back past X.
+- **Read path:** a merge iterator over the active memtable, frozen memtables and segments, newest first.
+
+### 7.4 Catalog (`knowledge-txn`)
+
+System tables `$table`, `$column` and `$index` hold the schema as rows, with ids allocated from a `$sequence` row.
+The schema at snapshot S is read like any data, and a versioned cache avoids decoding it per statement. Dropping a
+table writes a catalog tombstone; its data is removed by a later compaction.
+
+### 7.5 Transactions and the sequencer (`knowledge-txn`)
+
+- **Begin:** the snapshot is the HLC's now, or a trusted client's timestamp if it falls in `[now − X, now +
+  max_offset]`, else the transaction is refused. A future snapshot waits (§4).
+- **Reads** go through the timestamp cache and are recorded in the read set (keys and ranges).
+- **Writes** are buffered in the transaction, with read-your-own-writes inside it. Constraint checks that need
+  only the transaction's own data (`NOT NULL`, types) run at write time.
+- **Commit** hands the write set to the **sequencer**, the shard's single writer. Each step it takes a batch of
+  pending commits and:
+  1. refuses those past their deadline (`snapshot + X`) or already seen by idempotency key (answering with the
+     original outcome);
+  2. sorts the rest by rank (architecture.md §6.4: priority, newer snapshot, earlier commit timestamp, trusted over
+     untrusted, transaction id);
+  3. validates in rank order: a write conflicts with any version committed after the transaction's snapshot,
+     including those accepted earlier in this batch, and unique-index constraints are checked at the same time;
+  4. assigns each accepted commit a timestamp above the HLC, the client's timestamp if trusted, and the timestamp
+     cache for every key it writes;
+  5. appends all accepted commits to the log and forces once (group commit), then applies them to the memtable
+     and indexes, then completes their futures.
+- **Sync and async** differ only in whether the caller waits. Both outcomes arrive after the force, so an
+  acknowledged commit is always durable. A config switch to skip `force` exists for tests only.
+- **`READ COMMITTED`** takes a fresh snapshot per statement; write conflicts are still detected.
+
+### 7.6 Indexes (`knowledge-index`)
+
+The SPI from architecture.md §10 (`apply`, `scan`, `cost`, `watermark`, `rebuild`), with one implementation in this
+slice: the B-tree secondary index, stored as versioned entries in the same version store (§7.1). It is local: the
+sequencer applies it inside the commit. Registration is explicit code in `ShardEngine`. It becomes `All<IndexPlugin>`
+from starters when the runtime arrives.
+
+---
+
+## 8. Tests
+
+### 8.1 Deterministic unit tests
+
+- Key encoding: property tests over random values that encoded order equals value order, for every type and for
+  composite keys.
+- Row codec round trips, including rows written before a column was added.
+- HLC monotonicity and `max_offset` refusal under `ManualClock`.
+- Log: round trip, torn tail truncation, a corrupted middle record detected.
+- Segments, manifest replacement, the merge iterator, GC keeping exactly the right versions around a horizon.
+- The sequencer: each ranking tier decides a batch as specified; committed always wins; deadline refusal;
+  idempotent retry returns the original outcome, including after a restart; trusted timestamps inside and outside
+  the window; a write below a served read is pushed above it.
+
+### 8.2 Crash suite
+
+Seeded runs of a mixed workload on `FaultyFileIO`, crashing at a random write or force, then recovering and
+checking: every commit whose future completed is present; no commit is partly present; the recovered state equals
+the state after some prefix of the commit order. Runs in CI with a fixed seed set and locally with random seeds.
+
+### 8.3 Anomaly suite
+
+Concurrent workloads on `LocalDriver`, with every operation recorded in a history and checked afterwards:
+
+- **Lost update:** concurrent increments; the final value equals the number of committed increments.
+- **Bank transfers:** the total never changes in any snapshot read.
+- **Snapshot consistency:** every read in a transaction sees exactly the versions committed at or below its snapshot.
+- **Write skew:** the two-doctors case commits both under `SNAPSHOT`, asserted, as the documented limit of the level.
+
+### 8.4 Native and real crash
+
+`knowledge-acceptance` runs a workload (create tables, write, read back, restart, verify) as a JVM program and as a
+native binary. A JVM test starts the native binary, kills it mid-workload with `destroyForcibly`, restarts it, and
+checks the same invariants as §8.2.
+
+---
+
+## 9. Architecture guards (`knowledge-architecture`)
+
+Read from compiled classes' constant pools, as `vexelray-gui-architecture` and `vexelray-runtime-architecture` do:
+
+1. Module dependencies point only downward (§5); `knowledge-api` references only the JDK.
+2. No main class references `java.lang.reflect`, `Class.forName`, `ServiceLoader` or `java.lang.reflect.Proxy`.
+3. No main class outside `knowledge-testkit` constructs `Thread`, `ExecutorService`, `ForkJoinPool` or `Timer`.
+4. No main class references `dev.vexelray.runtime`, `dev.vexelray.gui` or `dev.vexelray.framework` (until the
+   runtime is adopted, when rule 4 changes to "only daemon and deployable modules").
+
+Each guard is shown red on a planted violation in its own test.
+
+---
+
+## 10. Work order
+
+Each step ends with `mvn verify` green and a commit on `develop`.
+
+| Step | Deliverable | Done when |
+|---|---|---|
+| **S0 Skeleton** | Parent POM (Java 25; `linux-build-output` profile as in the siblings; `native` profile with `native-maven-plugin` 0.10.3), every module of §5 (empty where empty), the guards, a trivial native main in `-acceptance` | `mvn verify` and `-Pnative verify` green; each guard shown red |
+| **S1 Encoding and types** | `-api` types and definitions; `-encoding` keys, rows, varints, framing | §8.1 encoding and codec tests |
+| **S2 Time** | `Hlc`, `Timestamp`, `PhysicalClock`, `ManualClock`, `TimestampCache` | §8.1 time tests |
+| **S3 Log** | `FileIO`, `FaultyFileIO`, log writer, reader, recovery to a list of commits | Log tests; crash suite on the log alone |
+| **S4 Version store** | Memtable, segments, manifest, flusher, merge iterator, compactor with GC | Store tests; crash suite through flush and compaction |
+| **S5 Catalog and transactions** | System tables, DDL, `Txn`, read path, write buffer, sequencer, idempotency, deadline, `ShardEngine` | Sequencer tests; lost-update and snapshot-consistency checks |
+| **S6 Indexes** | Index SPI, B-tree secondary index, unique constraint | Index tests; anomaly suite including index scans |
+| **S7 Hardening** | Full crash suite (§8.2), full anomaly suite (§8.3), the acceptance workload and kill test (§8.4) | §1 in full |
+
+S1 and S2 are independent and can run in parallel. S3 needs S1; S4 needs S3; S5 needs S2 and S4; S6 needs S5.
+
+---
+
+## 11. Risks
+
+- **Group commit latency on Windows.** `FileChannel.force` can be slow; the sequencer's batching must be measured
+  early (S5) so the commit path is not designed around a number that turns out wrong.
+- **Merge iterator cost.** Many frozen memtables and segments make reads slow. Size-tiered merging and a cap on
+  frozen memtables are the first defence; bloom filters are the next, and are cheap to add later.
+- **Native-image and `ConcurrentSkipListMap`, `FileChannel`, `CRC32C`.** All are plain JDK and expected to work; S0's
+  native build should touch each early so a surprise shows up in the first week, not the last.
+
+---
+
+## 12. After this slice
+
+Slice 2 is SQL over this core (architecture.md M3) with foreign keys, check constraints and online index builds.
+In parallel, as soon as `vexelray-runtime` reaches R3, a small step moves `ShardEngine`'s stepped objects onto
+daemons in a `knowledge-shard-runtime` module, which is where the runtime's R6 starts.
