@@ -77,6 +77,40 @@ So the rule has no exceptions.
 - **Type extension.** Custom types are a later extension point. Their codecs must be compile-time generated or
   hand-written, the same as built-ins.
 
+### 3.1 Query language
+
+**SQL, a defined subset, extended rather than replaced.** Tooling, drivers and people's existing knowledge outweigh
+the benefit of a new language.
+
+**Direction under discussion (§17 Q11):** the query language becomes the same language as the protocol DSL (§16.1),
+built on Pontif and Cardinal. Schemas are structs (§3.2), filters are refinement types the compiler has proved, and
+multi-dispatch on typed signatures picks joins and access paths, so much of the planner is dispatch resolution.
+Queries travel as Cardinal IR, which is isomorphic to its service descriptor: the server re-proves a client's query
+with its own notary instead of trusting it, and the IR is the plan the audit records (§11.5). Pontif already has the
+pieces in design or partly built: conductors, MVCC state, KEYED indexes and stream queries. SQL would then return, if
+at all, as a compatibility layer. Slice 1 is below the language either way; the decision is needed before slice 2.
+
+- **Graph:** SQL/PGQ (SQL:2023) property graphs. `CREATE PROPERTY GRAPH` maps tables to nodes and edges, and
+  `GRAPH_TABLE(g MATCH ... COLUMNS ...)` queries them inside ordinary SQL (§4).
+- **Vectors:** distance and similarity operators plus `ORDER BY ... LIMIT k` nearest-neighbour search, in the style of
+  pgvector, with explicit scoring modes (§5.2).
+- **Parser:** hand-written recursive descent. No parser generator that relies on reflection.
+- **Pipeline:** parse → analyse (names, types, privileges) → logical plan → physical plan → execute. Plans are plain
+  data, so they can be shown, recorded and shipped between nodes (§11.5).
+
+Example:
+
+```sql
+SELECT p.name, r.title, vec_score(d.embedding, :q, 'cosine') AS score
+FROM GRAPH_TABLE (org
+       MATCH (p IS person)-[a IS authored]->(r IS report)
+       WHERE p.team = 'research'
+       COLUMNS (p.name, r.id AS report_id, r.title)) AS g
+JOIN report_doc d ON d.report_id = g.report_id
+ORDER BY score DESC
+LIMIT 10;
+```
+
 ### 3.2 Entities
 
 One primitive, `@Entity`, covers relational rows, ECS game state and knowledge-base nodes:
@@ -126,40 +160,6 @@ entity groups, Cloud Datastore's ancestor paths and Spanner's interleaved tables
 
 The same entity can be in a hierarchy and in any number of graphs. Both are opt-in, per relationship. A game's scene
 hierarchy is this tree: a transform system walks subtrees in key order, which is also the order it wants memory in.
-
-### 3.1 Query language
-
-**SQL, a defined subset, extended rather than replaced.** Tooling, drivers and people's existing knowledge outweigh
-the benefit of a new language.
-
-**Direction under discussion (§17 Q11):** the query language becomes the same language as the protocol DSL (§16.1),
-built on Pontif and Cardinal. Schemas are structs (§3.2), filters are refinement types the compiler has proved, and
-multi-dispatch on typed signatures picks joins and access paths, so much of the planner is dispatch resolution.
-Queries travel as Cardinal IR, which is isomorphic to its service descriptor: the server re-proves a client's query
-with its own notary instead of trusting it, and the IR is the plan the audit records (§11.5). Pontif already has the
-pieces in design or partly built: conductors, MVCC state, KEYED indexes and stream queries. SQL would then return, if
-at all, as a compatibility layer. Slice 1 is below the language either way; the decision is needed before slice 2.
-
-- **Graph:** SQL/PGQ (SQL:2023) property graphs. `CREATE PROPERTY GRAPH` maps tables to nodes and edges, and
-  `GRAPH_TABLE(g MATCH ... COLUMNS ...)` queries them inside ordinary SQL (§4).
-- **Vectors:** distance and similarity operators plus `ORDER BY ... LIMIT k` nearest-neighbour search, in the style of
-  pgvector, with explicit scoring modes (§5.2).
-- **Parser:** hand-written recursive descent. No parser generator that relies on reflection.
-- **Pipeline:** parse → analyse (names, types, privileges) → logical plan → physical plan → execute. Plans are plain
-  data, so they can be shown, recorded and shipped between nodes (§11.5).
-
-Example:
-
-```sql
-SELECT p.name, r.title, vec_score(d.embedding, :q, 'cosine') AS score
-FROM GRAPH_TABLE (org
-       MATCH (p IS person)-[a IS authored]->(r IS report)
-       WHERE p.team = 'research'
-       COLUMNS (p.name, r.id AS report_id, r.title)) AS g
-JOIN report_doc d ON d.report_id = g.report_id
-ORDER BY score DESC
-LIMIT 10;
-```
 
 ---
 
@@ -247,7 +247,7 @@ The query chooses how length counts. The executor derives every mode from the sa
 
 A knowledge base is entities as rows, connected as graph nodes and edges, and found by embedding. An embedding is a
 component an entity gains by promotion (§3.2), which must supply the actual vector. Re-embedding with a new model is
-a second extension beside the first, matching §5.1's one element type and dimension count per index.
+a second extension beside the first, matching §5.1's one element type and dimension count per index (§5.5).
 
 **The primary key stays the identity.** Embeddings move when the model changes and are not unique, so an identity
 built on them would break every edge that points at it. Embeddings are how entities are *addressed*:
@@ -261,7 +261,41 @@ built on them would break every edge that points at it. Embeddings are how entit
 - **Edges carry embeddings too:** an edge row (§4.1) can have its own vector, so relationships are searchable by
   meaning as well as entities.
 
-Updating a fact, its edges and its embedding is one commit, so text and vector never disagree.
+Updating a fact, its edges and its embedding is one commit, so text and vector never disagree. That holds for every
+*synchronous* embedding version; §5.5 covers versions filled in afterwards.
+
+### 5.5 Embedding versions and upgrades
+
+A semantic index has **several embedding versions live at once**, and a new one is filled **asynchronously** while the
+others keep serving.
+
+- **A version is an embedding space:** model, model version, element type, dimension count and any preprocessing,
+  under a name (`doc.embedding@v2`). Each version is its own vector column (a declared extension, §3.2) with its own
+  indexes. Vectors from different spaces are not comparable, so the space is part of the type: a query names one
+  version (or gets the default), its query vector carries that version's name, and a mismatch is refused.
+- **Declared sources.** A version declares the columns it is computed from (and, if any, the edges). A change to a
+  source column makes that row's vector in that version **stale**, and each vector records the row version it was
+  computed from. Deriving the sources from the code instead of declaring them is close to `vexelray-runtime`'s Q21.
+- **Synchronous or asynchronous, per version.** A synchronous version must be supplied in the writing transaction,
+  which fails without it; §5.4's "one commit" guarantee is about these. An asynchronous version is filled by an
+  **embedder**: a client that tails the changefeed (§11.4), computes vectors and writes them back as low-priority
+  streamed micro-commits (§7.2). The engine runs no models.
+- **Stale writes are refused by the ordinary rules.** An embedder's write reads the source row and writes the vector
+  in one transaction, so if the row was edited meanwhile the write conflicts (§6.4) and the row is queued again. A
+  vector never lands on text it was not computed from.
+- **Coverage.** Each asynchronous version publishes a **coverage watermark**: the timestamp up to which every row has a
+  current vector. It is separate from the index's applied watermark (§10), which says only that the log has been
+  applied. A query on a version at snapshot *T* waits for coverage ≥ *T*, like a remote index (§11.3), or with a hint
+  accepts partial results, which then report their coverage. (§17 Q16.)
+- **Life cycle:** `building` (backfill from a snapshot, then tailing the changefeed) → `active` → `default` →
+  `retired` → dropped. Making a version the default is one catalog commit at a timestamp, so every query before it
+  sees the old default and every query after sees the new one. A retired version is dropped once no snapshot inside
+  the retention window R (§7.4) can still read it.
+- **Per-version settings.** Thresholds such as entity resolution's (§5.4) and HNSW parameters are set per version,
+  because similarity distributions differ between models. The audit (§11.5) records the version every vector query
+  used.
+- **Cost.** Each live version stores its own vectors and indexes, so an upgrade temporarily needs the storage of both.
+  The backfill runs at a throttled rate as low-priority work, so it does not starve foreground writes.
 
 ---
 
@@ -615,9 +649,9 @@ with its own plan in `docs/plans/`:
 | **M2** | Transactions | HLC, snapshot isolation, deadline X, conflict ranking, sync and async commits, idempotency keys, read tracking. Concurrency tests check for anomalies. |
 | **M3** | SQL | Parser, planner, executor for the defined subset; `EXPLAIN` and audit records. |
 | **M4** | Graph | `CREATE PROPERTY GRAPH`, adjacency indexes, free nodes and edges, `GRAPH_TABLE ... MATCH`, cascade rules. |
-| **M5** | Vectors | Vector type, coefficients, scoring modes, flat index, then HNSW with re-scoring and filtering. Recall measured against flat. |
+| **M5** | Vectors | Vector type, coefficients, scoring modes, flat index, then HNSW with re-scoring and filtering. Recall measured against flat. Several embedding versions per semantic index, synchronous versions, default switch (§5.5). |
 | **M6** | Auth | Built-in authentication, roles, grants, row-level security across SQL, graph and vector; engine privileges. |
-| **M7** | Server | Wire protocol, Java client, streamed micro-commits with changefeeds, priority transactions. |
+| **M7** | Server | Wire protocol, Java client, streamed micro-commits with changefeeds, priority transactions. Asynchronous embedding versions: embedders, backfill, coverage watermark (§5.5). |
 | **M8** | Replication | Raft per shard, quorum commits, follower reads by watermark. |
 | **M9** | Horizontal | Sharding, scatter-gather, co-sharding, distributed `SERIALIZABLE`. |
 | **M10** | Vertical | Index nodes, log-fed remote indexes, routing and hints. |
@@ -688,6 +722,10 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     need the same bits on every machine): integer or fixed-point accumulation, or a fixed float reduction order?
 14. **Per-client starvation (§6.4).** Escalate a repeatedly conflicting retry to a short pessimistic transaction
     with write intents? After how many conflicts, and does it need a privilege?
+15. **Embedders (§5.5).** External clients only, or an engine-hosted runtime kind that runs models? *Provisional:
+    external clients on the changefeed; the engine runs no models.*
+16. **Queries on a partly covered embedding version (§5.5).** Wait for coverage, return partial results with their
+    coverage, or fall back to the default version? *Provisional: wait, with a hint to accept partial results.*
 
 ---
 
