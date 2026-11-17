@@ -85,7 +85,10 @@ revisit, and the doc says so where it matters.
 | X, R, `max_offset` (arch. Q2) | **X = 10 s, R = 5 min (hard cap 1 h), `max_offset` = 500 ms.** Per engine, configurable. Per-role or per-session X is later. |
 | Intrabuf on disk? (arch. Q9) | **Not yet.** Log and segment formats are hand-written, versioned binary. Revisit when the wire uses intrabuf and its compatibility modes have a track record. |
 | Idempotency window | **10 min**, configurable. Keys are logged, so deduplication survives a restart within the window. |
-| Snapshot in the future | A read at a snapshot above the node's HLC waits until the clock passes it (bounded by `max_offset`), so a future snapshot never sees a past that later changes. |
+| When a read at T may be served | Only when the **applied watermark** has reached T: every commit stamped at or below T is applied, including batches stamped but still waiting for their log force. Waiting for the clock alone is not enough (Lean counterexample `clock_wait_not_enough`, architecture.md §6.2). A snapshot above the clock therefore waits too, bounded by `max_offset`. |
+| Trusted commit stamps | A proposed stamp only ever moves a commit later: every commit timestamp is above the clock. For ranking it counts as `max(stamp, now − δ)`, δ = `max_offset` (architecture.md §6.2). |
+| Per-client starvation | Not addressed in slice 1 beyond reporting conflicts; the escalation fix is architecture.md §17 Q14. A test documents the starving execution. |
+| Hierarchies | In scope for keys only: the encoding guarantees the prefix property (§7.1). Declaring parents in DDL comes with slice 2. |
 
 ---
 
@@ -149,6 +152,10 @@ try (Txn t = engine.begin(TxnOptions.snapshot())) {
 - **Order-preserving keys:** each column encodes to bytes whose unsigned lexicographic order equals the value order.
   A type tag per column, nulls first, integers big-endian with the sign bit flipped, floats with the standard
   sign-and-invert transform, text and bytes with `0x00` escaped as `0x00 0xFF` and terminated by `0x00 0x01`.
+- **The prefix property:** for composite keys, the encoding of a key's first n parts is a byte prefix of the whole
+  key's encoding, and the range that prefix starts holds exactly the keys extending it and nothing else. This is what
+  makes hierarchical keys work (architecture.md §3.3): a parent's key is a prefix of every descendant's, and a
+  subtree is one range scan. It is fixed now because changing it later means changing the on-disk format.
 - **Version keys:** `tableId | encodedKey | ~commitTs`. The inverted timestamp sorts newest first, so "newest version
   at or below S" is one seek.
 - **Index keys:** `indexId | encodedIndexColumns | encodedPrimaryKey | ~commitTs`, versioned exactly like rows, with
@@ -192,22 +199,23 @@ table writes a catalog tombstone; its data is removed by a later compaction.
 ### 7.5 Transactions and the sequencer (`knowledge-txn`)
 
 - **Begin:** the snapshot is the HLC's now, or a trusted client's timestamp if it falls in `[now − X, now +
-  max_offset]`, else the transaction is refused. A future snapshot waits (§4).
-- **Reads** go through the timestamp cache and are recorded in the read set (keys and ranges).
+  max_offset]`, else the transaction is refused.
+- **Reads** at snapshot S wait until the applied watermark reaches S (§4), then go through the timestamp cache and
+  are recorded in the read set (keys and ranges).
 - **Writes** are buffered in the transaction, with read-your-own-writes inside it. Constraint checks that need
   only the transaction's own data (`NOT NULL`, types) run at write time.
 - **Commit** hands the write set to the **sequencer**, the shard's single writer. Each step it takes a batch of
   pending commits and:
   1. refuses those past their deadline (`snapshot + X`) or already seen by idempotency key (answering with the
      original outcome);
-  2. sorts the rest by rank (architecture.md §6.4: priority, newer snapshot, earlier commit timestamp, trusted over
-     untrusted, transaction id);
+  2. sorts the rest by rank (architecture.md §6.4: priority, newer snapshot, earlier proposed commit timestamp
+     clamped to `max(stamp, now − δ)`, trusted over untrusted, transaction id);
   3. validates in rank order: a write conflicts with any version committed after the transaction's snapshot,
      including those accepted earlier in this batch, and unique-index constraints are checked at the same time;
   4. assigns each accepted commit a timestamp above the HLC, the client's timestamp if trusted, and the timestamp
      cache for every key it writes;
   5. appends all accepted commits to the log and forces once (group commit), then applies them to the memtable
-     and indexes, then completes their futures.
+     and indexes, advances the applied watermark, then completes their futures.
 - **Sync and async** differ only in whether the caller waits. Both outcomes arrive after the force, so an
   acknowledged commit is always durable. A config switch to skip `force` exists for tests only.
 - **`READ COMMITTED`** takes a fresh snapshot per statement; write conflicts are still detected.
@@ -226,7 +234,8 @@ from starters when the runtime arrives.
 ### 8.1 Deterministic unit tests
 
 - Key encoding: property tests over random values that encoded order equals value order, for every type and for
-  composite keys.
+  composite keys, and that the prefix property (§7.1) holds, including for text containing `0x00` and for empty
+  and null parts.
 - Row codec round trips, including rows written before a column was added.
 - HLC monotonicity and `max_offset` refusal under `ManualClock`.
 - Log: round trip, torn tail truncation, a corrupted middle record detected.
@@ -234,6 +243,18 @@ from starters when the runtime arrives.
 - The sequencer: each ranking tier decides a batch as specified; committed always wins; deadline refusal;
   idempotent retry returns the original outcome, including after a restart; trusted timestamps inside and outside
   the window; a write below a served read is pushed above it.
+
+- The Lean findings as regression tests: a read while a stamped batch awaits its force sees it or waits
+  (`clock_wait_not_enough`); a trusted stamp below the clock never produces a version beneath an earlier one
+  (`honour_past_hides_write`); a clamped trusted stamp gains at most δ (`clamped_advantage`); the starving execution
+  (`starvation`) is reproduced and documented.
+
+### 8.1a Against the Lean model
+
+`vexelray-lean-proofs`'s `VexelrayProofs/Knowledge/Model.lean` is executable. Seeded histories (clock ticks, reads,
+batches, forces) are run through the Lean model and through the sequencer, and their logs, outcomes and read results
+must match. How the histories cross between the two (a shared text format, the Lean model built as a CLI) is decided
+in S5.
 
 ### 8.2 Crash suite
 
@@ -283,7 +304,7 @@ Each step ends with `mvn verify` green and a commit on `develop`.
 | **S2 Time** | `Hlc`, `Timestamp`, `PhysicalClock`, `ManualClock`, `TimestampCache` | §8.1 time tests |
 | **S3 Log** | `FileIO`, `FaultyFileIO`, log writer, reader, recovery to a list of commits | Log tests; crash suite on the log alone |
 | **S4 Version store** | Memtable, segments, manifest, flusher, merge iterator, compactor with GC | Store tests; crash suite through flush and compaction |
-| **S5 Catalog and transactions** | System tables, DDL, `Txn`, read path, write buffer, sequencer, idempotency, deadline, `ShardEngine` | Sequencer tests; lost-update and snapshot-consistency checks |
+| **S5 Catalog and transactions** | System tables, DDL, `Txn`, read path with the applied watermark, write buffer, sequencer, idempotency, deadline, `ShardEngine` | Sequencer tests including the Lean regressions; differential tests against the Lean model (§8.1a); lost-update and snapshot-consistency checks |
 | **S6 Indexes** | Index SPI, B-tree secondary index, unique constraint | Index tests; anomaly suite including index scans |
 | **S7 Hardening** | Full crash suite (§8.2), full anomaly suite (§8.3), the acceptance workload and kill test (§8.4) | §1 in full |
 

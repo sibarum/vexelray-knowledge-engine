@@ -77,10 +77,68 @@ So the rule has no exceptions.
 - **Type extension.** Custom types are a later extension point. Their codecs must be compile-time generated or
   hand-written, the same as built-ins.
 
+### 3.2 Entities
+
+One primitive, `@Entity`, covers relational rows, ECS game state and knowledge-base nodes:
+
+```java
+@Entity
+record Ship(Position position, Velocity velocity, Hull hull) {}
+```
+
+- **An `@Entity` type is a table, an entity is a row, and its fields are columns.** ECS calls the columns
+  components; the API doesn't, so the word "component" keeps its `vexelray-runtime` meaning (`@Component`, an actor
+  in the tick). An entity is data, never a daemon: anything with a thread is a daemon or a job, anything with an id
+  is data.
+- **Gaining and losing components** follows Pontif's type extension: the components an entity *may* gain are
+  declared ahead of time as extensions of its type. Gaining one is promotion and must supply the component's data;
+  losing one is demotion and is always allowed. Every combination an entity can have is therefore known at compile
+  time, so the processor can refuse promotion to an undeclared extension.
+- **Storage per extension, by declaration.** Common, hot combinations get their own storage groups, laid out at
+  compile time (the fast iteration of archetype ECS designs, without runtime discovery). Rare and tag-like
+  components (`Burning`, `Selected`) are separate tables keyed by entity id, where having the component means a row
+  exists. Queries look the same either way and resolve to storage at compile time through dispatch.
+- **Systems** are daemons whose input is batches of entity columns, with a declared read/write set. The processor can
+  prove that no two concurrently running systems write the same column, so they need no locks. Messages carry
+  batches, never single entities, and the inner loops are SIMD over columns (§17 Q12, Q13).
+
+### 3.3 Hierarchies (opt-in)
+
+An entity type can declare a **parent**: its primary key then begins with its parent's key, as in Megastore's
+entity groups, Cloud Datastore's ancestor paths and Spanner's interleaved tables.
+
+```
+(customer 42)                     root
+(customer 42, order 7)            child
+(customer 42, order 7, line 3)    grandchild
+```
+
+- **Parent lookup** drops the last key part, with no index. **Child and subtree lookup** is one range scan, because
+  the order-preserving key encoding places every descendant contiguously after its parent and nothing else in that
+  range.
+- **A subtree lives on one shard** when the table is sharded by root key, so a transaction confined to one subtree
+  never needs a cross-shard protocol. This is §11.2's co-sharding made structural.
+- **Proofs are easier on a tree:** one parent per node and no cycles, so traversals terminate, properties hold by
+  induction over subtrees (aggregates, invariants, access granted at a node covering everything below), cascading
+  delete is one range, and every entity has exactly one path.
+- **Moving an entity to a new parent changes its key**: a delete and re-insert of its whole subtree. Hierarchy is for
+  stable parents (an order belongs to its customer forever); relationships that change are graph edges (§4).
+
+The same entity can be in a hierarchy and in any number of graphs. Both are opt-in, per relationship. A game's scene
+hierarchy is this tree: a transform system walks subtrees in key order, which is also the order it wants memory in.
+
 ### 3.1 Query language
 
 **SQL, a defined subset, extended rather than replaced.** Tooling, drivers and people's existing knowledge outweigh
 the benefit of a new language.
+
+**Direction under discussion (§17 Q11):** the query language becomes the same language as the protocol DSL (§16.1),
+built on Pontif and Cardinal. Schemas are structs (§3.2), filters are refinement types the compiler has proved, and
+multi-dispatch on typed signatures picks joins and access paths, so much of the planner is dispatch resolution.
+Queries travel as Cardinal IR, which is isomorphic to its service descriptor: the server re-proves a client's query
+with its own notary instead of trusting it, and the IR is the plan the audit records (§11.5). Pontif already has the
+pieces in design or partly built: conductors, MVCC state, KEYED indexes and stream queries. SQL would then return, if
+at all, as a compatibility layer. Slice 1 is below the language either way; the decision is needed before slice 2.
 
 - **Graph:** SQL/PGQ (SQL:2023) property graphs. `CREATE PROPERTY GRAPH` maps tables to nodes and edges, and
   `GRAPH_TABLE(g MATCH ... COLUMNS ...)` queries them inside ordinary SQL (§4).
@@ -178,7 +236,32 @@ The query chooses how length counts. The executor derives every mode from the sa
 - **Filtered search:** a `WHERE` clause or row-level security must not quietly shrink results below *k*. The planner
   chooses pre-filtering (for selective filters) or filtered HNSW traversal with adaptive over-fetch.
 - **SIMD:** the JDK Vector API is attractive but must be checked under native-image. A scalar fallback is required
-  regardless.
+  regardless, as the reference implementation. Hand-written kernels (assembly behind Panama, as tactroller binds
+  native code) are allowed only in an optional module, called per block of vectors, never per pair.
+- **Determinism:** SIMD reorders floating-point additions, so different kernels (AVX2, AVX-512, NEON, scalar) give
+  different low bits, and near-ties in a top *k* can order differently on different shards or replicas. Integer
+  accumulation (`int8` vectors, exact in any order) or a fixed reduction order must be decided before kernels are
+  written (§17 Q13).
+
+### 5.4 Embeddings address entities; keys identify them
+
+A knowledge base is entities as rows, connected as graph nodes and edges, and found by embedding. An embedding is a
+component an entity gains by promotion (§3.2), which must supply the actual vector. Re-embedding with a new model is
+a second extension beside the first, matching §5.1's one element type and dimension count per index.
+
+**The primary key stays the identity.** Embeddings move when the model changes and are not unique, so an identity
+built on them would break every edge that points at it. Embeddings are how entities are *addressed*:
+
+- **Entity resolution:** a new mention is matched to its nearest existing entity; above a cosine threshold it links
+  to it, below it becomes a new entity. The coefficient (§5.1) is what makes the threshold length-independent while
+  `dot` ranking stays available.
+- **Traversal steered by meaning:** start at the entities nearest a query, follow edges, and rank neighbours by
+  similarity at each hop. This is one query in one transaction model, not a vector store and a graph database
+  joined by hand.
+- **Edges carry embeddings too:** an edge row (§4.1) can have its own vector, so relationships are searchable by
+  meaning as well as entities.
+
+Updating a fact, its edges and its embedding is one commit, so text and vector never disagree.
 
 ---
 
@@ -195,12 +278,22 @@ overwrites in place. A reader at snapshot *S* sees, for each row, the newest ver
   A node whose offset exceeds it stops serving rather than risk misordering.
 - A connected client keeps a clock **synchronised with its gateway** (offset and round-trip estimate, refreshed
   continuously over the session).
-- **Trusted clients** (privilege `TRUSTED_CLOCK`) stamp their own snapshot and commit timestamps. The gateway honours
-  them if they fall inside the window `[now − X, now + max_offset]`; outside it, the commit is rejected.
+- **Trusted clients** (privilege `TRUSTED_CLOCK`) stamp their own snapshot and propose their commit timestamps. A
+  snapshot is honoured inside `[now − X, now + max_offset]`; outside it, the transaction is refused.
+- **A trusted commit stamp can only move a commit later, never earlier.** Every commit timestamp is above the node's
+  clock, so the log stays in timestamp order. Honouring a stamp below the clock breaks that order and can hide an
+  acknowledged write beneath an older version (proved by counterexample, §16.1).
+- **For ranking, a proposed stamp counts as `max(stamp, now − δ)`**, with δ about `max_offset` (§17 Q2). Without the
+  clamp, a trusted client stamping `now − X` outranks every commit of the last X however well its clock is
+  synchronised; with it, the advantage is at most δ. An honest stamp gains no more than its synchronisation error.
 - **Untrusted clients** get server-assigned timestamps. They cannot gain precedence by stamping the past.
 - A client timestamp is a **lower bound, never a rewrite of history.** If a commit's timestamp is at or below a read
   the server has already served on the same rows, the commit timestamp is pushed above that read (a *timestamp cache*
   per shard). Readers never see the past change under them.
+- **A read at T waits for the applied watermark, not the clock.** A batch can be stamped and still waiting for its
+  log force, so a read served at T once the clock passes T could miss it and then see it appear beneath. A read at T
+  is served only when everything stamped at or below T has been applied. This holds on a single node, not only for
+  remote indexes (§11.3).
 
 ### 6.3 The deadline rule
 
@@ -230,6 +323,12 @@ leader checks each written row for a version committed after the transaction's s
    5. lowest transaction id, as a deterministic final tiebreak.
 3. **The loser aborts** with a conflict error naming the rows involved. Retrying is the client's job: the engine only
    retries automatically when the whole transaction is a single statement it can re-run itself.
+
+**Progress is for the system, not each client.** The deadline bounds how long a transaction lives, not how often
+its client must retry. A client whose transactions take longer from snapshot to arrival than a competitor's can lose
+every round, for any X ≥ 2 ticks (proved, §16.1). Ranking can't fix this, because a competitor in an earlier batch wins
+by rule 1 whatever the rank. The proposed fix is escalation: after a few conflicts, a retry first places write
+intents on its write set, like a priority transaction (§7.3) but bounded by X (§17 Q14).
 
 ### 6.5 Isolation levels
 
@@ -396,7 +495,8 @@ A query on a horizontally sharded table is a scatter-gather run by the gateway:
 - **Filters and aggregates:** each shard computes a partial result; the gateway merges.
 - **Vector search:** each shard returns its local top *k*; the gateway merges to a global top *k*.
 - **Joins:** shuffled between nodes when the two sides are sharded differently. Tables can be **co-sharded** on a
-  shared key (for example orders by `customer_id`) so related rows sit together and joins stay local.
+  shared key (for example orders by `customer_id`) so related rows sit together and joins stay local. A hierarchy
+  (§3.3) sharded by root key is co-sharded by construction.
 - **Graph traversal:** each cross-shard hop is a round trip. Co-sharding graph neighbourhoods is the main remedy.
 
 ### 11.3 Vertical distribution (SLA routing)
@@ -534,6 +634,27 @@ with its own plan in `docs/plans/`:
 - **Recall:** every approximate vector index is measured against the flat index on fixed datasets.
 - **Native-image:** the conformance suite also runs against native binaries.
 
+### 16.1 Proofs
+
+Protocols are proved before they are built. `vexelray-lean-proofs` holds an executable Lean model of the single-node
+commit protocol (`VexelrayProofs/Knowledge/`). It proves that the log is in timestamp order, reads are stable and
+repeatable, there are no lost updates, committed always wins, a batch is deterministic, and resending is safe. It
+also proves the clock bounds: the round-trip offset bound, safe deadline prediction, the HLC's lead, and the
+Lundelius–Lynch lower bound. It found four flaws by counterexample. Three are fixed in §6.2: reads waiting only for
+the clock (`clock_wait_not_enough`), trusted stamps below the clock (`honour_past_hides_write`), and the trusted
+window's precedence (`window_admits_advantage`, fixed by `clamped_advantage`). The fourth, per-client starvation
+(`starvation`), is documented in §6.4 with a proposed fix (Q14).
+
+- **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
+  histories through both and compare.
+- **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's
+  processor already has the graph and can refuse such a cycle at compile time. Priority transactions claim keys in
+  one fixed order, which a Lean proof can show admits no cycle.
+- **Direction: proofs as build output.** A protocol DSL whose one source generates the Java daemons, the Lean model
+  and the documentation, with the build failing when an invariant breaks: exhaustive small-scope checking on every
+  build, and hand-written proofs re-checked every build. Prior art: P, Ivy, IronFleet. It needs a discrete,
+  non-commutative timeline that Pontif's refinement proofs do not express today (§17 Q11).
+
 ---
 
 ## 17. Open questions
@@ -543,8 +664,8 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 1. **Tentative commit window.** Should a higher-ranked transaction be able to displace a commit within a short
    window, rather than "committed always wins" (§6.4)? That honours ranking more fully, but makes synchronous
    commits take at least that window. *Provisional: committed always wins.*
-2. **Defaults for X, R and `max_offset`,** and whether X is per database, per role or per session. *Provisional:
-   X = 10 s, R = 5 min (cap 1 h), `max_offset` = 500 ms, per engine.*
+2. **Defaults for X, R, `max_offset` and the ranking clamp δ (§6.2),** and whether X is per database, per role or per
+   session. *Provisional: X = 10 s, R = 5 min (cap 1 h), `max_offset` = 500 ms, δ = `max_offset`, per engine.*
 3. **Delete cascade default for graph nodes** (`RESTRICT` vs `CASCADE`, §4.3).
 4. **Postgres wire compatibility.** Worth the cost for tool support, or JDBC only?
 5. **Free-node property typing.** Fixed typed columns per graph, or a `json` property bag?
@@ -556,6 +677,17 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
    *Provisional: hand-written formats in slice 1.*
 10. **Runtime spawning.** In-VM, child process, or both; one binary or one per runtime kind; how a child's failure
     reaches its parent. Owned by `vexelray-runtime` as its Q12, Q13 and Q14.
+11. **The query language and the protocol DSL (§3.1, §16.1).** One language for queries and protocols, built on
+    Pontif and Cardinal, with proofs as build output, or SQL as planned? If the former: does SQL return as a
+    compatibility layer for JDBC and Postgres-wire tools, and where does the timeline construct live? Needed before
+    slice 2.
+12. **A columnar memory layout.** SIMD systems over entities (§3.2) want struct-of-arrays columns; the durable store
+    is rows. A columnar in-memory table for hot data, with the row store beneath for durability, is the likely
+    shape. Slice 1's interfaces should not assume rows all the way up.
+13. **Determinism of SIMD arithmetic** for vector scoring (§5.3) and entity systems (lockstep and rollback netcode
+    need the same bits on every machine): integer or fixed-point accumulation, or a fixed float reduction order?
+14. **Per-client starvation (§6.4).** Escalate a repeatedly conflicting retry to a short pessimistic transaction
+    with write intents? After how many conflicts, and does it need a privilege?
 
 ---
 
@@ -568,3 +700,7 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 - **Spanner:** TrueTime and commit wait.
 - **HNSW** (Malkov & Yashunin) and the inner-product-to-nearest-neighbour augmentation (Bachrach et al.).
 - **FoundationDB:** deterministic simulation testing. **Jepsen/Elle:** history-based anomaly checking.
+- **Megastore** entity groups, **Cloud Datastore** ancestor paths, **Spanner** interleaved tables: hierarchical keys.
+- **Bevy, Unity DOTS, flecs:** archetype ECS and systems scheduled by declared component access.
+- **P, Ivy, IronFleet:** protocol languages and proved distributed-system implementations.
+- **Erlang/OTP, Microsoft Orleans:** shared-nothing actors at scale.
