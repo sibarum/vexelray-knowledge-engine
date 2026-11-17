@@ -17,6 +17,7 @@ for ideas, but integrates them into the core instead of bolting them on.
 | **No reflection, no runtime scanning.** | Codecs, row layouts and dispatch are generated at compile time or written by hand. Plugins are registered explicitly, not discovered by `ServiceLoader` magic that needs reachability config. |
 | **Native-image is a first-class target.** | Every deployable (embedded library, server, client) must build with `native-image` and **no hand-written reachability config**, checked in CI from M0. |
 | **One engine, three deployment modes.** | Embedded in-process, single server, and cluster are the same code with different wiring (§13). |
+| **A network of portable daemons.** | The engine is built on `vexelray-runtime`: compile-time-fixed `@Daemon`s that talk only by messages, grouped into runtimes that spawn and connect to each other over elektro-Q (§11.0). |
 | **Distribution is designed in from day one.** | Even a single node uses hybrid timestamps, a log, and watermarks, so going distributed is enabling code, not retrofitting a model. |
 
 ---
@@ -49,6 +50,8 @@ So the rule has no exceptions.
 
 | Term | Meaning |
 |---|---|
+| **Daemon** | A `vexelray-runtime` `@Daemon`: one thread, a mailbox, alive for its runtime's life, parked until told what to do. Fixed at compile time. Talks only by messages. |
+| **Runtime** | A compiled set of daemons plus the host process that owns its main thread. The unit of deployment and of multiplicity: more shards means more runtimes, never more daemons in one. |
 | **HLC timestamp** | Hybrid logical clock value: physical time plus a logical counter. Totally ordered. Every version and commit has one. |
 | **Snapshot** | The HLC timestamp a transaction reads at. It sees every commit at or below it, and nothing above. |
 | **Deadline X** | Maximum lifetime of a normal write transaction, from snapshot to commit arrival. Configurable. |
@@ -345,6 +348,33 @@ reflectively.
 
 ## 11. Distribution
 
+### 11.0 Runtimes and daemons
+
+The engine is **a network of portable daemons**. Every long-lived part (shard leader, log writer, index applier,
+changefeed pump, gateway router, clock sync) is a `@Daemon` from `vexelray-runtime`, fixed at compile time. Daemons are
+grouped into a few **runtime kinds**, each a compiled set of daemons:
+
+| Runtime kind | Daemons (indicative) |
+|---|---|
+| **Gateway** | Client sessions, planner and router, scatter-gather, clock sync, audit. |
+| **Shard replica** | Log writer, Raft, conflict validation, version store, local indexes, changefeed. |
+| **Index node** | Log consumer, remote index applier, watermark, query serving. |
+| **Supervisor** | Spawns and watches the other runtimes on a machine; placement. |
+
+- **Multiplicity comes from runtimes, not instances.** A machine holding eight shard replicas runs eight shard-replica
+  runtimes. A runtime spawns another runtime and connects to it over elektro-Q: the in-VM transport when they share a
+  process, uds or tcp across processes and machines.
+- **Embedded mode** is every runtime kind in one process over the in-VM transport. A cluster is the same runtimes
+  spread out. No daemon's code differs between the two.
+- **Portable means correct over the wire.** Every message is an intrabuf record (§13); every ask has a deadline;
+  every state change carries an idempotency key; a daemon assumes its peer can vanish. What a daemon receives by
+  injection is either portable or declared local to its runtime (the storage files, the clock), and the processor
+  enforces the split.
+- **Granularity follows from it.** Each daemon is a thread, so a shard is a coarse unit (tens per machine, not
+  thousands). Finer key ranges inside a shard are data handled by that shard's daemons, never more daemons.
+- **Tooling:** ottermate and the Inspector attach to any runtime by its diagnostics link, and through discovery to the
+  whole network.
+
 ### 11.1 Shards and replication
 
 Each table is split into shards by key range or hash. Each shard's log is replicated by **Raft** to its replicas; the
@@ -408,9 +438,9 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
 
 | Mode | Shape |
 |---|---|
-| **Embedded** | A library inside the application's process. Same engine, in-VM transport, no network. |
-| **Server** | One process, clients connect over the network. |
-| **Cluster** | Gateways, shard replicas and index nodes. Any node can play several roles. |
+| **Embedded** | A library inside the application's process: every runtime kind in that process, in-VM transport, no network. |
+| **Server** | One process running a gateway, shard-replica and index runtimes; clients connect over the network. |
+| **Cluster** | Supervisors on each machine spawn gateway, shard-replica and index-node runtimes, connected by elektro-Q. |
 
 - **Wire protocol:** typed, reflection-free messages over [elektro-Q](../../atchung/elektroq/README.md), the leading
   candidate. It provides pluggable transports (in-VM, TCP, UDP), request/reply correlation and proven native-image
@@ -430,6 +460,8 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
 ## 14. Module layout (proposed)
 
 Maven, groupId `dev.vexelray.knowledge`. Dependencies point strictly downward; an architecture test enforces it.
+Wiring, daemons, lanes, jobs and shutdown come from `vexelray-runtime` (being extracted from `vexelray-framework`;
+see its `docs/plans/di-extraction.md`). The engine's modules supply daemons and the runtime kinds of §11.0.
 
 | Module | Contents |
 |---|---|
@@ -496,6 +528,8 @@ Distribution (M8+) is designed in throughout but switched on afterwards.
 8. **Untrusted clients and streaming.** May untrusted clients use streamed micro-commits, and with what limits?
 9. **Intrabuf on disk.** Use intrabuf for log and segment records (§9), or a hand-written format there and intrabuf
    only on the wire? Depends on how its compatibility modes hold up over many releases of stored data.
+10. **Runtime spawning.** In-VM, child process, or both, chosen per deployment? One native binary holding every
+    runtime kind and choosing at launch, or a binary per kind? How a spawned runtime's failure reaches its supervisor.
 
 ---
 
