@@ -18,7 +18,7 @@ entity that is at once a row, a set of embeddings (§5) and a node or edge of a 
 
 | Rule | Consequence |
 |---|---|
-| **Pure Java, JDK-only core** (Java 25, like the rest of the stack). | No native libraries in the engine. Native code is allowed only behind an optional, replaceable module. |
+| **Pure Java, JDK-only core** (Java 25, like the rest of the stack). | No native libraries in the engine. Native code is allowed only behind an optional, replaceable module, and only once a back-of-the-envelope plan shows how it will be supported on all three critical operating systems: Windows, Linux and macOS. Shipping one OS first is fine if the others fail clearly until their support lands. |
 | **No reflection, no runtime scanning.** | Codecs, row layouts and dispatch are generated at compile time or written by hand. Plugins are registered explicitly, not discovered by `ServiceLoader` magic that needs reachability config. |
 | **Native-image is a first-class target.** | Every deployable (embedded library, server, client) must build with `native-image` and **no hand-written reachability config**, checked in CI from M0. |
 | **One engine, three deployment modes.** | Embedded in-process, single server, and cluster are the same code with different wiring (§13). |
