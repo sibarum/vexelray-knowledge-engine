@@ -264,10 +264,10 @@ from starters when the runtime arrives.
 
 ### 8.1a Against the Lean model
 
-`vexelray-lean-proofs`'s `VexelrayProofs/Knowledge/Model.lean` is executable. Seeded histories (clock ticks, reads,
-batches, forces) are run through the Lean model and through the sequencer, and their logs, outcomes and read results
-must match. How the histories cross between the two (a shared text format, the Lean model built as a CLI) is decided
-in S5.
+[`proofs/KnowledgeProofs/Model.lean`](../../proofs/KnowledgeProofs/Model.lean) is executable. Seeded histories (clock
+ticks, reads, batches, forces) are run through the Lean model and through the sequencer, and their logs, outcomes
+and read results must match. How the histories cross between the two (a shared text format, the Lean model built as
+a CLI) is decided in S5.
 
 ### 8.2 Crash suite
 

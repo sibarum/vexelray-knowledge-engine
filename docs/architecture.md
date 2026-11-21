@@ -762,8 +762,8 @@ with its own plan in `docs/plans/`:
 
 ### 16.1 Proofs
 
-Protocols are proved before they are built. `vexelray-lean-proofs` holds an executable Lean model of the single-node
-commit protocol (`VexelrayProofs/Knowledge/`). It proves that the log is in timestamp order, reads are stable and
+Protocols are proved before they are built. [`proofs/`](../proofs/README.md) holds an executable Lean model of the
+single-node commit protocol (`KnowledgeProofs/`). It proves that the log is in timestamp order, reads are stable and
 repeatable, there are no lost updates, committed always wins, a batch is deterministic, and resending is safe. It
 also proves the clock bounds: the round-trip offset bound, safe deadline prediction, the HLC's lead, and the
 Lundelius–Lynch lower bound. It found four flaws by counterexample. Three are fixed in §6.2: reads waiting only for

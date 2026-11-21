@@ -1,0 +1,166 @@
+# Proofs
+
+Lean proofs about the knowledge engine's protocols. Protocols are proved before they are built
+([architecture.md](../docs/architecture.md), "Protocols are proved before they are built"), and the model
+here is executable so it can serve as an oracle for the Java tests (slice 1, §8.1a).
+
+This is a Lake project of its own, outside the Maven build. These files moved here from
+`vexelray-lean-proofs`, where they were written (its commits `4227c09` and `3009697`).
+
+## The knowledge engine's commit protocol
+
+vexelray-knowledge-engine stores every write as a new version stamped with its commit timestamp, and a
+reader at snapshot `S` sees the versions at or below `S`. On one node, a single writer, the sequencer,
+decides commits in batches: it answers resent commits from their idempotency key, refuses commits past
+their deadline (`snapshot + X`), sorts the rest by rank (priority, newer snapshot, earlier proposed
+timestamp, trusted client, transaction id), validates them in that order against what is already
+accepted, stamps each one above the clock and above every read served on the keys it writes, and appends
+them to the log. `KnowledgeProofs/Model.lean` is that protocol, from architecture.md §6 and slice-1 §7.5, as
+computable definitions, so it can serve as an oracle for the Java tests. Its header lists the choices it
+makes where the design is silent. The proofs cover every execution: any interleaving of clock ticks, reads,
+batch decisions and log forces, with any number of batches waiting for their force.
+
+**The log is in timestamp order** (`KnowledgeProofs/Safety.lean`). Commit timestamps strictly increase along the
+log and the batches waiting behind it (`log_ordered`), so a changefeed that emits the log in order emits it
+in timestamp order. This needs every commit timestamp above the clock, as slice-1 has it.
+
+**Reads are stable and consistent.** A served read returned exactly the versions, on the keys or ranges it
+covered, with timestamp at most its own, as the log holds them now, in every later state
+(`snapshot_consistent`, `reads_repeatable`). A transaction's reads are such reads at its snapshot. Every
+commit appended after a read at `T` that writes a key the read covered has a timestamp above `T`
+(`read_stable`). Both need a read to wait until no batch awaiting its force has a timestamp at or below it.
+
+**No lost updates.** Of two accepted commits that write a common key, the later one's snapshot is at or
+above the earlier one's timestamp, so it is never the case that each began before the other committed
+(`no_lost_update`). This holds under every configuration.
+
+**Committed always wins.** The log only grows (`log_prefix`). A commit that conflicts with a version already
+accepted loses, however it ranks (`committed_wins`). Whatever is accepted later has a higher timestamp than
+everything accepted before (`not_overtaken`).
+
+**A batch is deterministic** (`KnowledgeProofs/Batch.lean`). The node's next state and every answer depend only
+on the batch's commits, not on the order they arrived in, provided no two share a transaction id
+(`prepare_perm`, `step_perm`).
+
+**Resending is safe.** A commit whose idempotency key was decided within the window, added to any batch,
+leaves the next state and every other answer as they would have been without it, and is answered with the
+original outcome (`resubmit`). Resent alone, it changes nothing at all (`resubmit_alone`).
+
+**A retrying client can starve** (`KnowledgeProofs/Liveness.lean`). The deadline bounds how long a transaction
+lives, not how often its client must retry. `starvation` is an execution in which one client retries
+forever, each time at the newest snapshot there is, and loses every round: a rival on the same key begins
+one tick later, lands in the same batch, ranks first by its newer snapshot, commits, and the client's
+commit then conflicts with it. It works for any `X ≥ 2`. Without competition a commit goes through
+(`alone_commits`). So the ranking gives the system progress but not each client: one whose transactions
+take longer from snapshot to arrival than a competitor's can lose every time. Ranking alone cannot fix
+this, since a competitor that lands in an earlier batch wins by "committed always wins" whatever the rank.
+A fix has to claim the keys: for example, after a few conflicts the client retries as a short pessimistic
+transaction that places write intents on its write set first, like a priority transaction but bounded by
+`X`.
+
+**Two readings of the design fail** (`KnowledgeProofs/Counterexamples.lean`). Both are executions of the model,
+checked by `decide`.
+
+- *Reads that wait only for the clock.* Slice-1 §4 makes a read above the clock wait for the clock. But once
+  a batch is stamped and waiting for its force, the clock is already at its timestamps, so a read at one of
+  them is served, sees nothing of the batch, and then the batch appears beneath it
+  (`clock_wait_not_enough`). A read at `T` must wait until everything stamped at or below `T` is applied:
+  an applied watermark, not the clock.
+- *Honouring a trusted timestamp below the clock.* Architecture.md §6.2 lets a trusted client stamp its
+  commit anywhere in `[now − X, now + max_offset]`, pushed only above the reads already served. Slice-1
+  §7.5 puts every commit above the clock. Under §6.2's reading the log leaves timestamp order
+  (`honour_past_breaks_order`), and worse, a trusted commit that writes a key after another commit did,
+  with that commit in its snapshot, gets a version *below* it, so its acknowledged write is never the one
+  readers see (`honour_past_hides_write`). Slice-1's reading is the one to keep; §6.2 should say a trusted
+  stamp can only move a commit later.
+
+### Clock synchronisation
+
+`KnowledgeProofs/ClockSync.lean` is a separate model, over the reals, of the clocks the protocol relies on: each
+runs at a rate within `[1 − ρ, 1 + ρ]` of real time. Its results are the bounds the protocol takes as
+given.
+
+**One round trip bounds the offset.** A client sends, the server stamps `s`, the client receives, and its
+own clock measured the round trip as `D`. Then the server's clock at receipt lies between `s` and
+`s + (1 + g)·D`, where `g = 2ρ/(1 − ρ)` (`server_at_receipt`). Estimating it as `s + D/2`, plus the time
+`e` the client has counted since, is off by at most `D/2 + g·(D + e)` (`cristian`). This needs only that
+the server stamped between send and receipt, not that the two directions took equal time.
+
+**Predicting the deadline safely.** A client whose estimate is within `E` and whose one-way delay is at
+most `L` (real time) must subtract `E + (1 + ρ)·L` from its budget. Then it is never refused for the
+deadline unless the delay actually exceeded `L` (`deadline_safe`, `rejected_only_by_delay`). A client
+that subtracts nothing for error can be refused with its delay exactly `L`, and the `D/2` of the bound is
+then attained (`midpoint_can_miss`).
+
+**Trusted timestamps: honest stamps are fair, the window is not.** A trusted client that stamps its honest
+estimate ranks before a server-stamped commit only if that commit arrived less than `E/(1 − ρ)` before it
+stamped (`honest_precedence`). But the server accepts any stamp in `[now − X, now + max_offset]`, so a
+trusted client that stamps `now − X` ranks ahead of everything stamped in the last `X`, ten seconds by
+default, however well its clock is synchronised (`window_admits_advantage`). This is a counterexample to
+"precedence can't be gained beyond clock error." The fix is to rank by `max(stamp, now − δ)` for a small
+`δ` such as `max_offset`, which caps the advantage at `δ` (`clamped_advantage`), or to narrow the accepted
+window's lower end to `now − δ`.
+
+**The HLC leads its physical clock by at most `max_offset`.** A node that refuses timestamps more than
+`max_offset` ahead of its physical clock never lets its HLC get further ahead than that, whatever it is
+sent (`hlc_lead`). If all physical clocks are within `ε ≤ max_offset` of a common rising envelope, nothing
+is ever refused and every HLC stays within `ε` of its own physical clock (`hlc_synchronised`). Both follow
+from one lemma: any rising bound that covers the physical clock and every accepted message covers the HLC
+(`hlc_bounded`).
+
+**No algorithm does better than `u·(1 − 1/n)`.** When message delays are known only to lie in
+`[d − u, d]`, `n` clocks cannot be synchronised to within better than `u·(1 − 1/n)` in the worst case
+(`precision_lower_bound`), and two clocks to better than `u/2` (`precision_lower_bound_two`). This is the
+bound of Lundelius and Lynch. The proof runs some processes earlier in real time with their clocks set
+ahead by the same amount, which no process can detect, and lets the delays absorb the difference. So the
+`D/2` term of the round-trip bound is the right shape, and `max_offset` can be no smaller than the delay
+uncertainty allows.
+
+### Not covered
+
+- One node only: no replication, no shards, no distributed timestamps.
+- Clock synchronisation is not linked formally to the commit protocol. The protocol model takes
+  timestamps and the deadline check as given.
+- The lower bound has no drift, as in Lundelius and Lynch, and assumes the set of runs is closed under the
+  shifts. That holds for any deterministic algorithm whose behaviour depends only on its local view.
+- `SERIALIZABLE`: the read set is carried but nothing validates it. Unique indexes, deletes as tombstones,
+  priority transactions' write intents, and garbage collection of old versions are not modelled.
+- The timestamp cache is exact. That a bounded cache with a low-water mark, which only answers higher, keeps
+  the results is argued in `KnowledgeProofs/Model.lean`, not proved.
+- Expiry of idempotency keys is by lookup only; the model never forgets an entry.
+- Nothing checks the Java against the model yet.
+
+
+## Files
+
+| file | contents |
+|---|---|
+| `KnowledgeProofs/Model.lean` | the single-node commit protocol as computable definitions: sequencer, timestamp cache, reads, log force |
+| `KnowledgeProofs/Safety.lean` | log order is timestamp order; read stability and snapshot consistency; no lost updates; committed always wins |
+| `KnowledgeProofs/Batch.lean` | a batch's outcome is independent of arrival order; resending a decided commit changes nothing |
+| `KnowledgeProofs/Liveness.lean` | a retrying client can lose every round; an uncontended commit goes through |
+| `KnowledgeProofs/Counterexamples.lean` | reads that wait only for the clock; trusted timestamps honoured below the clock |
+| `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
+
+## Building
+
+Lean `v4.33.0` and Mathlib `v4.33.0`, pinned in `lean-toolchain` and `lakefile.toml`. From this directory:
+
+```
+lake exe cache get
+lake build
+```
+
+`lake exe cache get` downloads Mathlib's prebuilt files. Without it, the first build compiles Mathlib
+from source.
+
+## Checking the axioms
+
+```
+lake env lean AxiomCheck.lean
+```
+
+After a build, this walks every declaration in every `KnowledgeProofs` module, not a chosen list. It fails
+if any of them depends on an axiom other than `propext`, `Classical.choice` and `Quot.sound`. A `sorry` is
+the axiom `sorryAx` and a `native_decide` adds one of its own, so either would fail it. CI runs the build
+and this check on every push that touches `proofs/` (`.github/workflows/proofs.yml`).

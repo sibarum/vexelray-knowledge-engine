@@ -6,6 +6,7 @@ built from it change in one atomic commit. Built as a network of portable daemon
 
 - [docs/architecture.md](docs/architecture.md): the design and the decision record.
 - [docs/plans/slice-1-single-node-core.md](docs/plans/slice-1-single-node-core.md): the first slice, ready to start.
+- [proofs/](proofs/README.md): Lean proofs of the commit protocol and clock bounds, and an executable model of it.
 
 ## Status
 

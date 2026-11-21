@@ -18,6 +18,12 @@ work is planned in slices under [docs/plans/](docs/plans/). Start a session by r
 - **An open question is decided by the author, not by the code.** Slice plans record provisional defaults; changing
   one means updating architecture.md §17.
 
+## Proofs
+
+[proofs/](proofs/README.md) is a Lean 4 + Mathlib Lake project, outside the Maven build: an executable model of the
+commit protocol, with its safety, liveness and clock proofs. A protocol change is proved there before it is built.
+Build from `proofs/` with `lake exe cache get`, `lake build`, then `lake env lean AxiomCheck.lean`; no `sorry`.
+
 ## The siblings
 
 Sibling checkouts under `C:/Users/User/Documents/GitHub/`, all the author's own and modifiable. A cross-repo change
