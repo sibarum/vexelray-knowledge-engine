@@ -9,6 +9,9 @@ The Knowledge Engine is a pure-Java, distributed database that holds **relationa
 behind one transaction model. It draws on Postgres and its extensions (pgvector, Apache AGE, logical decoding)
 for ideas, but integrates them into the core instead of bolting them on.
 
+It is used like JPA, not like JDBC: a typed, semantic object model first (§3.1). One **entity ID** (§3.4) names an
+entity that is at once a row, a set of embeddings (§5) and a node or edge of a graph (§4).
+
 ---
 
 ## 0. Ground rules
@@ -43,8 +46,8 @@ What this buys:
 - **One permission model.** Row-level security applies to graph traversal and vector search because they return rows.
 - **One replication and change stream.** Remote indexes, replicas and client changefeeds all consume the same log (§11).
 
-Data that exists *only* in the graph (free-standing nodes and edges) is still stored as rows, in system tables (§4.2).
-So the rule has no exceptions.
+Nothing exists *only* in the graph: every node is an entity, and every edge is either a reference held by an entity
+or an entity of its own (§4). So the rule has no exceptions.
 
 ---
 
@@ -52,6 +55,11 @@ So the rule has no exceptions.
 
 | Term | Meaning |
 |---|---|
+| **Entity** | A typed object stored as one row of its type's table. Nodes and edges are entities (§4). |
+| **Entity ID** | The engine-assigned identity of every entity: timestamp, classifier, generator and sequence (§3.4). |
+| **Reference** | A `Ref<T>` field holding an entity ID: a foreign key, and a many-to-one edge (§4.1). |
+| **Edge entity** | An entity that maps a many-to-many edge between its source and target references, under its own ID (§4.1). |
+| **Embedding key** | Names an embedding space. An entity holds at most one vector per key in its vector set (§5.1). |
 | **Daemon** | A `vexelray-runtime` `@Daemon`: one thread, a mailbox, alive for its runtime's life, parked until told what to do. Fixed at compile time. Talks only by messages. |
 | **Runtime** | A compiled set of daemons plus the host process that owns its main thread. The unit of deployment and of multiplicity: more shards means more runtimes, never more daemons in one. |
 | **HLC timestamp** | Hybrid logical clock value: physical time plus a logical counter. Totally ordered. Every version and commit has one. |
@@ -68,48 +76,47 @@ So the rule has no exceptions.
 
 ## 3. Relational model
 
-- **Tables, columns, types, rows**, with primary keys, foreign keys, unique and check constraints.
-- **Row identity is the primary key.** Every table has one; a table declared without one gets a hidden `$rowid`
-  (`int8`, engine-assigned). Storage, indexes, the log and graph nodes all refer to a row by its table and primary
-  key. Changing a primary key is a delete and an insert.
+- **Tables, columns, types, rows**, with references (foreign keys), unique and check constraints. An entity type
+  (§3.2) is a table.
+- **Row identity is the entity ID** (§3.4). Every row has one, assigned by the engine on insert and never changed.
+  Storage, indexes, the log, references and edges all refer to a row by it. A natural key (an email address, an
+  ISBN) is a unique index, not the identity, so changing it never breaks a reference.
 - **Built-in types (MVP):** `bool`, `int2/4/8`, `float4/8`, `decimal`, `text`, `bytes`, `uuid`, `date`, `time`,
-  `timestamp(tz)`, `interval`, `json` (stored binary), arrays of scalars, and `vector(elem, dims)` (§5).
+  `timestamp(tz)`, `interval`, `json` (stored binary), arrays of scalars, and `id` (§3.4). Vectors are not a column
+  type: each entity has a set of them (§5.1).
 - **Type extension.** Custom types are a later extension point. Their codecs must be compile-time generated or
   hand-written, the same as built-ins.
 
-### 3.1 Query language
+### 3.1 Interface: a typed object model
 
-**SQL, a defined subset, extended rather than replaced.** Tooling, drivers and people's existing knowledge outweigh
-the benefit of a new language.
+**The engine is used like JPA, not like JDBC.** Applications work with entities (§3.2), references and edges (§4)
+and vector sets (§5) as Java types; the engine is a semantic object model first, not a SQL server. What JPA does with
+reflection, proxies and bytecode enhancement is done here at compile time or explicitly:
 
-**Direction under discussion (§17 Q11):** the query language becomes the same language as the protocol DSL (§16.1),
-built on Pontif and Cardinal. Schemas are structs (§3.2), filters are refinement types the compiler has proved, and
+- **Entities are immutable records.** A change is an explicit write of a new value (`t.put(ship.withHull(h))`); there
+  is no dirty checking.
+- **A reference is a typed `Ref<T>`** holding an entity ID (§3.4). It is resolved explicitly or by a fetch plan the
+  query declares, never by a lazy-loading proxy, so no query runs behind the caller's back.
+- **A transaction is the unit of work.** Writes are buffered and sent at commit (§6.4), and its snapshot makes every
+  read in it repeatable, which is what JPA's first-level cache approximates.
+- **Queries are typed and checked at compile time**, and travel to the server as data (a plan IR), never as code.
+- **The schema is the entity types.** The annotation processor generates each type's codec and catalog entry. The
+  catalog (system tables, slice 1) is the server's record of every type clients have declared; a changed type is a
+  schema change, checked for compatibility like an intrabuf schema (§13).
+- **Pipeline:** analyse (names, types, privileges) → logical plan → physical plan → execute. Plans are plain data, so
+  they can be shown, recorded and shipped between nodes (§11.5).
+
+**The query language is still open (§17 Q11).** The leading direction is the protocol DSL's language (§16.1), built on
+Pontif and Cardinal. Schemas are structs (§3.2), filters are refinement types the compiler has proved, and
 multi-dispatch on typed signatures picks joins and access paths, so much of the planner is dispatch resolution.
 Queries travel as Cardinal IR, which is isomorphic to its service descriptor: the server re-proves a client's query
 with its own notary instead of trusting it, and the IR is the plan the audit records (§11.5). Pontif already has the
-pieces in design or partly built: conductors, MVCC state, KEYED indexes and stream queries. SQL would then return, if
-at all, as a compatibility layer. Slice 1 is below the language either way; the decision is needed before slice 2.
+pieces in design or partly built: conductors, MVCC state, KEYED indexes and stream queries. Slice 1 is below the
+language either way; the decision is needed before slice 2.
 
-- **Graph:** SQL/PGQ (SQL:2023) property graphs. `CREATE PROPERTY GRAPH` maps tables to nodes and edges, and
-  `GRAPH_TABLE(g MATCH ... COLUMNS ...)` queries them inside ordinary SQL (§4).
-- **Vectors:** distance and similarity operators plus `ORDER BY ... LIMIT k` nearest-neighbour search, in the style of
-  pgvector, with explicit scoring modes (§5.2).
-- **Parser:** hand-written recursive descent. No parser generator that relies on reflection.
-- **Pipeline:** parse → analyse (names, types, privileges) → logical plan → physical plan → execute. Plans are plain
-  data, so they can be shown, recorded and shipped between nodes (§11.5).
-
-Example:
-
-```sql
-SELECT p.name, r.title, vec_score(d.embedding, :q, 'cosine') AS score
-FROM GRAPH_TABLE (org
-       MATCH (p IS person)-[a IS authored]->(r IS report)
-       WHERE p.team = 'research'
-       COLUMNS (p.name, r.id AS report_id, r.title)) AS g
-JOIN report_doc d ON d.report_id = g.report_id
-ORDER BY score DESC
-LIMIT 10;
-```
+**SQL is a compatibility layer, if it is built at all** (for JDBC and Postgres-wire tools, §17 Q4). It would expose
+entity types as tables, graphs through SQL/PGQ (SQL:2023) `GRAPH_TABLE(g MATCH ...)`, and vector search through
+pgvector-style operators, with a hand-written recursive-descent parser.
 
 ### 3.2 Entities
 
@@ -123,7 +130,8 @@ record Ship(Position position, Velocity velocity, Hull hull) {}
 - **An `@Entity` type is a table, an entity is a row, and its fields are columns.** ECS calls the columns
   components; the API doesn't, so the word "component" keeps its `vexelray-runtime` meaning (`@Component`, an actor
   in the tick). An entity is data, never a daemon: anything with a thread is a daemon or a job, anything with an id
-  is data.
+  is data. Every entity has an entity ID (§3.4) whose classifier names its base type, so gaining or losing
+  components never changes it.
 - **Gaining and losing components** follows Pontif's type extension: the components an entity *may* gain are
   declared ahead of time as extensions of its type. Gaining one is promotion and must supply the component's data;
   losing one is demotion and is always allowed. Every combination an entity can have is therefore known at compile
@@ -138,7 +146,8 @@ record Ship(Position position, Velocity velocity, Hull hull) {}
 
 ### 3.3 Hierarchies (opt-in)
 
-An entity type can declare a **parent**: its primary key then begins with its parent's key, as in Megastore's
+An entity type can declare a **parent**: its storage key is then its parent's storage key followed by its own ID
+(§3.4), as in Megastore's
 entity groups, Cloud Datastore's ancestor paths and Spanner's interleaved tables.
 
 ```
@@ -155,42 +164,106 @@ entity groups, Cloud Datastore's ancestor paths and Spanner's interleaved tables
 - **Proofs are easier on a tree:** one parent per node and no cycles, so traversals terminate, properties hold by
   induction over subtrees (aggregates, invariants, access granted at a node covering everything below), cascading
   delete is one range, and every entity has exactly one path.
-- **Moving an entity to a new parent changes its key**: a delete and re-insert of its whole subtree. Hierarchy is for
-  stable parents (an order belongs to its customer forever); relationships that change are graph edges (§4).
+- **Moving an entity to a new parent changes its storage key**, though never its ID: a delete and re-insert of its
+  whole subtree. Hierarchy is for stable parents (an order belongs to its customer forever); relationships that
+  change are graph edges (§4).
+- **Lookup by ID alone** needs an index from ID to storage key, since a bare ID does not name its parents. Every
+  hierarchical type keeps one (§17 Q19).
 
 The same entity can be in a hierarchy and in any number of graphs. Both are opt-in, per relationship. A game's scene
 hierarchy is this tree: a transform system walks subtrees in key order, which is also the order it wants memory in.
+Vector sets (§5.1) and co-located edges (§4.3) are hierarchies too.
+
+### 3.4 Identity: the entity ID
+
+Every entity, and so every row, node and edge entity, is identified by an **entity ID** the engine assigns on insert.
+It never changes and is never reused.
+
+| Part | Meaning |
+|---|---|
+| **Timestamp** | Physical time of allocation, in milliseconds. |
+| **Classifier** | The entity's base type, as the catalog numbers it. |
+| **Generator** | The unique id of the daemon that allocated it (in practice, of the runtime instance and daemon). |
+| **Sequence** | A counter local to the generator. |
+
+- **Globally unique without coordination.** Generators are unique, and a generator never issues the same timestamp
+  and sequence twice, across restarts too, including IDs handed to transactions that later aborted (§17 Q18).
+- **Sortable.** The timestamp comes first, so IDs sort by allocation time across the whole database. Roughly:
+  allocation is not commit, and generators' clocks differ by up to `max_offset`.
+- **Small, and widened without rewriting.** IDs start at 96 bits and can be widened to 128 later. A 96-bit ID is the
+  128-bit ID with its last 32 bits zero, so widening keeps every existing ID verbatim, only padded (layout below).
+- **Order-preserving as big-endian bytes**, at either width, so the key encoding needs no transform. Padding at the
+  end keeps the order: a 96-bit ID sorts exactly where its padded form does.
+
+| Bits | 96-bit ID | Added by the 128-bit form |
+|---|---|---|
+| 0–47 | Timestamp: milliseconds since the Unix epoch (about 8,900 years) | |
+| 48–63 | Classifier (65,536 entity types) | |
+| 64–79 | Generator, low 16 bits | |
+| 80–95 | Sequence, low 16 bits (65,536 per millisecond per generator) | |
+| 96–111 | | Generator, high 16 bits |
+| 112–127 | | Sequence, high 16 bits |
+
+The two fields that can run out, generators and sequence, grow into the added bits. Zero there means exactly what the
+96-bit ID meant, so a generator keeps issuing across the upgrade with no renumbering. A generator that uses up its
+sequence within a millisecond borrows the next millisecond, as Snowflake does. In memory an `Id` is always two `long`s
+holding the 128-bit form, so widening changes the stored and wire encodings (a format version, §9), never the type.
+Until then, the last 32 bits must be zero and the encoding writes 12 bytes.
+- **Typed.** The classifier says what an ID refers to without a lookup: a `Ref<Person>` holding a report's ID is
+  refused, and an ID in a log, changefeed or audit record describes itself.
+- **Known before commit.** A new entity's ID is allocated when it is written, not when it commits, so one
+  transaction can create a node and the edges to it. Aborts leave gaps; nothing depends on IDs being dense.
+- **Hot spot.** Time-first keys put every new entity of a type at the end of its key range. On one node that is an
+  append and cheap; under range sharding it is a write hot spot, so types with heavy insert rates shard by hash, or
+  by a parent in a hierarchy (§11.1).
 
 ---
 
 ## 4. Graph model
 
-### 4.1 Graphs over tables
+A node and an edge are physically the same thing, an entity stored as a row, and logically different. What makes a
+row an edge is the role its references play in a graph, not how it is stored.
 
-A **property graph** is a named definition over existing tables:
+### 4.1 Nodes and edges
 
-- **Node tables:** any table. Each row is a node; its columns are its properties; the label defaults to the table name.
-- **Edge tables:** any table with at least two foreign keys, or a self-referencing one. Each row is an edge from the
-  row referenced by its source key to the row referenced by its destination key. The edge row's own columns are the
-  edge's properties.
-- **FK edges:** a plain foreign key column can also be declared as an edge, with no edge table and no properties.
+- **A node is an entity.** Any entity type can be a node type. Its fields are the node's properties; its label
+  defaults to the type name.
+- **A reference is a many-to-one edge, mapped by the node's ID.** An entity's `Ref<T>` field (a foreign key) is an
+  edge from that entity to the one it names. Node and edge are the same row with the same ID: on the graph, a node
+  with a one-way arrow. The edge has no identity or properties of its own beyond its node's.
+- **An edge entity is a many-to-many edge, mapped by the edge's own ID.** It is a join entity whose type declares two
+  of its references as source and target. Each row is one edge with its own ID, so it has properties, a vector set
+  (§5), permissions and history like any entity. Parallel edges between the same pair are separate entities.
+- **An edge entity is also a node.** Another edge can point at it, so statements about relationships ("Bob disputes
+  *Ada authored report 7*") need no extra mechanism.
 
-A row can appear in any number of graphs. Defining a graph creates **adjacency indexes** (out-edges and in-edges per
-node, by edge label). Those are ordinary indexes, maintained in the writing transaction, so the graph can never be
-out of step with the rows.
+```java
+@Entity record Person(String name, Ref<Team> team) {}        // node; team is a many-to-one edge
+@Entity record Report(String title) {}                       // node
+@Edge   record Authored(@Source Ref<Person> author,          // many-to-many edge: its own ID,
+                        @Target Ref<Report> report,          // properties and vectors
+                        Instant at) {}
+```
 
-### 4.2 Free-standing nodes and edges
+(Indicative.) A **graph** is a named, compile-time declaration of node types and edge types, references and edge
+entities alike. An entity can be in any number of graphs. Declaring a graph creates **adjacency indexes** (out-edges
+and in-edges per node, by edge type) where storage does not already provide them: a reference's out-edge is the field
+itself, so only its in-edges need an index. They are ordinary indexes, maintained in the writing transaction, so the
+graph can never be out of step with the rows.
 
-Nodes and edges that do not correspond to an application row live in system tables owned by the graph
-(`<graph>.$node`, `<graph>.$edge`) with typed property columns. An edge may connect any mix of table-backed and free
-nodes. Because they are rows, they get MVCC, logging, replication and permissions for free.
+### 4.2 Deletes are reference rules
 
-### 4.3 Cascading rules
+Every edge is made of references, so what deleting a node does to its edges is each reference's declared `on delete`
+rule: `RESTRICT` (default: the delete fails), `CASCADE` (the referring entity, an edge entity for example, is deleted
+too) or `SET NULL` (for an optional reference). There is no separate graph cascade rule. Updating a reference moves
+the edge in the adjacency indexes in the same transaction.
 
-- **Update a row:** its node's properties change in the same transaction (they are the same data).
-- **Update an edge row's foreign keys:** the adjacency index moves the edge in the same transaction.
-- **Delete a node row that has edges:** governed by a per-graph rule, either `RESTRICT` (default, the delete fails) or
-  `CASCADE` (edges that are free-standing or FK-derived are removed). Edge *tables* follow their own FK rules.
+### 4.3 Co-locating edges with their source
+
+An edge entity type can declare its source as its parent (§3.3). Its storage key then begins with the source's, so a
+node's out-edges of that type are one range scan with no index, and live on the source's shard; only in-edges need an
+index. The cost is the hierarchy's: lookup by the edge's ID alone goes through the ID index, and changing the source
+is a delete and re-insert. Without the declaration an edge entity is stored by its ID and indexed both ways.
 
 ### 4.4 Traversal and security
 
@@ -202,17 +275,29 @@ network round trip per hop. §11.2 covers co-location to avoid that.
 
 ## 5. Vector model
 
-### 5.1 Storage
+### 5.1 Vector sets
 
-`vector(elem, dims)` is a column type. Every value in a column (and therefore in any index over it) has the same
-element type and dimension count.
+Every entity has a **set of vectors**, empty by default. Each vector in the set has:
 
-- **Element types (MVP):** `float32`, `float16`, `int8`. `binary` (1 bit per dimension) later.
-- **Stored denormalised:** the raw vector *v* exactly as written.
-- **Coefficient:** the engine computes and stores *c* = 1/‖*v*‖ on every write, so *c*·*v* is the unit vector.
-  A zero vector stores *c* = 0 and is excluded from cosine scoring.
-- **Quantised types:** an `int8` vector also carries its quantisation scale. The coefficient is computed from the
-  dequantised values so scoring modes mean the same thing for every element type.
+- an **embedding key**, naming the embedding space it lives in (§5.5) and so its element type and dimension count.
+  An entity holds at most one vector per key;
+- an optional **instruction**: the task prefix an instruction-tuned model was given when computing it ("Represent
+  this document for retrieval"). It is one of the vector's inputs, so changing it makes the vector stale, like a
+  change to its source fields (§5.5);
+- the raw vector *v*, stored denormalised, exactly as written;
+- its **coefficient** *c* = 1/‖*v*‖, computed by the engine on every write, so *c*·*v* is the unit vector. A zero
+  vector stores *c* = 0 and is excluded from cosine scoring.
+
+Further:
+
+- **Element types (MVP):** `float32`, `float16`, `int8`. `binary` (1 bit per dimension) later. An `int8` vector also
+  carries its quantisation scale, and its coefficient is computed from the dequantised values, so scoring modes mean
+  the same thing for every element type.
+- **Vectors are rows, children of their entity** (§3.3): the storage key is the entity's, then the embedding key.
+  Loading an entity's vectors is one range scan, they live on its shard, and deleting the entity deletes them.
+  Which embedding keys an entity type may hold is declared with the embedding spaces (§5.5), not as columns.
+- **Chunks are entities.** A long document does not get many vectors under one key. Its chunks are entities of their
+  own, children of the document (§3.3), each with its own vector set, and the index is over the chunks.
 
 ### 5.2 Scoring modes
 
@@ -226,6 +311,8 @@ The query chooses how length counts. The executor derives every mode from the sa
 | `l2_unit` | ‖*cₐa* − *c_bb*‖ | Distance between directions. Ranks identically to `cosine`. |
 
 ### 5.3 Indexes
+
+A vector index covers one embedding key, over every entity that holds a vector under it.
 
 - **Flat (exact):** a scan with SIMD-friendly loops. Always available, and the correctness baseline for tests.
 - **HNSW (approximate):** built for **one declared metric**. A query in a different mode either uses the index with
@@ -245,11 +332,11 @@ The query chooses how length counts. The executor derives every mode from the sa
 
 ### 5.4 Embeddings address entities; keys identify them
 
-A knowledge base is entities as rows, connected as graph nodes and edges, and found by embedding. An embedding is a
-component an entity gains by promotion (§3.2), which must supply the actual vector. Re-embedding with a new model is
-a second extension beside the first, matching §5.1's one element type and dimension count per index (§5.5).
+A knowledge base is entities as rows, connected as graph nodes and edges, and found by embedding. An entity's
+embeddings are its vector set (§5.1). Re-embedding with a new model adds a vector under a new embedding key beside
+the old one (§5.5).
 
-**The primary key stays the identity.** Embeddings move when the model changes and are not unique, so an identity
+**The entity ID stays the identity.** Embeddings move when the model changes and are not unique, so an identity
 built on them would break every edge that points at it. Embeddings are how entities are *addressed*:
 
 - **Entity resolution:** a new mention is matched to its nearest existing entity; above a cosine threshold it links
@@ -258,8 +345,8 @@ built on them would break every edge that points at it. Embeddings are how entit
 - **Traversal steered by meaning:** start at the entities nearest a query, follow edges, and rank neighbours by
   similarity at each hop. This is one query in one transaction model, not a vector store and a graph database
   joined by hand.
-- **Edges carry embeddings too:** an edge row (§4.1) can have its own vector, so relationships are searchable by
-  meaning as well as entities.
+- **Edges carry embeddings too:** an edge entity (§4.1) has its own vector set, so relationships are searchable by
+  meaning as well as entities. A reference edge shares its node's.
 
 Updating a fact, its edges and its embedding is one commit, so text and vector never disagree. That holds for every
 *synchronous* embedding version; §5.5 covers versions filled in afterwards.
@@ -270,19 +357,24 @@ A semantic index has **several embedding versions live at once**, and a new one 
 others keep serving.
 
 - **A version is an embedding space:** model, model version, element type, dimension count and any preprocessing,
-  under a name (`doc.embedding@v2`). Each version is its own vector column (a declared extension, §3.2) with its own
-  indexes. Vectors from different spaces are not comparable, so the space is part of the type: a query names one
-  version (or gets the default), its query vector carries that version's name, and a mismatch is refused.
-- **Declared sources.** A version declares the columns it is computed from (and, if any, the edges). A change to a
-  source column makes that row's vector in that version **stale**, and each vector records the row version it was
-  computed from. Deriving the sources from the code instead of declaring them is close to `vexelray-runtime`'s Q21.
+  under an **embedding key** (`doc@v2`). Its vectors are the entries under that key in each entity's vector set
+  (§5.1), with their own indexes. Vectors from different spaces are not comparable, so the space is part of the type:
+  a query names one version (or gets the default), its query vector carries that version's key, and a mismatch is
+  refused.
+- **Declared sources.** A version declares the entity types it applies to and the fields it is computed from (and,
+  if any, the edges). A change to a source field, or to the vector's instruction, makes that entity's vector in that
+  version **stale**, and each vector records the entity version it was computed from. Deriving the sources from the
+  code instead of declaring them is close to `vexelray-runtime`'s Q21.
 - **Synchronous or asynchronous, per version.** A synchronous version must be supplied in the writing transaction,
   which fails without it; §5.4's "one commit" guarantee is about these. An asynchronous version is filled by an
   **embedder**: a client that tails the changefeed (§11.4), computes vectors and writes them back as low-priority
   streamed micro-commits (§7.2). The engine runs no models.
-- **Stale writes are refused by the ordinary rules.** An embedder's write reads the source row and writes the vector
-  in one transaction, so if the row was edited meanwhile the write conflicts (§6.4) and the row is queued again. A
-  vector never lands on text it was not computed from.
+- **Stale writes are refused.** A vector is its own row (§5.1), so an edit to the entity and a vector write do not
+  collide as writes. Instead an embedder's write is conditional on the entity version it was computed from still
+  being the newest, and the sequencer checks the condition like a write conflict (§6.4): if the entity was edited
+  meanwhile, the write is refused and the entity is queued again. A vector never lands on text it was not computed
+  from, and model inference need not fit inside X, since the condition is on a version, not on a snapshot the
+  embedder holds open.
 - **Coverage.** Each asynchronous version publishes a **coverage watermark**: the timestamp up to which every row has a
   current vector. It is separate from the index's applied watermark (§10), which says only that the log has been
   applied. A query on a version at snapshot *T* waits for coverage ≥ *T*, like a remote index (§11.3), or with a hint
@@ -448,7 +540,7 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 - **Version store:** log-structured, an in-memory sorted buffer that flushes to immutable sorted segment files,
   merged in the background. Keys are `(table, row key, commit timestamp descending)`, which makes "newest version at
   or below *S*" one seek. Version GC happens during merges, using the horizon from §6.3 and §7.4.
-- **Secondary and graph indexes:** the same structure, keyed by index key plus primary key, versioned like rows.
+- **Secondary and graph indexes:** the same structure, keyed by index key plus the row's key, versioned like rows.
 - **Vector indexes:** their own files (HNSW layers, quantised blocks) with a per-index log position, rebuilt or
   caught up from the log after a crash.
 - **Page and file format:** versioned from the first release; every file carries a format version and checksum.
@@ -467,7 +559,7 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 All index kinds (B-tree, graph adjacency, vector, and future ones such as full-text) implement one SPI:
 
 - `apply(change, commitTs)`: apply one committed row change.
-- `scan(predicate, snapshot)` → primary keys plus optional scores.
+- `scan(predicate, snapshot)` → entity IDs plus optional scores.
 - `cost(predicate)`: estimate for the planner.
 - `watermark()`: highest timestamp fully applied.
 - `rebuild(source)`: rebuild from the row store.
@@ -569,7 +661,7 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
 ### 12.2 Authorisation: internal
 
 - **Roles and grants** on databases, schemas, tables, columns, graphs and indexes.
-- **Row-level security** policies, enforced at row access, so they cover SQL scans, graph hops (§4.4) and vector
+- **Row-level security** policies, enforced at row access, so they cover queries, graph hops (§4.4) and vector
   results (§5.3) alike.
 - **Engine privileges:** `TRUSTED_CLOCK` (§6.2), `COMMIT_PRIORITY` (§7.3), `READ_UNCOMMITTED`, `AUDIT_READ`, and
   cluster administration.
@@ -618,7 +710,7 @@ enforces it. Modules fall into three layers, and only the top two ever depend on
 | `knowledge-shard` | One shard assembled from the above. | Slice 1 |
 | `knowledge-testkit` | Driver threads, fault-injecting files, manual clock, history checkers. Test use only. | Slice 1 |
 | `knowledge-index-graph` / `-vector` | Adjacency and vector indexes. | Later |
-| `knowledge-sql` / `knowledge-exec` | Parser, analyser, planner; executor including scatter-gather. | Slice 2 on |
+| `knowledge-query` / `knowledge-exec` | The typed query interface, analyser, planner; executor including scatter-gather. | Slice 2 on |
 | `knowledge-auth` | Users, roles, grants, row-level security, built-in authenticator. | Later |
 | `knowledge-raft` | Log replication. | Later |
 
@@ -647,10 +739,10 @@ with its own plan in `docs/plans/`:
 | **M0** | Skeleton | Modules build; architecture test enforces layering; a trivial binary builds with `native-image` in CI. |
 | **M1** | Storage | Log, version store, crash recovery, tables with typed rows, primary-key and B-tree access. Crash tests, including killing the native binary mid-write. |
 | **M2** | Transactions | HLC, snapshot isolation, deadline X, conflict ranking, sync and async commits, idempotency keys, read tracking. Concurrency tests check for anomalies. |
-| **M3** | SQL | Parser, planner, executor for the defined subset; `EXPLAIN` and audit records. |
-| **M4** | Graph | `CREATE PROPERTY GRAPH`, adjacency indexes, free nodes and edges, `GRAPH_TABLE ... MATCH`, cascade rules. |
-| **M5** | Vectors | Vector type, coefficients, scoring modes, flat index, then HNSW with re-scoring and filtering. Recall measured against flat. Several embedding versions per semantic index, synchronous versions, default switch (§5.5). |
-| **M6** | Auth | Built-in authentication, roles, grants, row-level security across SQL, graph and vector; engine privileges. |
+| **M3** | Objects and queries | `@Entity` types and references through the processor; the typed query interface (§3.1), planner and executor; `EXPLAIN` and audit records. |
+| **M4** | Graph | Edge entities and references as edges, graph declarations, adjacency indexes, source co-location, traversal queries, reference delete rules. |
+| **M5** | Vectors | Vector sets with embedding keys and instructions, coefficients, scoring modes, flat index, then HNSW with re-scoring and filtering. Recall measured against flat. Several embedding versions per semantic index, synchronous versions, default switch (§5.5). |
+| **M6** | Auth | Built-in authentication, roles, grants, row-level security across queries, graph and vector; engine privileges. |
 | **M7** | Server | Wire protocol, Java client, streamed micro-commits with changefeeds, priority transactions. Asynchronous embedding versions: embedders, backfill, coverage watermark (§5.5). |
 | **M8** | Replication | Raft per shard, quorum commits, follower reads by watermark. |
 | **M9** | Horizontal | Sharding, scatter-gather, co-sharding, distributed `SERIALIZABLE`. |
@@ -700,9 +792,12 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
    commits take at least that window. *Provisional: committed always wins.*
 2. **Defaults for X, R, `max_offset` and the ranking clamp δ (§6.2),** and whether X is per database, per role or per
    session. *Provisional: X = 10 s, R = 5 min (cap 1 h), `max_offset` = 500 ms, δ = `max_offset`, per engine.*
-3. **Delete cascade default for graph nodes** (`RESTRICT` vs `CASCADE`, §4.3).
-4. **Postgres wire compatibility.** Worth the cost for tool support, or JDBC only?
-5. **Free-node property typing.** Fixed typed columns per graph, or a `json` property bag?
+3. ~~Delete cascade default for graph nodes.~~ **Decided:** edges are references, so deletes follow each
+   reference's `on delete` rule, default `RESTRICT` (§4.2).
+4. **Postgres wire compatibility.** Worth the cost for tool support, or JDBC only? Lower priority now that the
+   object model is the interface (§3.1).
+5. ~~Free-node property typing.~~ **Decided:** there are no free-standing nodes or edges; every node is an entity
+   and every edge a reference or an edge entity (§4.1).
 6. **Vector API under native-image.** Verify support; decide whether SIMD is in the MVP.
 7. **Shard split and rebalancing policy** (automatic by size and load, or manual).
 8. **Untrusted clients and streaming.** May untrusted clients use streamed micro-commits, and with what limits?
@@ -711,10 +806,10 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
    *Provisional: hand-written formats in slice 1.*
 10. **Runtime spawning.** In-VM, child process, or both; one binary or one per runtime kind; how a child's failure
     reaches its parent. Owned by `vexelray-runtime` as its Q12, Q13 and Q14.
-11. **The query language and the protocol DSL (§3.1, §16.1).** One language for queries and protocols, built on
-    Pontif and Cardinal, with proofs as build output, or SQL as planned? If the former: does SQL return as a
-    compatibility layer for JDBC and Postgres-wire tools, and where does the timeline construct live? Needed before
-    slice 2.
+11. **The query language and the protocol DSL (§3.1, §16.1).** *Decided:* the interface is a typed object model,
+    like JPA rather than JDBC, and SQL is at most a compatibility layer. *Open:* is the typed query language the
+    protocol DSL's (one language for queries and protocols, built on Pontif and Cardinal, with proofs as build
+    output), or a Java query API of its own? Where does the timeline construct live? Needed before slice 2.
 12. **A columnar memory layout.** SIMD systems over entities (§3.2) want struct-of-arrays columns; the durable store
     is rows. A columnar in-memory table for hot data, with the row store beneath for durability, is the likely
     shape. Slice 1's interfaces should not assume rows all the way up.
@@ -726,6 +821,18 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     external clients on the changefeed; the engine runs no models.*
 16. **Queries on a partly covered embedding version (§5.5).** Wait for coverage, return partial results with their
     coverage, or fall back to the default version? *Provisional: wait, with a hint to accept partial results.*
+17. **Entity ID layout (§3.4).** *Decided:* 96 bits now, widened to 128 by zero-padding with existing IDs kept
+    verbatim. *Provisional:* the bit allocation in §3.4's table; when to widen (a generator or classifier count
+    nearing its limit), and whether a database widens all at once or reads both widths for a time.
+18. **ID generators (§3.4).** How generator ids are handed out and kept unique. 16 bits is too few to never reuse,
+    so a generator id is a lease: reusable once its last holder's reserved timestamps have passed, since the
+    timestamp then keeps the IDs apart. Where the lease registry lives (the catalog?) is open;
+    how a generator survives a restart without reissuing an ID it handed to a transaction that then aborted; and how
+    a remote client gets IDs before commit without a round trip per insert. *Provisional: one generator per shard,
+    its id in the shard's manifest; it reserves timestamps ahead in the log and resumes above the last reservation.
+    Later, gateways lease blocks of IDs to their clients.*
+19. **Finding a hierarchical entity by ID alone (§3.3).** An ID index per hierarchical type, as provisional, or IDs
+    that carry their root so the path can be found without one?
 
 ---
 
@@ -741,4 +848,6 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 - **Megastore** entity groups, **Cloud Datastore** ancestor paths, **Spanner** interleaved tables: hierarchical keys.
 - **Bevy, Unity DOTS, flecs:** archetype ECS and systems scheduled by declared component access.
 - **P, Ivy, IronFleet:** protocol languages and proved distributed-system implementations.
+- **JPA / Jakarta Data:** the object-model interface, without its reflection and proxies. **Twitter Snowflake IDs**
+  and ULIDs: time-sortable, coordination-free identifiers.
 - **Erlang/OTP, Microsoft Orleans:** shared-nothing actors at scale.

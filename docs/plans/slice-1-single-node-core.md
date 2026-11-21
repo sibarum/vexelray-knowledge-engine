@@ -34,8 +34,10 @@ All of these are green, checked by tests, not by eye:
 
 **In:**
 
-- Tables with typed columns, primary keys, `NOT NULL`, and unique and non-unique secondary indexes.
-- Types: `bool`, `int4`, `int8`, `float8`, `text`, `bytes`, `uuid`, `timestamp` (UTC microseconds).
+- Tables with typed columns, `NOT NULL`, and unique and non-unique secondary indexes. Every row is identified by an
+  engine-assigned **entity ID** (architecture.md §3.4); a natural key is a unique index.
+- Types: `bool`, `int4`, `int8`, `float8`, `text`, `bytes`, `uuid`, `timestamp` (UTC microseconds), `id`.
+- The entity ID and its generator.
 - The catalog as system tables (everything is a row, architecture.md §1). DDL: create table (with its indexes), drop
   table, add a nullable column.
 - Point reads, primary-key range scans and index scans, at a snapshot.
@@ -49,12 +51,13 @@ All of these are green, checked by tests, not by eye:
 
 | Not in slice 1 | Where |
 |---|---|
-| SQL | Slice 2 (architecture.md M3) |
+| The typed object model (`@Entity`, `Ref<T>`, the processor) and queries | Slice 2 (architecture.md M3) |
+| Edges and vector sets | Graph and vector slices. Both are rows over this core: references, edge entities, and vectors stored as child rows. |
 | Foreign keys and check constraints | Slice 2. FK checks race with deletes under MVCC and want the read-set machinery exercised first. |
 | Online `CREATE INDEX` on a populated table | Slice 2. It is the same catch-up-from-the-log pattern remote indexes need (architecture.md §11.3). |
 | `SERIALIZABLE` validation, `READ UNCOMMITTED` | Later. Read sets are recorded from the start. |
 | Priority transactions, streamed micro-commits, changefeeds | With the server slice: they need privileges and a wire. |
-| `decimal`, `json`, arrays, `vector` | Later slices. The row format reserves type tags for them. |
+| `decimal`, `json`, arrays | Later slices. The row format reserves type tags for them. |
 | Graph, vectors, auth, wire, replication, sharding | Later slices. |
 | `vexelray-runtime` daemons | When the runtime reaches R3 to R5 (its `docs/plans/clean-slate.md` §4.1, R6). |
 
@@ -88,6 +91,8 @@ revisit, and the doc says so where it matters.
 | When a read at T may be served | Only when the **applied watermark** has reached T: every commit stamped at or below T is applied, including batches stamped but still waiting for their log force. Waiting for the clock alone is not enough (Lean counterexample `clock_wait_not_enough`, architecture.md §6.2). A snapshot above the clock therefore waits too, bounded by `max_offset`. |
 | Trusted commit stamps | A proposed stamp only ever moves a commit later: every commit timestamp is above the clock. For ranking it counts as `max(stamp, now − δ)`, δ = `max_offset` (architecture.md §6.2). |
 | Per-client starvation | Not addressed in slice 1 beyond reporting conflicts; the escalation fix is architecture.md §17 Q14. A test documents the starving execution. |
+| Entity ID layout (arch. Q17) | **96 bits: 48-bit millisecond timestamp, 16-bit classifier, 16-bit generator, 16-bit sequence**, widenable to 128 by zero-padding (architecture.md §3.4). `Id` holds the 128-bit form in two `long`s; the encoding writes 12 bytes and rejects nonzero padding. The classifier is the table's catalog id. |
+| ID generators (arch. Q18) | **One generator per shard**, its id fixed in the shard's manifest (no lease registry on one node). It reserves timestamps ahead with a small log record and on recovery resumes above the last reservation, so no ID is issued twice, including one handed to a transaction that aborted. |
 | Hierarchies | In scope for keys only: the encoding guarantees the prefix property (§7.1). Declaring parents in DDL comes with slice 2. |
 
 ---
@@ -99,12 +104,12 @@ downward only.
 
 | Module | Contents | Depends on |
 |---|---|---|
-| `knowledge-api` | Value types, column types, table and index definitions, the public interfaces of §6 (`Engine`, `Txn`, `Outcome`), error types | JDK only |
+| `knowledge-api` | Value types, the entity ID (`Id`), column types, table and index definitions, the public interfaces of §6 (`Engine`, `Txn`, `Outcome`), error types | JDK only |
 | `knowledge-encoding` | Order-preserving key encoding, row codec, varints, CRC32C framing | `-api` |
 | `knowledge-time` | `Hlc`, `Timestamp`, `PhysicalClock`, `TimestampCache` | `-api` |
 | `knowledge-storage` | `FileIO`, log writer and reader, memtable, segment writer and reader, manifest, merge iterator, flusher and compactor (step-driven), recovery | `-encoding`, `-time` |
 | `knowledge-index` | The index SPI (architecture.md §10) and the B-tree secondary index over the version store | `-storage` |
-| `knowledge-txn` | Catalog, transactions, read path, write buffer, the commit sequencer (validation, ranking, group commit), idempotency table, deadline | `-index` |
+| `knowledge-txn` | Catalog, ID generator, transactions, read path, write buffer, the commit sequencer (validation, ranking, group commit), idempotency table, deadline | `-index` |
 | `knowledge-shard` | One shard assembled: `ShardEngine` implementing `Engine`, wiring storage, indexes and txn. What a shard-replica runtime's daemons will host later. | `-txn` |
 | `knowledge-testkit` | `LocalDriver` (plain threads stepping the shard), `FaultyFileIO`, `ManualClock`, the history recorder and checkers | `-shard` (test-scope users only) |
 | `knowledge-acceptance` | The native workload binary and the kill test | `-shard`, `-testkit` |
@@ -119,20 +124,19 @@ downward only.
 ```java
 Engine engine = ShardEngine.open(ShardConfig.at(dir), driver);
 
-engine.ddl(Ddl.createTable("person")
-        .column("id", ColumnType.INT8).notNull()
+engine.ddl(Ddl.createTable("person")                       // every row gets an entity ID
         .column("name", ColumnType.TEXT).notNull()
         .column("email", ColumnType.TEXT)
-        .primaryKey("id")
-        .uniqueIndex("person_email", "email"));
+        .uniqueIndex("person_email", "email"));             // a natural key is a unique index
 
+Id ada;
 try (Txn t = engine.begin(TxnOptions.snapshot())) {          // snapshot = now, server-assigned
-    t.insert("person", Row.of(1L, "Ada", "ada@example.org"));
+    ada = t.insert("person", Row.of("Ada", "ada@example.org")); // ID known before commit
     Outcome o = t.commit(CommitOptions.sync().idempotencyKey(key)); // blocks until durable
 }
 
 try (Txn t = engine.begin(TxnOptions.snapshot())) {
-    Optional<Row> ada = t.get("person", Key.of(1L));
+    Optional<Row> row = t.get("person", ada);
     try (Cursor c = t.scanIndex("person_email", KeyRange.prefix("ada"))) { ... }
     CompletableFuture<Outcome> f = t.commitAsync(CommitOptions.async());
 }
@@ -156,7 +160,10 @@ try (Txn t = engine.begin(TxnOptions.snapshot())) {
   key's encoding, and the range that prefix starts holds exactly the keys extending it and nothing else. This is what
   makes hierarchical keys work (architecture.md §3.3): a parent's key is a prefix of every descendant's, and a
   subtree is one range scan. It is fixed now because changing it later means changing the on-disk format.
-- **Version keys:** `tableId | encodedKey | ~commitTs`. The inverted timestamp sorts newest first, so "newest version
+- **Entity IDs** encode as their 12 bytes, big-endian, which is already order-preserving. The format version of
+  each file says the width, so a later 128-bit format reads these as zero-padded.
+- **Version keys:** `tableId | encodedKey | ~commitTs`, where the key is the row's ID (or, for a hierarchy, its
+  parent's key followed by its ID). The inverted timestamp sorts newest first, so "newest version
   at or below S" is one seek.
 - **Index keys:** `indexId | encodedIndexColumns | encodedPrimaryKey | ~commitTs`, versioned exactly like rows, with
   tombstones when an update moves an entry. Index reads at S are exact, with no recheck against the row.
@@ -192,7 +199,8 @@ try (Txn t = engine.begin(TxnOptions.snapshot())) {
 
 ### 7.4 Catalog (`knowledge-txn`)
 
-System tables `$table`, `$column` and `$index` hold the schema as rows, with ids allocated from a `$sequence` row.
+System tables `$table`, `$column` and `$index` hold the schema as rows, with ids allocated from a `$sequence` row. A
+table's id is the classifier in its rows' entity IDs.
 The schema at snapshot S is read like any data, and a versioned cache avoids decoding it per statement. Dropping a
 table writes a catalog tombstone; its data is removed by a later compaction.
 
@@ -202,6 +210,8 @@ table writes a catalog tombstone; its data is removed by a later compaction.
   max_offset]`, else the transaction is refused.
 - **Reads** at snapshot S wait until the applied watermark reaches S (§4), then go through the timestamp cache and
   are recorded in the read set (keys and ranges).
+- **Insert** allocates the new row's entity ID from the shard's generator at write time, so the transaction knows it
+  before commit. An abort leaves a gap.
 - **Writes** are buffered in the transaction, with read-your-own-writes inside it. Constraint checks that need
   only the transaction's own data (`NOT NULL`, types) run at write time.
 - **Commit** hands the write set to the **sequencer**, the shard's single writer. Each step it takes a batch of
@@ -237,6 +247,9 @@ from starters when the runtime arrives.
   composite keys, and that the prefix property (§7.1) holds, including for text containing `0x00` and for empty
   and null parts.
 - Row codec round trips, including rows written before a column was added.
+- Entity IDs: byte order equals ID order; a 96-bit ID padded to 128 bits keeps its value and its order among other
+  IDs; sequence exhaustion within a millisecond borrows the next one; IDs are unique across crashes and restarts, including IDs handed to
+  transactions that aborted; the generator resumes above its last reservation.
 - HLC monotonicity and `max_offset` refusal under `ManualClock`.
 - Log: round trip, torn tail truncation, a corrupted middle record detected.
 - Segments, manifest replacement, the merge iterator, GC keeping exactly the right versions around a horizon.
@@ -300,11 +313,11 @@ Each step ends with `mvn verify` green and a commit on `develop`.
 | Step | Deliverable | Done when |
 |---|---|---|
 | **S0 Skeleton** | Parent POM (Java 25; `linux-build-output` profile as in the siblings; `native` profile with `native-maven-plugin` 0.10.3), every module of §5 (empty where empty), the guards, a trivial native main in `-acceptance` | `mvn verify` and `-Pnative verify` green; each guard shown red |
-| **S1 Encoding and types** | `-api` types and definitions; `-encoding` keys, rows, varints, framing | §8.1 encoding and codec tests |
+| **S1 Encoding and types** | `-api` types, definitions and `Id`; `-encoding` keys, rows, varints, framing | §8.1 encoding and codec tests |
 | **S2 Time** | `Hlc`, `Timestamp`, `PhysicalClock`, `ManualClock`, `TimestampCache` | §8.1 time tests |
 | **S3 Log** | `FileIO`, `FaultyFileIO`, log writer, reader, recovery to a list of commits | Log tests; crash suite on the log alone |
 | **S4 Version store** | Memtable, segments, manifest, flusher, merge iterator, compactor with GC | Store tests; crash suite through flush and compaction |
-| **S5 Catalog and transactions** | System tables, DDL, `Txn`, read path with the applied watermark, write buffer, sequencer, idempotency, deadline, `ShardEngine` | Sequencer tests including the Lean regressions; differential tests against the Lean model (§8.1a); lost-update and snapshot-consistency checks |
+| **S5 Catalog and transactions** | System tables, DDL, the ID generator, `Txn`, read path with the applied watermark, write buffer, sequencer, idempotency, deadline, `ShardEngine` | Sequencer tests including the Lean regressions; differential tests against the Lean model (§8.1a); lost-update and snapshot-consistency checks |
 | **S6 Indexes** | Index SPI, B-tree secondary index, unique constraint | Index tests; anomaly suite including index scans |
 | **S7 Hardening** | Full crash suite (§8.2), full anomaly suite (§8.3), the acceptance workload and kill test (§8.4) | §1 in full |
 
@@ -325,6 +338,6 @@ S1 and S2 are independent and can run in parallel. S3 needs S1; S4 needs S3; S5 
 
 ## 12. After this slice
 
-Slice 2 is SQL over this core (architecture.md M3) with foreign keys, check constraints and online index builds.
+Slice 2 is the typed object model and queries over this core (architecture.md M3) with foreign keys, check constraints and online index builds.
 In parallel, as soon as `vexelray-runtime` reaches R3, a small step moves `ShardEngine`'s stepped objects onto
 daemons in a `knowledge-shard-runtime` module, which is where the runtime's R6 starts.
