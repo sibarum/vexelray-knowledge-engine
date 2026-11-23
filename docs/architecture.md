@@ -66,7 +66,10 @@ or an entity of its own (§4). So the rule has no exceptions.
 | **Snapshot** | The HLC timestamp a transaction reads at. It sees every commit at or below it, and nothing above. |
 | **Deadline X** | Maximum lifetime of a normal write transaction, from snapshot to commit arrival. Configurable. |
 | **Read retention R** | How long old versions are kept for read-only snapshots. Configurable, separate from X. |
-| **Shard** | A partition of one table (horizontal distribution). Has a leader and replicas. |
+| **Shard** | One log with one sequencer, the owner of every key it holds. Holds placement units from any number of tables (§11.1). |
+| **Placement unit** | What is placed and moved between shards: a hierarchy subtree, an entity with its edges and vectors, or a group used together. Mapped to shards by the placement directory (§11.1). |
+| **Copy** | A log consumer filtered to some placement units: a full replica, a read copy of a few units, or an index node. Copies may overlap; ownership never does (§11.1). |
+| **Closed timestamp** | An owner's promise that no commit at or below it will appear on a unit. Trailing, at, or leading the clock; the visibility knob (§11.1.1). |
 | **Index node** | A node that hosts particular indexes for a table and serves queries on them (vertical distribution). |
 | **Watermark** | "This node has applied every commit at or below T." Published by every log consumer. |
 | **Gateway** | The node a client talks to. Plans, routes, merges, and keeps the client's clock in sync. |
@@ -159,8 +162,8 @@ entity groups, Cloud Datastore's ancestor paths and Spanner's interleaved tables
 - **Parent lookup** drops the last key part, with no index. **Child and subtree lookup** is one range scan, because
   the order-preserving key encoding places every descendant contiguously after its parent and nothing else in that
   range.
-- **A subtree lives on one shard** when the table is sharded by root key, so a transaction confined to one subtree
-  never needs a cross-shard protocol. This is §11.2's co-sharding made structural.
+- **A subtree lives on one shard:** it is one placement unit (§11.1), so a transaction confined to one subtree never
+  needs a cross-shard protocol. This is §11.2's co-sharding made structural.
 - **Proofs are easier on a tree:** one parent per node and no cycles, so traversals terminate, properties hold by
   induction over subtrees (aggregates, invariants, access granted at a node covering everything below), cascading
   delete is one range, and every entity has exactly one path.
@@ -214,8 +217,8 @@ Until then, the last 32 bits must be zero and the encoding writes 12 bytes.
 - **Known before commit.** A new entity's ID is allocated when it is written, not when it commits, so one
   transaction can create a node and the edges to it. Aborts leave gaps; nothing depends on IDs being dense.
 - **Hot spot.** Time-first keys put every new entity of a type at the end of its key range. On one node that is an
-  append and cheap; under range sharding it is a write hot spot, so types with heavy insert rates shard by hash, or
-  by a parent in a hierarchy (§11.1).
+  append and cheap; split by key range it would be a write hot spot, so placement spreads new units of types with
+  heavy insert rates by hash, or groups them under a parent in a hierarchy (§11.1).
 
 ---
 
@@ -515,7 +518,7 @@ It is **pessimistic**, so nothing already acknowledged is ever revoked:
 
 ### 7.4 Read-only snapshot
 
-Reads at a fixed timestamp, never conflicts, and may run on any replica whose watermark has reached it. Old versions
+Reads at a fixed timestamp, never conflicts, and may run on any copy whose watermark has reached it. Old versions
 are retained for **R**, with a hard cap; a query older than that fails with a "snapshot too old" error.
 
 ---
@@ -530,7 +533,8 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 - **Read-your-writes:** the session remembers the timestamp of its latest commit. Its next read, on any node, waits
   until that node's watermark covers it. A client never sees its own write disappear, even with async commits on a
   distributed cluster.
-- **Durability levels (configurable per database):** local log flush, quorum flush (default for sync).
+- **Durability levels (a default per database, overridable per placement unit, §11.1):** local log flush, quorum
+  flush (default for sync). Durability is separate from how fresh copies' reads are (§11.1.1).
 
 ---
 
@@ -609,26 +613,138 @@ hooks, portability rules, spawning) is specified in `vexelray-runtime`'s `docs/p
 - **Tooling:** ottermate and the Inspector attach to any runtime by its diagnostics link, and through discovery to the
   whole network.
 
-### 11.1 Shards and replication
+### 11.1 Shards, ownership and copies
 
-Each table is split into shards by key range or hash. Each shard's log is replicated by **Raft** to its replicas; the
-leader orders commits and runs conflict validation. A single-node deployment is one shard per table with no replicas.
+*Provisional (§17 Q7).* Partitioning and replication are one mechanism. A replica is a copy of all of a shard, a
+partition is a shard with no copies, and in between are copies of part of a shard, so shards may overlap. Two knobs
+set how closely a copy follows its owner. Placement starts from declarations and then follows use, and it is never
+allowed to do worse than a single shard (§11.1.3).
+
+- **A shard is one log with one sequencer, its owner.** It is a runtime (§11.0), and it holds placement units from
+  any number of tables. A single-node deployment is one shard holding every unit, with no copies.
+- **A placement unit is what is placed and moved:** a hierarchy subtree (§3.3), an entity with its parented edges
+  (§4.3) and its vectors (§5.1), or a group of entities the placer has found are used together. A **placement
+  directory**, a system table cached at gateways, maps units to shards. Time-first IDs (§3.4) do not keep related
+  entities next to each other in the key space, so placement is by directory, not by key range alone.
+- **Every key has exactly one owner at every timestamp. Ownership is a partition; copies are not.** The single
+  sequencer per key is what the commit proofs rest on (log order, no lost updates, committed always wins, §16.1).
+  Two owners for one key would be multi-master replication: conflict resolution across logs, and none of those
+  proofs. Duplication is for reads only.
+- **A copy is a log consumer filtered to a set of units.** A full Raft replica, a read copy of a few hot units on
+  another shard's machine, and a remote index (§11.3) are the same mechanism with different filters. Every copy
+  publishes a watermark and serves a read at *T* only once it has applied everything at or below *T* (§6.2).
+- **Two knobs per unit, kept apart:**
+  - **Durability:** how many copies must persist a commit before it is acknowledged (local flush, quorum; §8).
+    This is fault tolerance.
+  - **Visibility:** how far the owner's closed timestamp sits from its clock (§11.1.1). This is how fresh a copy's
+    reads are and what a write pays for it.
+
+  A unit can have quorum durability and stale reads, or present-time reads everywhere and one durable copy.
+
+#### 11.1.1 Visibility: the closed-timestamp offset
+
+The owner publishes a **closed timestamp** for each unit: a promise that no commit at or below it will ever appear. A
+copy can serve any read at or below the closed timestamp it has received, once its watermark reaches it, without
+asking the owner. Reads below a closed timestamp need no entry in the owner's timestamp cache (§6.2), since nothing
+can be written beneath them. The closed timestamp's offset from the owner's clock is the visibility knob:
+
+| Offset | Writes pay | Reads at a copy | Today's equivalent |
+|---|---|---|---|
+| **Trailing by δ** | Nothing extra | Exact up to δ old, or wait for the watermark | Follower reads, remote indexes |
+| **Zero** | Nothing extra | Present-time reads go to the owner | A single node |
+| **Leading by λ** | About λ per commit | Exact at the present, on any copy | Atomic replication |
+
+- **Leading works by stamping the future.** The owner stamps a commit at `T = now + λ`, still above its clock as
+  §6.2 requires, and sends it to every copy at once. Each copy applies it at *T*, so every copy switches at the same
+  timestamp. The commit is acknowledged once the owner's clock passes *T* plus `max_offset`, so any read that starts
+  after the acknowledgement, anywhere, has a timestamp at or above *T*. This is commit wait (Spanner) applied to
+  visibility, as in CockroachDB's global tables.
+- **λ has a floor.** Clocks cannot be synchronised better than the delay uncertainty allows (Lundelius–Lynch,
+  proved, §16.1), so the price of present-time reads everywhere can never fall below it.
+- **Knowing a copy is out of date is an expiry, not a notification.** A copy cut off by a partition cannot learn
+  of a write. It can know how long its values are good for: it serves them as current only up to the closed
+  timestamp it holds, and past that it waits, forwards to the owner, or refuses. Clock drift is bounded (§6.2), so
+  owner and copy agree on that point within `max_offset` without exchanging messages.
+- **A silent copy never blocks writes.** The owner stamps above what it has closed and does not wait for copies to
+  apply (only durability waits for them). A copy that misses a commit stops serving present-time reads at its last
+  closed timestamp; it does not hold up the unit.
+- **Tracked per unit, not per value.** The log carries every changed key, so a copy knows exactly which values
+  changed; the guarantee is stated per unit.
+- **The offset comes from declarations.** Read-mostly reference data leads, write-heavy data trails, and an SLA that
+  asks for present-time local reads is what sets a lead (§11.1.3).
+
+#### 11.1.2 Placement: from declarations, then from use
+
+Placement uses four sources, in the order they become known:
+
+1. **Schema.** A reference that means ownership (a hierarchy, a parented edge, an entity's vectors, a cascading
+   delete) puts both sides in one unit. A reference into a small, rarely written table gives that table a leading
+   copy on every shard, like Citus's reference tables. A reference into a large table decides nothing yet.
+2. **Declared queries.** Their joins and key predicates give the shape of what is used together before any traffic,
+   and show which statements a placement can keep on one shard (as in Horticulture).
+3. **SLA declarations.** Latency and staleness targets per statement or type: which statements may become
+   cross-shard, which may read a trailing copy, and which data must lead.
+4. **Use.** Each transaction's access set, recorded by unit, forms a weighted co-access hypergraph. The placer
+   partitions it by minimum cut, copying a unit where that is cheaper than cutting it, as in Schism.
+
+How each kind of data places:
+
+- **Documents and hierarchies** are one unit each; use only moves whole units between shards.
+- **Graphs** gain most from overlap. Power-law hubs make any disjoint partition cut many edges, so hubs get read
+  copies of their neighbourhoods on the shards that traverse into them (SPAR; PowerGraph's vertex cut). Ownership
+  stays with the source (§4.3).
+- **Vectors** have two kinds of nearness. Their data stays with its entity (§5.1). The approximate index is a remote
+  index (§10) partitioned by centroid, so a query probes a few partitions instead of every shard. Scatter-gather of
+  every shard's top *k* (§11.2) remains the fallback, with the same recall as one shard.
+
+#### 11.1.3 The limiting principle: never worse than a single shard
+
+Taken literally this cannot hold: a commit that crosses owners is slower than a local one, and once the data
+outgrows one machine there is no single shard to compare with. It holds in this checkable form:
+
+1. **Correctness never depends on placement.** Placement changes cost, never results.
+2. **Automatic placement is limited to moves that cannot slow a write.** It may add and drop trailing copies, lower
+   a lead, and move whole units. It may split ownership only along boundaries that no declared statement whose SLA
+   forbids cross-shard commits would cross. Raising a lead or a durability level is by declaration only.
+3. **A change must beat the past.** A candidate placement is scored by replaying recorded access sets (cross-shard
+   commits, hops, bytes copied). It is adopted only if it beats both the current placement and the single-owner
+   placement by a margin that pays for the migration, with hysteresis so it does not oscillate, and it is reverted
+   if measured use regresses.
+4. **Placement starts single-owner.** Everything begins on one shard; splitting happens when size or load demands it.
+
+The guarantee is against recorded history and declared SLAs. No adaptive scheme can promise it for workloads it has
+not seen, and this one does not claim to.
+
+Placement decisions are commits to the directory, so they are in the log, and a history replays deterministically
+with its placement.
+
+#### 11.1.4 Moving ownership
+
+Moving a unit from owner A to owner B: A closes the unit at a handoff timestamp *H*, at or above every read it
+served on the unit, and stops accepting commits on it. B's first commit on it is above *H*, and B takes over A's
+idempotency entries for it. Commit timestamps then still rise along the unit's history, no served read is
+invalidated, and no resent commit is decided twice. This is a protocol to prove before it is built (§16.1).
 
 ### 11.2 Horizontal distribution (big data)
 
 A query on a horizontally sharded table is a scatter-gather run by the gateway:
 
 - **Filters and aggregates:** each shard computes a partial result; the gateway merges.
-- **Vector search:** each shard returns its local top *k*; the gateway merges to a global top *k*.
+- **Vector search:** each shard returns its local top *k*; the gateway merges to a global top *k*. A
+  centroid-partitioned remote index narrows this to a few partitions (§11.1.2).
 - **Joins:** shuffled between nodes when the two sides are sharded differently. Tables can be **co-sharded** on a
   shared key (for example orders by `customer_id`) so related rows sit together and joins stay local. A hierarchy
-  (§3.3) sharded by root key is co-sharded by construction.
-- **Graph traversal:** each cross-shard hop is a round trip. Co-sharding graph neighbourhoods is the main remedy.
+  (§3.3) is one placement unit, so it is co-sharded by construction.
+- **Graph traversal:** each cross-shard hop is a round trip. Co-locating neighbourhoods, and read copies of hubs'
+  neighbourhoods (§11.1.2), are the remedies.
+- **Cross-shard commits** are needed only when a transaction writes units with different owners. How they commit is
+  open (§17 Q20); placement exists largely to make them rare.
 
 ### 11.3 Vertical distribution (SLA routing)
 
-Particular indexes are placed on dedicated index nodes, and the planner routes queries using them there. Writes are
-not slowed by distributed commit:
+Particular indexes are placed on dedicated index nodes, and the planner routes queries using them there. An index
+node is a copy (§11.1) that holds indexes rather than rows, trailing its owners. Writes are not slowed by distributed
+commit:
 
 1. The row's shard leader commits atomically to its log, the source of truth.
 2. Index nodes consume that log and apply changes in timestamp order, publishing a watermark (a *closed timestamp*).
@@ -744,8 +860,8 @@ with its own plan in `docs/plans/`:
 | **M5** | Vectors | Vector sets with embedding keys and instructions, coefficients, scoring modes, flat index, then HNSW with re-scoring and filtering. Recall measured against flat. Several embedding versions per semantic index, synchronous versions, default switch (§5.5). |
 | **M6** | Auth | Built-in authentication, roles, grants, row-level security across queries, graph and vector; engine privileges. |
 | **M7** | Server | Wire protocol, Java client, streamed micro-commits with changefeeds, priority transactions. Asynchronous embedding versions: embedders, backfill, coverage watermark (§5.5). |
-| **M8** | Replication | Raft per shard, quorum commits, follower reads by watermark. |
-| **M9** | Horizontal | Sharding, scatter-gather, co-sharding, distributed `SERIALIZABLE`. |
+| **M8** | Replication | Raft per shard, quorum commits, follower reads by watermark, closed timestamps trailing and leading (§11.1.1). |
+| **M9** | Horizontal | Placement units and the directory, ownership handoff, scatter-gather, cross-shard commits, placement from declarations and use (§11.1), distributed `SERIALIZABLE`. |
 | **M10** | Vertical | Index nodes, log-fed remote indexes, routing and hints. |
 | **M11** | External auth | LDAP, AD, SSO, PAM. |
 
@@ -771,6 +887,14 @@ the clock (`clock_wait_not_enough`), trusted stamps below the clock (`honour_pas
 window's precedence (`window_admits_advantage`, fixed by `clamped_advantage`). The fourth, per-client starvation
 (`starvation`), is documented in §6.4 with a proposed fix (Q14).
 
+- **Distribution's proof targets (§11.1), before M8 and M9:**
+  1. Closed timestamps leading the clock: copies that wait on their watermark serve only reads that stay stable,
+     and a commit acknowledged after its commit wait is seen by every later read on every copy.
+  2. Expiry under drift: no copy serves a value as current past its closed timestamp, and owner and copy agree on
+     that point within `max_offset`. This links `ClockSync.lean` to the commit model, which today take each other's
+     bounds as given.
+  3. Ownership handoff (§11.1.4): timestamps keep rising along a unit's history, no served read is invalidated, and
+     no resent commit is decided twice.
 - **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
   histories through both and compare.
 - **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's
@@ -799,7 +923,13 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 5. ~~Free-node property typing.~~ **Decided:** there are no free-standing nodes or edges; every node is an entity
    and every edge a reference or an edge entity (§4.1).
 6. **Vector API under native-image.** Verify support; decide whether SIMD is in the MVP.
-7. **Shard split and rebalancing policy** (automatic by size and load, or manual).
+7. **Placement, replication and rebalancing (§11.1).** *Provisional:* partitioning and replication are one
+   mechanism: one owner per key, copies filtered to placement units and allowed to overlap, with durability and
+   visibility (the closed-timestamp offset, trailing to leading) as separate knobs per unit. Placement starts
+   single-owner, is guessed from the schema, declared queries and SLAs, then follows recorded use, and is limited
+   by "never worse than a single shard" as §11.1.3 makes it checkable. *Open:* the cost model and margins for
+   adopting a placement; how SLAs are declared; how small a placement unit may get before the directory costs more
+   than it saves; how hub copies in a graph are chosen.
 8. **Untrusted clients and streaming.** May untrusted clients use streamed micro-commits, and with what limits?
 9. **Intrabuf on disk.** Use intrabuf for log and segment records (§9), or a hand-written format there and intrabuf
    only on the wire? Depends on how its compatibility modes hold up over many releases of stored data.
@@ -833,6 +963,9 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     Later, gateways lease blocks of IDs to their clients.*
 19. **Finding a hierarchical entity by ID alone (§3.3).** An ID index per hierarchical type, as provisional, or IDs
     that carry their root so the path can be found without one?
+20. **Cross-shard commits (§11.2).** Two-phase commit, or a timestamp every owner can check against its own state so
+    each decides alone in one round (as in Accord, and the deterministic line from Calvin)? Synchronised clocks and
+    the deadline rule already lean toward the second.
 
 ---
 
@@ -842,7 +975,12 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
   Apache AGE.
 - **SQL:2023 Part 16 (SQL/PGQ):** property graph queries over tables.
 - **CockroachDB:** hybrid logical clocks, maximum clock offset, timestamp cache, closed timestamps, write intents.
-- **Spanner:** TrueTime and commit wait.
+- **Spanner:** TrueTime and commit wait; directories as the unit of placement, moved between Paxos groups.
+- **CockroachDB global tables:** writes stamped in the future so every replica serves present-time reads.
+- **Leases** (Gray & Cheriton): validity that expires instead of being revoked.
+- **Schism, Horticulture, Clay:** placement from recorded transactions, declared procedures, and online use.
+  **SPAR** and **PowerGraph**'s vertex cut: copies to keep graph neighbourhoods local. **Citus** reference tables.
+- **Accord, Calvin:** cross-shard commits decided by timestamp or a fixed order, without two-phase commit.
 - **HNSW** (Malkov & Yashunin) and the inner-product-to-nearest-neighbour augmentation (Bachrach et al.).
 - **FoundationDB:** deterministic simulation testing. **Jepsen/Elle:** history-based anomaly checking.
 - **Megastore** entity groups, **Cloud Datastore** ancestor paths, **Spanner** interleaved tables: hierarchical keys.
