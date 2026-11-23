@@ -727,10 +727,11 @@ with its placement.
 #### 11.1.4 Moving ownership
 
 Moving a unit from owner A to owner B: A closes the unit at a handoff timestamp *H* and stops accepting commits on
-it. *H* is at or above every commit in the unit's log, every read A served on the unit, and **the unit's previous
-handoff timestamp**. B stamps every commit on it above *H*, and B takes over A's idempotency entries for it.
-Commit timestamps then still rise along the unit's history, no served read is invalidated, and no resent commit
-is decided twice, across any number of handoffs and whatever the nodes' clocks (proved, §16.1).
+it. *H* is at or above every commit in the unit's log, every read A served on the unit, **the unit's previous
+handoff timestamp**, and **A's closed timestamp for the unit**. B stamps every commit on it above *H*, and B
+takes over A's idempotency entries for it. Commit timestamps then still rise along the unit's history, no served
+read is invalidated, whether the owner or a copy served it, and no resent commit is decided twice, across any
+number of handoffs and whatever the nodes' clocks (proved, §16.1).
 
 - **The previous handoff timestamp is part of the rule.** Without it, an owner that took the unit over and never
   read or committed could hand it on below reads an earlier owner served, and the next owner's commit would
@@ -738,6 +739,10 @@ is decided twice, across any number of handoffs and whatever the nodes' clocks (
   caches in summary: everything they served is at or below *H*.
 - **Moving the idempotency entries is part of the rule.** Without it, a commit resent to the new owner is
   committed twice (proved by counterexample).
+- **The closed timestamp is part of the rule.** Reads served by copies are not in the owner's timestamp cache; the
+  closed timestamp is what protects them. An owner with a lead closes ahead of its own clock, and a new owner whose
+  clock is behind would stamp its first commit beneath reads copies served under the old owner's promise (proved
+  by counterexample). With it, copies' reads survive any number of handoffs (proved, §16.1).
 
 ### 11.2 Horizontal distribution (big data)
 
@@ -896,11 +901,12 @@ Protocols are proved before they are built. [`proofs/`](../proofs/README.md) hol
 single-node commit protocol (`KnowledgeProofs/`). It proves that the log is in timestamp order, reads are stable and
 repeatable, there are no lost updates, committed always wins, a batch is deterministic, and resending is safe. It
 also proves the clock bounds: the round-trip offset bound, safe deadline prediction, the HLC's lead, and the
-Lundelius–Lynch lower bound. It found five flaws by counterexample. Three are fixed in §6.2: reads waiting only for
+Lundelius–Lynch lower bound. It found six flaws by counterexample. Three are fixed in §6.2: reads waiting only for
 the clock (`clock_wait_not_enough`), trusted stamps below the clock (`honour_past_hides_write`), and the trusted
 window's precedence (`window_admits_advantage`, fixed by `clamped_advantage`). The fourth, per-client starvation
 (`starvation`), is documented in §6.4 with a proposed fix (Q14). The fifth, a handoff timestamp below the
-previous one (`forget_floor_breaks_read`), is fixed in §11.1.4.
+previous one (`forget_floor_breaks_read`), and the sixth, a handoff timestamp below the owner's closed
+timestamp (`forget_closed_breaks_read`), are fixed in §11.1.4.
 
 - **Distribution's proof targets (§11.1), before M8 and M9:**
   1. *Done* (`Copies.lean`, one owner and whole-stream copies). Closed timestamps leading the clock: a copy's
@@ -922,6 +928,9 @@ previous one (`forget_floor_breaks_read`), is fixed in §11.1.4.
      resent commit is decided twice (`no_double_commit`). It found that *H* must also be at or above the previous
      handoff timestamp (`forget_floor_breaks_read`), and showed that moving the idempotency entries is needed
      (`forget_seen_commits_twice`).
+     *Combined with copies* (`Moving.lean`): every read served by any copy, under any owner, stays exact across any
+     number of handoffs (`copy_read_exact`). It found that *H* must also be at or above the owner's closed
+     timestamp (`forget_closed_breaks_read`).
 - **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
   histories through both and compare.
 - **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's

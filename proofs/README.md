@@ -189,11 +189,28 @@ below a read its predecessor served; the next owner's commit then appears beneat
 (`forget_floor_breaks_read`). And without moving the idempotency keys, a commit resent to the new owner commits
 again (`forget_seen_commits_twice`).
 
+### Moving a unit that has copies
+
+`KnowledgeProofs/Moving.lean` combines `Copies.lean` and `Handoff.lean`: one unit whose stream of commits and
+closed timestamps goes to copies, and whose ownership moves. Every node can own the unit and is also a copy. The
+owner stamps above its lead and the handoff timestamp `H`; a handoff is refused unless `H` is at or above the
+previous one, every commit, and the owner's closed timestamp.
+
+**Copies' reads survive handoffs** (`copy_read_exact`, `copies_agree`). Every read served by any copy, under any
+owner, returned exactly what the unit's log now holds at its timestamp, across any number of handoffs and
+whatever the nodes' clocks.
+
+**The handoff must cover the closed timestamp** (`forget_closed_breaks_read`). Copies' reads are not in the
+owner's timestamp cache; the closed timestamp protects them. An owner with a lead closes ahead of its clock, and
+a new owner whose clock is behind stamps its first commit at its own `clock + λ + 1`, beneath a read a copy served
+under the old owner's promise.
+
 ### Not covered
 
-- One node only in the commit model. `Copies.lean` has one owner and copies of its whole stream; `Handoff.lean`
-  has one unit with no copies. They are not combined. No shards, no copies of part of a stream, no durability
-  quorums, and commits still in flight at the old owner when it closes are not modelled.
+- One node only in the commit model. `Moving.lean` combines copies and handoff for one unit, but leaves out
+  owner-side reads and idempotency (`Handoff.lean` has those) and commit wait (`Copies.lean` has it). No shards,
+  no copies of part of a stream, no durability quorums, and commits still in flight at the old owner when it
+  closes are not modelled.
 - Clock synchronisation is linked to the protocol models by reading, not by one proof. The commit model takes
   timestamps and the deadline check as given; `Copies.lean` takes the `maxOffset` bound as given, and
   `Expiry.lean` shows, in the real-valued clock model, that a copy's freshness check provides it.
@@ -219,6 +236,7 @@ again (`forget_seen_commits_twice`).
 | `KnowledgeProofs/Copies.lean` | an owner and its copies with a leading closed timestamp: copies' reads are exact and agree; commit wait makes an acknowledged commit visible at every copy's present; a lead of `maxOffset` makes present-time reads local; acknowledging without `maxOffset` misses |
 | `KnowledgeProofs/Expiry.lean` | a copy's freshness check under drift: it gives `Copies.lean`'s offset bound; owner and copy agree on expiry; a cut-off copy stops; commit wait in real time; what the lead must cover |
 | `KnowledgeProofs/Handoff.lean` | moving a unit between owners: log order and reads survive any number of handoffs, no commit is decided twice; the handoff timestamp must not fall, and idempotency keys must move |
+| `KnowledgeProofs/Moving.lean` | copies and handoff together: copies' reads survive any number of handoffs; the handoff timestamp must cover the owner's closed timestamp |
 | `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
 
 ## Building
