@@ -671,7 +671,7 @@ can be written beneath them. The closed timestamp's offset from the owner's cloc
   so every unit's commits stay in timestamp order (proved, §16.1). Leading stamps stay out of the HLC (§6.2).
 - **With mixed leads, a shard's log is in timestamp order per unit, not across units.** A commit to a leading unit
   followed by one to a trailing unit carries the higher timestamp first (proved by counterexample, §16.1).
-  *Provisional (§17 Q21):* a shard may mix leads; whatever needs one timestamp order across units, a changefeed
+  *Decided (§17 Q21):* a shard may mix leads; whatever needs one timestamp order across units, a changefeed
   (§11.4) for one, merges the per-unit orders by closed timestamps. A shard whose units share one lead keeps the
   whole-log order of §9, and slice 1, with no leads, is unaffected.
 - **λ has a floor.** Clocks cannot be synchronised better than the delay uncertainty allows (Lundelius–Lynch,
@@ -1024,11 +1024,10 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 20. **Cross-shard commits (§11.2).** Two-phase commit, or a timestamp every owner can check against its own state so
     each decides alone in one round (as in Accord, and the deterministic line from Calvin)? Synchronised clocks and
     the deadline rule already lean toward the second.
-21. **Mixed leads in one shard (§11.1.1).** Per-unit leads make a shard's log ordered per unit, not across units,
-    and leading stamps must stay out of the HLC. Allow mixed leads and merge per-unit orders by closed timestamps
-    where one order is needed, or give each shard one lead, so that units with different visibility live in
-    different shards and the whole log stays in order? *Provisional: allow mixed leads, merge by closed
-    timestamps.*
+21. ~~Mixed leads in one shard.~~ **Decided:** a shard may mix leads. Its log is in timestamp order per unit, and
+    whatever needs one order across units merges the per-unit orders by closed timestamps; leading stamps stay out
+    of the HLC (§11.1.1, §6.2). Giving each shard one lead instead would keep the whole log in order but tie
+    visibility to placement.
 
 ---
 
