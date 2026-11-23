@@ -666,6 +666,11 @@ can be written beneath them. The closed timestamp's offset from the owner's cloc
   of a write. It can know how long its values are good for: it serves them as current only up to the closed
   timestamp it holds, and past that it waits, forwards to the owner, or refuses. Clock drift is bounded (§6.2), so
   owner and copy agree on that point within `max_offset` without exchanging messages.
+- **A copy checks its own synchronisation.** Its error bound from its last exchange with the owner (round trip
+  and elapsed time, §6.2) grows with drift; it serves present-time reads only while that bound is within
+  `max_offset`, so a copy cut off from the owner stops on its own, within `(λ + max_offset)/(1 − ρ)` of the last
+  closed timestamp it received. Without the check, a drifting copy can miss an acknowledged commit (proved,
+  §16.1).
 - **A silent copy never blocks writes.** The owner stamps above what it has closed and does not wait for copies to
   apply (only durability waits for them). A copy that misses a commit stops serving present-time reads at its last
   closed timestamp; it does not hold up the unit.
@@ -903,9 +908,15 @@ previous one (`forget_floor_breaks_read`), is fixed in §11.1.4.
      wait is seen by every later present-time read on every copy (`acked_seen`), a lead of at least `max_offset`
      makes present-time reads local (`present_read_local`), and commit wait without `max_offset` lets a read miss
      an acknowledged commit (`no_wait_misses`).
-  2. Expiry under drift: no copy serves a value as current past its closed timestamp, and owner and copy agree on
-     that point within `max_offset`. This links `ClockSync.lean` to the commit model, which today take each other's
-     bounds as given.
+  2. *Done* (`Expiry.lean`, over drifting real-valued clocks). Expiry under drift: a copy reads the time as its
+     Cristian estimate of the owner's clock and serves only while that estimate's error bound, computed from its
+     own round trip and elapsed time, is within `max_offset`. Then its reading is within `max_offset` of the
+     owner's clock (`fresh_synced`, the bound `Copies.lean` assumes), owner and copy agree on the expiry within
+     `max_offset` (`serves_owner_near`, `owner_below_serves`), a cut-off copy stops serving present-time reads
+     within `(λ + max_offset)/(1 − ρ)` of the owner's last close (`cut_off_stops`), commit wait holds in real
+     time (`acked_reading`), and the lead must cover `max_offset` plus the closed timestamp's drift-inflated age
+     (`serves_if_lead_covers`). Without the check, a drifting copy misses an acknowledged commit
+     (`unchecked_misses`).
   3. *Done* (`Handoff.lean`, one unit, any number of nodes and handoffs). Ownership handoff (§11.1.4): timestamps
      keep rising along a unit's history (`log_ordered`), no served read is invalidated (`read_exact`), and no
      resent commit is decided twice (`no_double_commit`). It found that *H* must also be at or above the previous

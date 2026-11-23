@@ -140,6 +140,34 @@ received the owner's latest closed timestamp serves a read at its own present ti
 its timestamp lets a copy whose clock is behind, still within the bound, serve a read at its present time after
 the acknowledgement that misses the commit.
 
+### Expiry under drift
+
+`KnowledgeProofs/Expiry.lean` connects `Copies.lean` to the clock model of `ClockSync.lean`. A copy reads the
+time as its Cristian estimate of the owner's clock, and is **fresh** while that estimate's error bound,
+`D/2 + g·(D + e)` from its own round trip `D` and elapsed time `e`, is at most `maxOffset`. It serves a
+present-time read only when fresh and at or below the closed timestamp `K` it holds. The check needs no
+message.
+
+**Fresh means synchronised** (`fresh_synced`): the reading is within `maxOffset` of the owner's clock, which is
+the bound `Copies.lean` assumes. **Stale stays stale** (`stale_stays_stale`) until the next exchange.
+
+**Owner and copy agree on the expiry within `maxOffset`.** While the copy serves, the owner's clock is at most
+`K + maxOffset` (`serves_owner_near`); while it is at most `K − maxOffset`, a fresh copy serves
+(`owner_below_serves`).
+
+**A cut-off copy stops by itself** (`cut_off_stops`). Holding a closed timestamp set at real time `t_c` with lead
+`λ`, it serves no present-time read after `t_c + (λ + maxOffset)/(1 − ρ)`.
+
+**Commit wait holds in real time** (`acked_reading`): a commit acknowledged once the owner's clock is `maxOffset`
+past it is at or below every fresh copy's reading from then on.
+
+**What the lead must cover** (`serves_if_lead_covers`): a fresh copy serves a present-time read at once if
+`maxOffset + (1 + ρ)·age ≤ λ`, where `age` is the real time since the owner closed. The lead pays for the offset
+and for propagation, inflated by drift.
+
+**Without the check** (`unchecked_misses`), a copy whose clock drifts away serves a present-time read below an
+acknowledged commit.
+
 ### Moving ownership
 
 `KnowledgeProofs/Handoff.lean` models architecture.md §11.1.4: one unit, any number of nodes, each with its own
@@ -166,8 +194,9 @@ again (`forget_seen_commits_twice`).
 - One node only in the commit model. `Copies.lean` has one owner and copies of its whole stream; `Handoff.lean`
   has one unit with no copies. They are not combined. No shards, no copies of part of a stream, no durability
   quorums, and commits still in flight at the old owner when it closes are not modelled.
-- Clock synchronisation is not linked formally to the commit protocol. The protocol model takes
-  timestamps and the deadline check as given, and `Copies.lean` takes the `maxOffset` bound as given.
+- Clock synchronisation is linked to the protocol models by reading, not by one proof. The commit model takes
+  timestamps and the deadline check as given; `Copies.lean` takes the `maxOffset` bound as given, and
+  `Expiry.lean` shows, in the real-valued clock model, that a copy's freshness check provides it.
 - The lower bound has no drift, as in Lundelius and Lynch, and assumes the set of runs is closed under the
   shifts. That holds for any deterministic algorithm whose behaviour depends only on its local view.
 - `SERIALIZABLE`: the read set is carried but nothing validates it. Unique indexes, deletes as tombstones,
@@ -188,6 +217,7 @@ again (`forget_seen_commits_twice`).
 | `KnowledgeProofs/Liveness.lean` | a retrying client can lose every round; an uncontended commit goes through |
 | `KnowledgeProofs/Counterexamples.lean` | reads that wait only for the clock; trusted timestamps honoured below the clock |
 | `KnowledgeProofs/Copies.lean` | an owner and its copies with a leading closed timestamp: copies' reads are exact and agree; commit wait makes an acknowledged commit visible at every copy's present; a lead of `maxOffset` makes present-time reads local; acknowledging without `maxOffset` misses |
+| `KnowledgeProofs/Expiry.lean` | a copy's freshness check under drift: it gives `Copies.lean`'s offset bound; owner and copy agree on expiry; a cut-off copy stops; commit wait in real time; what the lead must cover |
 | `KnowledgeProofs/Handoff.lean` | moving a unit between owners: log order and reads survive any number of handoffs, no commit is decided twice; the handoff timestamp must not fall, and idempotency keys must move |
 | `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
 
