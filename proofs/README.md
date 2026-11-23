@@ -140,10 +140,32 @@ received the owner's latest closed timestamp serves a read at its own present ti
 its timestamp lets a copy whose clock is behind, still within the bound, serve a read at its present time after
 the acknowledgement that misses the commit.
 
+### Moving ownership
+
+`KnowledgeProofs/Handoff.lean` models architecture.md §11.1.4: one unit, any number of nodes, each with its own
+clock, timestamp cache and idempotency keys. Only the owner reads and commits. To move the unit, the owner closes
+it at a handoff timestamp `H`, which must be at or above every commit in the log, every read it served, and the
+previous handoff timestamp; the new owner stamps above `H` and takes over the old owner's idempotency keys. The
+sequencer is abstracted to its timestamp rule.
+
+**Log order survives handoffs** (`log_ordered`), across any number of them and whatever the nodes' clocks.
+
+**A handoff never invalidates a read** (`read_exact`). Every read served by any owner, past or present, returned
+exactly what the log now holds at its timestamp.
+
+**No commit is decided twice** (`no_double_commit`). No idempotency key is in the unit's log twice.
+
+**Both extra conditions are needed.** The first wording of §11.1.4 asked only that `H` cover the reads the
+handing-over owner served. But a node can take the unit over and hand it straight on, having served nothing,
+below a read its predecessor served; the next owner's commit then appears beneath that read
+(`forget_floor_breaks_read`). And without moving the idempotency keys, a commit resent to the new owner commits
+again (`forget_seen_commits_twice`).
+
 ### Not covered
 
-- One node only in the commit model; `Copies.lean` has one owner, copies of its whole stream, and no
-  ownership handoff. No shards, no copies of part of a stream, no durability quorums.
+- One node only in the commit model. `Copies.lean` has one owner and copies of its whole stream; `Handoff.lean`
+  has one unit with no copies. They are not combined. No shards, no copies of part of a stream, no durability
+  quorums, and commits still in flight at the old owner when it closes are not modelled.
 - Clock synchronisation is not linked formally to the commit protocol. The protocol model takes
   timestamps and the deadline check as given, and `Copies.lean` takes the `maxOffset` bound as given.
 - The lower bound has no drift, as in Lundelius and Lynch, and assumes the set of runs is closed under the
@@ -166,6 +188,7 @@ the acknowledgement that misses the commit.
 | `KnowledgeProofs/Liveness.lean` | a retrying client can lose every round; an uncontended commit goes through |
 | `KnowledgeProofs/Counterexamples.lean` | reads that wait only for the clock; trusted timestamps honoured below the clock |
 | `KnowledgeProofs/Copies.lean` | an owner and its copies with a leading closed timestamp: copies' reads are exact and agree; commit wait makes an acknowledged commit visible at every copy's present; a lead of `maxOffset` makes present-time reads local; acknowledging without `maxOffset` misses |
+| `KnowledgeProofs/Handoff.lean` | moving a unit between owners: log order and reads survive any number of handoffs, no commit is decided twice; the handoff timestamp must not fall, and idempotency keys must move |
 | `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
 
 ## Building

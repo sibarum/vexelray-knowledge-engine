@@ -721,10 +721,18 @@ with its placement.
 
 #### 11.1.4 Moving ownership
 
-Moving a unit from owner A to owner B: A closes the unit at a handoff timestamp *H*, at or above every read it
-served on the unit, and stops accepting commits on it. B's first commit on it is above *H*, and B takes over A's
-idempotency entries for it. Commit timestamps then still rise along the unit's history, no served read is
-invalidated, and no resent commit is decided twice. This is a protocol to prove before it is built (§16.1).
+Moving a unit from owner A to owner B: A closes the unit at a handoff timestamp *H* and stops accepting commits on
+it. *H* is at or above every commit in the unit's log, every read A served on the unit, and **the unit's previous
+handoff timestamp**. B stamps every commit on it above *H*, and B takes over A's idempotency entries for it.
+Commit timestamps then still rise along the unit's history, no served read is invalidated, and no resent commit
+is decided twice, across any number of handoffs and whatever the nodes' clocks (proved, §16.1).
+
+- **The previous handoff timestamp is part of the rule.** Without it, an owner that took the unit over and never
+  read or committed could hand it on below reads an earlier owner served, and the next owner's commit would
+  appear beneath them (proved by counterexample, §16.1). An owner therefore inherits its predecessors' timestamp
+  caches in summary: everything they served is at or below *H*.
+- **Moving the idempotency entries is part of the rule.** Without it, a commit resent to the new owner is
+  committed twice (proved by counterexample).
 
 ### 11.2 Horizontal distribution (big data)
 
@@ -883,10 +891,11 @@ Protocols are proved before they are built. [`proofs/`](../proofs/README.md) hol
 single-node commit protocol (`KnowledgeProofs/`). It proves that the log is in timestamp order, reads are stable and
 repeatable, there are no lost updates, committed always wins, a batch is deterministic, and resending is safe. It
 also proves the clock bounds: the round-trip offset bound, safe deadline prediction, the HLC's lead, and the
-Lundelius–Lynch lower bound. It found four flaws by counterexample. Three are fixed in §6.2: reads waiting only for
+Lundelius–Lynch lower bound. It found five flaws by counterexample. Three are fixed in §6.2: reads waiting only for
 the clock (`clock_wait_not_enough`), trusted stamps below the clock (`honour_past_hides_write`), and the trusted
 window's precedence (`window_admits_advantage`, fixed by `clamped_advantage`). The fourth, per-client starvation
-(`starvation`), is documented in §6.4 with a proposed fix (Q14).
+(`starvation`), is documented in §6.4 with a proposed fix (Q14). The fifth, a handoff timestamp below the
+previous one (`forget_floor_breaks_read`), is fixed in §11.1.4.
 
 - **Distribution's proof targets (§11.1), before M8 and M9:**
   1. *Done* (`Copies.lean`, one owner and whole-stream copies). Closed timestamps leading the clock: a copy's
@@ -897,8 +906,11 @@ window's precedence (`window_admits_advantage`, fixed by `clamped_advantage`). T
   2. Expiry under drift: no copy serves a value as current past its closed timestamp, and owner and copy agree on
      that point within `max_offset`. This links `ClockSync.lean` to the commit model, which today take each other's
      bounds as given.
-  3. Ownership handoff (§11.1.4): timestamps keep rising along a unit's history, no served read is invalidated, and
-     no resent commit is decided twice.
+  3. *Done* (`Handoff.lean`, one unit, any number of nodes and handoffs). Ownership handoff (§11.1.4): timestamps
+     keep rising along a unit's history (`log_ordered`), no served read is invalidated (`read_exact`), and no
+     resent commit is decided twice (`no_double_commit`). It found that *H* must also be at or above the previous
+     handoff timestamp (`forget_floor_breaks_read`), and showed that moving the idempotency entries is needed
+     (`forget_seen_commits_twice`).
 - **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
   histories through both and compare.
 - **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's
