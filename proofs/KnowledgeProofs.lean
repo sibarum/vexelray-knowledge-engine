@@ -4,3 +4,4 @@ import KnowledgeProofs.Batch
 import KnowledgeProofs.Liveness
 import KnowledgeProofs.Counterexamples
 import KnowledgeProofs.ClockSync
+import KnowledgeProofs.Copies

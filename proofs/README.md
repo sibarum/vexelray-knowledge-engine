@@ -116,11 +116,36 @@ ahead by the same amount, which no process can detect, and lets the delays absor
 `D/2` term of the round-trip bound is the right shape, and `max_offset` can be no smaller than the delay
 uncertainty allows.
 
+### Copies and leading closed timestamps
+
+`KnowledgeProofs/Copies.lean` models architecture.md §11.1.1: one owner and `n` copies. The owner sends one
+ordered stream of commits and closed timestamps, and each copy has received some prefix of it, so any copy can
+lag or be cut off for any time. With a lead `λ`, the owner stamps every commit at `clock + λ + 1` and may close
+up to `clock + λ`. A copy serves a read at `T` once it has received a closed timestamp at or above `T`. Every
+clock is its own, kept within `maxOffset` of the owner's, and a commit is acknowledged once the owner's clock is
+`maxOffset` past its timestamp (commit wait). The sequencer is abstracted to its timestamp rule.
+
+**Copies' reads are exact.** A read served at any copy returned exactly the versions the owner's log holds at its
+timestamp, in every later state (`copy_read_exact`), so two copies never disagree (`copies_agree`) and nothing
+appears beneath a read served anywhere. This holds for any lead, including none, and however far a copy lags.
+
+**An acknowledged commit is seen everywhere.** Once a commit is acknowledged, every copy's clock is at or above
+its timestamp from then on (`ack_clock`), and a read served at a copy's present time sees it (`acked_seen`,
+`read_sees`).
+
+**With a lead of at least `maxOffset`, present-time reads are local** (`present_read_local`). A copy that has
+received the owner's latest closed timestamp serves a read at its own present time without waiting.
+
+**Commit wait needs the `maxOffset`** (`no_wait_misses`). Acknowledging a commit when the owner's clock reaches
+its timestamp lets a copy whose clock is behind, still within the bound, serve a read at its present time after
+the acknowledgement that misses the commit.
+
 ### Not covered
 
-- One node only: no replication, no shards, no distributed timestamps.
+- One node only in the commit model; `Copies.lean` has one owner, copies of its whole stream, and no
+  ownership handoff. No shards, no copies of part of a stream, no durability quorums.
 - Clock synchronisation is not linked formally to the commit protocol. The protocol model takes
-  timestamps and the deadline check as given.
+  timestamps and the deadline check as given, and `Copies.lean` takes the `maxOffset` bound as given.
 - The lower bound has no drift, as in Lundelius and Lynch, and assumes the set of runs is closed under the
   shifts. That holds for any deterministic algorithm whose behaviour depends only on its local view.
 - `SERIALIZABLE`: the read set is carried but nothing validates it. Unique indexes, deletes as tombstones,
@@ -140,6 +165,7 @@ uncertainty allows.
 | `KnowledgeProofs/Batch.lean` | a batch's outcome is independent of arrival order; resending a decided commit changes nothing |
 | `KnowledgeProofs/Liveness.lean` | a retrying client can lose every round; an uncontended commit goes through |
 | `KnowledgeProofs/Counterexamples.lean` | reads that wait only for the clock; trusted timestamps honoured below the clock |
+| `KnowledgeProofs/Copies.lean` | an owner and its copies with a leading closed timestamp: copies' reads are exact and agree; commit wait makes an acknowledged commit visible at every copy's present; a lead of `maxOffset` makes present-time reads local; acknowledging without `maxOffset` misses |
 | `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
 
 ## Building

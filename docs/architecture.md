@@ -658,7 +658,8 @@ can be written beneath them. The closed timestamp's offset from the owner's cloc
   §6.2 requires, and sends it to every copy at once. Each copy applies it at *T*, so every copy switches at the same
   timestamp. The commit is acknowledged once the owner's clock passes *T* plus `max_offset`, so any read that starts
   after the acknowledgement, anywhere, has a timestamp at or above *T*. This is commit wait (Spanner) applied to
-  visibility, as in CockroachDB's global tables.
+  visibility, as in CockroachDB's global tables. Proved, and without the `max_offset` a read can miss an
+  acknowledged commit (§16.1).
 - **λ has a floor.** Clocks cannot be synchronised better than the delay uncertainty allows (Lundelius–Lynch,
   proved, §16.1), so the price of present-time reads everywhere can never fall below it.
 - **Knowing a copy is out of date is an expiry, not a notification.** A copy cut off by a partition cannot learn
@@ -888,8 +889,11 @@ window's precedence (`window_admits_advantage`, fixed by `clamped_advantage`). T
 (`starvation`), is documented in §6.4 with a proposed fix (Q14).
 
 - **Distribution's proof targets (§11.1), before M8 and M9:**
-  1. Closed timestamps leading the clock: copies that wait on their watermark serve only reads that stay stable,
-     and a commit acknowledged after its commit wait is seen by every later read on every copy.
+  1. *Done* (`Copies.lean`, one owner and whole-stream copies). Closed timestamps leading the clock: a copy's
+     reads are exact and never disagree with another's (`copy_read_exact`), a commit acknowledged after its commit
+     wait is seen by every later present-time read on every copy (`acked_seen`), a lead of at least `max_offset`
+     makes present-time reads local (`present_read_local`), and commit wait without `max_offset` lets a read miss
+     an acknowledged commit (`no_wait_misses`).
   2. Expiry under drift: no copy serves a value as current past its closed timestamp, and owner and copy agree on
      that point within `max_offset`. This links `ClockSync.lean` to the commit model, which today take each other's
      bounds as given.
