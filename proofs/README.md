@@ -205,12 +205,31 @@ owner's timestamp cache; the closed timestamp protects them. An owner with a lea
 a new owner whose clock is behind stamps its first commit at its own `clock + λ + 1`, beneath a read a copy served
 under the old owner's promise.
 
+### Partial copies and per-unit leads
+
+`KnowledgeProofs/Partial.lean` models one shard holding several units, as architecture.md §11.1 has it: one
+sequencer with a lead per unit, a closed timestamp per unit, and copies that each hold some of the units and see
+the commits restricted to them. A commit is stamped above the clock plus the largest lead among the units it
+writes and above each unit's last timestamp. A copy serves a read only if every key it covers is in one of its
+units, closed at or above the read.
+
+**Partial copies' reads are exact** (`partial_read_exact`): a copy holding only some units returns exactly what
+the whole shard's log holds. Reads at one timestamp on different copies are parts of one snapshot
+(`cross_copy_snapshot`), so a transaction can read different units from different copies.
+
+**Each unit's commits are in timestamp order** (`unit_ordered`), **but the shard's log need not be**
+(`mixed_leads_unordered`). With different leads, a commit to a leading unit and then one to a trailing unit carry
+timestamps in the opposite order to the log.
+
+**Leading stamps must stay out of the HLC** (`hlc_refuses_lead`): a stamp `λ + 1` ahead of the physical clock with
+`λ ≥ max_offset` is beyond what `ClockSync.hlcStep` accepts, so a node following §6.2 would refuse it.
+
 ### Not covered
 
 - One node only in the commit model. `Moving.lean` combines copies and handoff for one unit, but leaves out
-  owner-side reads and idempotency (`Handoff.lean` has those) and commit wait (`Copies.lean` has it). No shards,
-  no copies of part of a stream, no durability quorums, and commits still in flight at the old owner when it
-  closes are not modelled.
+  owner-side reads and idempotency (`Handoff.lean` has those) and commit wait (`Copies.lean` has it).
+  `Partial.lean` has one shard with fixed units, no handoff. No cross-shard commits, no durability quorums, and
+  commits still in flight at the old owner when it closes are not modelled.
 - Clock synchronisation is linked to the protocol models by reading, not by one proof. The commit model takes
   timestamps and the deadline check as given; `Copies.lean` takes the `maxOffset` bound as given, and
   `Expiry.lean` shows, in the real-valued clock model, that a copy's freshness check provides it.
@@ -237,6 +256,7 @@ under the old owner's promise.
 | `KnowledgeProofs/Expiry.lean` | a copy's freshness check under drift: it gives `Copies.lean`'s offset bound; owner and copy agree on expiry; a cut-off copy stops; commit wait in real time; what the lead must cover |
 | `KnowledgeProofs/Handoff.lean` | moving a unit between owners: log order and reads survive any number of handoffs, no commit is decided twice; the handoff timestamp must not fall, and idempotency keys must move |
 | `KnowledgeProofs/Moving.lean` | copies and handoff together: copies' reads survive any number of handoffs; the handoff timestamp must cover the owner's closed timestamp |
+| `KnowledgeProofs/Partial.lean` | one shard of several units with copies of some of them and a lead per unit: partial copies' reads are exact and compose into snapshots; per-unit timestamp order; mixed leads break whole-log order; the HLC refuses leading stamps |
 | `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
 
 ## Building

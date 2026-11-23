@@ -8,3 +8,4 @@ import KnowledgeProofs.Copies
 import KnowledgeProofs.Handoff
 import KnowledgeProofs.Expiry
 import KnowledgeProofs.Moving
+import KnowledgeProofs.Partial

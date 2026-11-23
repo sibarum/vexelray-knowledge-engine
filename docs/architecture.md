@@ -423,6 +423,9 @@ overwrites in place. A reader at snapshot *S* sees, for each row, the newest ver
   log force, so a read served at T once the clock passes T could miss it and then see it appear beneath. A read at T
   is served only when everything stamped at or below T has been applied. This holds on a single node, not only for
   remote indexes (§11.3).
+- **Leading commit stamps (§11.1.1) are not HLC observations.** They are more than `max_offset` ahead of the
+  physical clock on purpose, so the rule above would refuse them (proved, §16.1). They are marked as future stamps,
+  like CockroachDB's synthetic timestamps: they neither advance a node's HLC nor are checked against `max_offset`.
 
 ### 6.3 The deadline rule
 
@@ -540,7 +543,8 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 
 ## 9. Storage engine (per shard)
 
-- **Write-ahead log:** the single ordered record of commits for a shard, and the unit of replication.
+- **Write-ahead log:** the single ordered record of commits for a shard, and the unit of replication. It is in
+  timestamp order, within each unit when the shard's units have different leads (§11.1.1).
 - **Version store:** log-structured, an in-memory sorted buffer that flushes to immutable sorted segment files,
   merged in the background. Keys are `(table, row key, commit timestamp descending)`, which makes "newest version at
   or below *S*" one seek. Version GC happens during merges, using the horizon from §6.3 and §7.4.
@@ -632,7 +636,10 @@ allowed to do worse than a single shard (§11.1.3).
   proofs. Duplication is for reads only.
 - **A copy is a log consumer filtered to a set of units.** A full Raft replica, a read copy of a few hot units on
   another shard's machine, and a remote index (§11.3) are the same mechanism with different filters. Every copy
-  publishes a watermark and serves a read at *T* only once it has applied everything at or below *T* (§6.2).
+  publishes a watermark and serves a read at *T* only once it has applied everything at or below *T* (§6.2). A
+  copy serves a read only if every key it covers is in a unit it holds, closed at or above *T*. Its reads are then
+  exact, and reads at one timestamp on different copies are parts of one snapshot, so a transaction may read
+  different units from different copies (proved, §16.1).
 - **Two knobs per unit, kept apart:**
   - **Durability:** how many copies must persist a commit before it is acknowledged (local flush, quorum; §8).
     This is fault tolerance.
@@ -660,6 +667,13 @@ can be written beneath them. The closed timestamp's offset from the owner's cloc
   after the acknowledgement, anywhere, has a timestamp at or above *T*. This is commit wait (Spanner) applied to
   visibility, as in CockroachDB's global tables. Proved, and without the `max_offset` a read can miss an
   acknowledged commit (§16.1).
+- **A commit pays the largest lead among the units it writes,** and is stamped above the last timestamp of each,
+  so every unit's commits stay in timestamp order (proved, §16.1). Leading stamps stay out of the HLC (§6.2).
+- **With mixed leads, a shard's log is in timestamp order per unit, not across units.** A commit to a leading unit
+  followed by one to a trailing unit carries the higher timestamp first (proved by counterexample, §16.1).
+  *Provisional (§17 Q21):* a shard may mix leads; whatever needs one timestamp order across units, a changefeed
+  (§11.4) for one, merges the per-unit orders by closed timestamps. A shard whose units share one lead keeps the
+  whole-log order of §9, and slice 1, with no leads, is unaffected.
 - **λ has a floor.** Clocks cannot be synchronised better than the delay uncertainty allows (Lundelius–Lynch,
   proved, §16.1), so the price of present-time reads everywhere can never fall below it.
 - **Knowing a copy is out of date is an expiry, not a notification.** A copy cut off by a partition cannot learn
@@ -774,7 +788,9 @@ commit:
 ### 11.4 Changefeeds
 
 The log, exposed as a subscription: committed row changes in timestamp order, plus watermarks. One mechanism feeds
-remote indexes, read replicas, client streams (§7.2), and external consumers.
+remote indexes, read replicas, client streams (§7.2), and external consumers. Where a shard's units have different
+leads, the feed merges the units' orders by their closed timestamps, holding a change until every unit it is
+merged with has closed at or above it (§11.1.1).
 
 ### 11.5 Planning, hints and audit
 
@@ -931,6 +947,12 @@ timestamp (`forget_closed_breaks_read`), are fixed in §11.1.4.
      *Combined with copies* (`Moving.lean`): every read served by any copy, under any owner, stays exact across any
      number of handoffs (`copy_read_exact`). It found that *H* must also be at or above the owner's closed
      timestamp (`forget_closed_breaks_read`).
+  4. *Done* (`Partial.lean`, one shard of several units, copies of some of them, a lead per unit). A copy holding
+     only some units serves exact reads (`partial_read_exact`), reads at one timestamp on different copies are
+     parts of one snapshot (`cross_copy_snapshot`), and each unit's commits are in timestamp order
+     (`unit_ordered`). It found that mixed leads put a shard's log out of timestamp order across units
+     (`mixed_leads_unordered`), and that an HLC following §6.2 refuses a leading stamp (`hlc_refuses_lead`); both
+     are recorded in §11.1.1, §6.2 and Q21.
 - **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
   histories through both and compare.
 - **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's
@@ -1002,6 +1024,11 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 20. **Cross-shard commits (§11.2).** Two-phase commit, or a timestamp every owner can check against its own state so
     each decides alone in one round (as in Accord, and the deterministic line from Calvin)? Synchronised clocks and
     the deadline rule already lean toward the second.
+21. **Mixed leads in one shard (§11.1.1).** Per-unit leads make a shard's log ordered per unit, not across units,
+    and leading stamps must stay out of the HLC. Allow mixed leads and merge per-unit orders by closed timestamps
+    where one order is needed, or give each shard one lead, so that units with different visibility live in
+    different shards and the whole log stays in order? *Provisional: allow mixed leads, merge by closed
+    timestamps.*
 
 ---
 
