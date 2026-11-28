@@ -7,7 +7,7 @@ import dev.vexelray.knowledge.index.KnowledgeIndex;
 import dev.vexelray.knowledge.shard.KnowledgeShard;
 import dev.vexelray.knowledge.storage.KnowledgeStorage;
 import dev.vexelray.knowledge.testkit.KnowledgeTestkit;
-import dev.vexelray.knowledge.time.KnowledgeTime;
+import dev.vexelray.knowledge.time.Hlc;
 import dev.vexelray.knowledge.txn.KnowledgeTxn;
 import org.junit.jupiter.api.Test;
 
@@ -55,7 +55,7 @@ final class GuardsTest {
     static final List<Module> MODULES = List.of(
             new Module("knowledge-api", Id.class, Set.of("api")),
             new Module("knowledge-encoding", Keys.class, Set.of("encoding", "api")),
-            new Module("knowledge-time", KnowledgeTime.class, Set.of("time", "api")),
+            new Module("knowledge-time", Hlc.class, Set.of("time", "api")),
             new Module("knowledge-storage", KnowledgeStorage.class, Set.of("storage", "encoding", "time", "api")),
             new Module("knowledge-index", KnowledgeIndex.class,
                     Set.of("index", "storage", "encoding", "time", "api")),
