@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>dev.vexelray.knowledge</groupId>
+    <artifactId>vexelray-knowledge-engine</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <name>vexelray-knowledge-engine</name>
+    <description>
+        A pure-Java distributed database: relational, graph and vector data in one MVCC row store, with one
+        transaction model. Slice 1 builds the single-node core as libraries that own no threads.
+        See docs/architecture.md and docs/plans/slice-1-single-node-core.md.
+    </description>
+
+    <issueManagement>
+        <system>GitHub</system>
+        <url>https://github.com/sibarum/vexelray-knowledge-engine/issues</url>
+    </issueManagement>
+
+    <!-- Dependencies point downward only (slice 1 plan §5), checked by knowledge-architecture. -->
+    <modules>
+        <!-- Value types, the entity ID, definitions, the public interfaces. JDK only. -->
+        <module>knowledge-api</module>
+        <!-- Order-preserving keys, the row codec, varints, CRC32C framing. -->
+        <module>knowledge-encoding</module>
+        <!-- Hlc, Timestamp, PhysicalClock, TimestampCache. -->
+        <module>knowledge-time</module>
+        <!-- FileIO, the log, memtable, segments, manifest, merge, flusher and compactor (step-driven), recovery. -->
+        <module>knowledge-storage</module>
+        <!-- The index SPI and the B-tree secondary index over the version store. -->
+        <module>knowledge-index</module>
+        <!-- Catalog, ID generator, transactions, read path, the commit sequencer, idempotency, deadline. -->
+        <module>knowledge-txn</module>
+        <!-- One shard assembled: ShardEngine. What a shard-replica runtime's daemons will host later. -->
+        <module>knowledge-shard</module>
+        <!-- LocalDriver, FaultyFileIO, ManualClock, history checkers. The one module allowed to own threads. -->
+        <module>knowledge-testkit</module>
+        <!-- The workload binary; -Pnative builds it with empty reachability config and runs it. -->
+        <module>knowledge-acceptance</module>
+        <!-- Guards by constant pool. Test scope only. -->
+        <module>knowledge-architecture</module>
+    </modules>
+
+    <profiles>
+        <!-- As the siblings: a Linux VM building the same checkout keeps its own output beside Windows'. -->
+        <profile>
+            <id>linux-build-output</id>
+            <activation>
+                <os>
+                    <family>unix</family>
+                    <name>linux</name>
+                </os>
+            </activation>
+            <build>
+                <directory>${project.basedir}/target-linux</directory>
+            </build>
+        </profile>
+    </profiles>
+
+    <properties>
+        <maven.compiler.release>25</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <junit.version>5.11.4</junit.version>
+        <native.maven.plugin.version>0.10.3</native.maven.plugin.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-api</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-encoding</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-time</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-storage</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-index</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-txn</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-shard</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-testkit</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-acceptance</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.junit</groupId>
+                <artifactId>junit-bom</artifactId>
+                <version>${junit.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>3.13.0</version>
+                    <configuration>
+                        <release>${maven.compiler.release}</release>
+                        <compilerArgs>
+                            <!-- As the siblings: a {@link} to something gone is the one javadoc defect a machine
+                                 can find. -->
+                            <arg>-Xdoclint:reference,syntax</arg>
+                        </compilerArgs>
+                    </configuration>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <version>3.5.2</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-jar-plugin</artifactId>
+                    <version>3.4.2</version>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+    </build>
+</project>

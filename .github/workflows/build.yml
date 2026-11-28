@@ -1,0 +1,29 @@
+name: Build
+
+on:
+  push:
+    paths-ignore: ['proofs/**', 'docs/**', '**.md', '.github/workflows/proofs.yml']
+  pull_request:
+    paths-ignore: ['proofs/**', 'docs/**', '**.md', '.github/workflows/proofs.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # GraalVM for JDK 25: the JVM build and native-image both.
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: '25'
+          distribution: 'graalvm'
+          cache: 'maven'
+
+      # The bar: every module's tests and the architecture guards.
+      - name: mvn verify
+        run: mvn -B verify
+
+      # The workload as a native binary, built with empty reachability config, then run.
+      - name: mvn -Pnative verify
+        run: mvn -B -Pnative verify

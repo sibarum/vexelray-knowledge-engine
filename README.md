@@ -10,9 +10,14 @@ built from it change in one atomic commit. Built as a network of portable daemon
 
 ## Status
 
-Design agreed; no code yet. Slice 1 (the single-node core: storage, MVCC, transactions, secondary indexes) is next.
+Slice 1 (the single-node core: storage, MVCC, transactions, secondary indexes) is under way. S0, the skeleton, is
+done: every module of the slice exists (empty for now), with the architecture guards and a native build.
 
 ## Build
 
-Not yet buildable. Slice 1's first step (S0) creates the Maven build. It will need JDK 25 (GraalVM for `-Pnative`)
-and Maven 3.9.
+JDK 25 (GraalVM for `-Pnative`) and Maven 3.9.
+
+```
+mvn verify              # every module's tests and the architecture guards
+mvn -Pnative verify     # also builds knowledge-acceptance as a native binary and runs it
+```

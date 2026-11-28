@@ -1,0 +1,300 @@
+package dev.vexelray.knowledge.architecture;
+
+import dev.vexelray.knowledge.acceptance.Workload;
+import dev.vexelray.knowledge.api.KnowledgeApi;
+import dev.vexelray.knowledge.encoding.KnowledgeEncoding;
+import dev.vexelray.knowledge.index.KnowledgeIndex;
+import dev.vexelray.knowledge.shard.KnowledgeShard;
+import dev.vexelray.knowledge.storage.KnowledgeStorage;
+import dev.vexelray.knowledge.testkit.KnowledgeTestkit;
+import dev.vexelray.knowledge.time.KnowledgeTime;
+import dev.vexelray.knowledge.txn.KnowledgeTxn;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.Charset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.Timer;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ForkJoinPool;
+import java.util.function.Function;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The architecture guards of slice 1 plan §9, by constant pool, over every module's main classes:
+ *
+ * <ol>
+ *   <li>module dependencies point only downward (§5), and {@code knowledge-api} references only the JDK;</li>
+ *   <li>no reflection or runtime discovery: {@code java.lang.reflect} (which holds {@code Proxy}),
+ *       {@code Class.forName}, {@code ServiceLoader};</li>
+ *   <li>no module but {@code knowledge-testkit} constructs a thread, an executor, a fork-join pool or a timer;</li>
+ *   <li>nothing names {@code dev.vexelray.runtime}, {@code dev.vexelray.gui} or {@code dev.vexelray.framework}, not
+ *       even as a string, until the runtime is adopted (then this becomes "only daemon and deployable modules").</li>
+ * </ol>
+ *
+ * Each guard is shown red on a planted violation in its own test, and quiet on look-alikes it must not flag.
+ */
+final class GuardsTest {
+
+    /**
+     * A module: the class the guards find it by, its package, and the engine packages it may name (its own and
+     * everything below it in §5).
+     */
+    record Module(String name, Class<?> anchor, Set<String> may) {
+
+        String pkg() {
+            return name.substring("knowledge-".length());
+        }
+    }
+
+    static final List<Module> MODULES = List.of(
+            new Module("knowledge-api", KnowledgeApi.class, Set.of("api")),
+            new Module("knowledge-encoding", KnowledgeEncoding.class, Set.of("encoding", "api")),
+            new Module("knowledge-time", KnowledgeTime.class, Set.of("time", "api")),
+            new Module("knowledge-storage", KnowledgeStorage.class, Set.of("storage", "encoding", "time", "api")),
+            new Module("knowledge-index", KnowledgeIndex.class,
+                    Set.of("index", "storage", "encoding", "time", "api")),
+            new Module("knowledge-txn", KnowledgeTxn.class,
+                    Set.of("txn", "index", "storage", "encoding", "time", "api")),
+            new Module("knowledge-shard", KnowledgeShard.class,
+                    Set.of("shard", "txn", "index", "storage", "encoding", "time", "api")),
+            new Module("knowledge-testkit", KnowledgeTestkit.class,
+                    Set.of("testkit", "shard", "txn", "index", "storage", "encoding", "time", "api")),
+            new Module("knowledge-acceptance", Workload.class,
+                    Set.of("acceptance", "testkit", "shard", "txn", "index", "storage", "encoding", "time", "api")));
+
+    static final String ENGINE = "dev/vexelray/knowledge/";
+
+    // ---- the rules: each answers what in one class file breaks it ----
+
+    /** Guard 1: engine packages {@code module} may not name, and, for {@code knowledge-api}, anything not the JDK. */
+    static List<String> layering(Module module, ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        for (String c : pool.classes()) {
+            if (c.startsWith(ENGINE)) {
+                String pkg = c.substring(ENGINE.length(), c.indexOf('/', ENGINE.length()));
+                if (!module.may().contains(pkg)) {
+                    found.add(c);
+                }
+            } else if (module.pkg().equals("api") && !c.startsWith("java/")) {
+                found.add(c);
+            }
+        }
+        return found;
+    }
+
+    /** Guard 2: reflection and runtime discovery. */
+    static List<String> reflection(ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        for (String c : pool.classes()) {
+            if (c.startsWith("java/lang/reflect/") || c.startsWith("java/util/ServiceLoader")) {
+                found.add(c);
+            }
+        }
+        for (String m : pool.members()) {
+            if (m.equals("java/lang/Class.forName")) {
+                found.add(m);
+            }
+        }
+        return found;
+    }
+
+    /** Members whose use constructs a thread or something that owns threads. */
+    static final Set<String> CONSTRUCTS_THREADS = Set.of(
+            "java/lang/Thread.<init>", "java/lang/Thread.ofPlatform", "java/lang/Thread.ofVirtual",
+            "java/lang/Thread.startVirtualThread",
+            "java/util/concurrent/ThreadPoolExecutor.<init>", "java/util/concurrent/ScheduledThreadPoolExecutor.<init>",
+            "java/util/concurrent/ForkJoinPool.<init>", "java/util/concurrent/ForkJoinPool.commonPool",
+            "java/util/Timer.<init>");
+
+    /** Guard 3: constructing threads, executors, pools or timers. Every {@code Executors} factory counts. */
+    static List<String> threads(ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        for (String m : pool.members()) {
+            if (CONSTRUCTS_THREADS.contains(m) || m.startsWith("java/util/concurrent/Executors.")
+                    || m.startsWith("java/lang/Thread$Builder")) {
+                found.add(m);
+            }
+        }
+        return found;
+    }
+
+    /** Names of the rest of the stack, which the engine does not depend on yet. */
+    static final List<String> NOT_YET = List.of("dev/vexelray/runtime", "dev/vexelray/gui", "dev/vexelray/framework");
+
+    /** Guard 4: the rest of the stack, named anywhere, including as a string with dots. */
+    static List<String> stack(ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        for (String entry : pool.utf8()) {
+            String slashed = entry.replace('.', '/');
+            for (String f : NOT_YET) {
+                if (slashed.contains(f + "/") || slashed.endsWith(f)) {     // a whole package, not a prefix of one
+                    found.add(entry);
+                }
+            }
+        }
+        return found;
+    }
+
+    /** Every "module: class: finding" for {@code rule} over the main classes of {@code modules}. */
+    static List<String> scan(List<Module> modules, Function<Module, Function<ConstantPool, List<String>>> rule) {
+        List<String> found = new ArrayList<>();
+        for (Module m : modules) {
+            for (Map.Entry<String, ConstantPool> e : ConstantPool.module(m.anchor()).entrySet()) {
+                for (String f : rule.apply(m).apply(e.getValue())) {
+                    found.add(m.name() + ": " + e.getKey() + ": " + f);
+                }
+            }
+        }
+        return found;
+    }
+
+    // ---- the modules ----
+
+    @Test
+    void dependenciesPointDownwardAndTheApiIsJdkOnly() {
+        List<String> v = scan(MODULES, m -> pool -> layering(m, pool));
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
+    void noReflectionOrRuntimeDiscovery() {
+        List<String> v = scan(MODULES, m -> GuardsTest::reflection);
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
+    void onlyTheTestkitConstructsThreads() {
+        List<Module> libraries = MODULES.stream().filter(m -> !m.name().equals("knowledge-testkit")).toList();
+        List<String> v = scan(libraries, m -> GuardsTest::threads);
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
+    void nothingNamesTheRuntimeTheGuiOrTheFramework() {
+        List<String> v = scan(MODULES, m -> GuardsTest::stack);
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
+    void theScanSeesEveryModule() {
+        for (Module m : MODULES) {
+            assertTrue(ConstantPool.module(m.anchor()).keySet().stream()
+                            .anyMatch(f -> f.startsWith(ENGINE + m.pkg() + "/")),
+                    m.name() + " has no classes where its anchor is");
+        }
+    }
+
+    // ---- each guard red on a planted violation, quiet on look-alikes ----
+
+    /** Violations of every guard, planted. Never run; only its constant pool is read. */
+    @SuppressWarnings("unused")
+    static final class Planted {
+        static final String RUNTIME = "dev.vexelray.runtime.api.Daemon";
+
+        static Object upward() {
+            return KnowledgeShard.class;
+        }
+
+        static Object notTheJdk() {
+            return Test.class;
+        }
+
+        static Object forName() throws ClassNotFoundException {
+            return Class.forName("dev.vexelray.knowledge.api.KnowledgeApi");
+        }
+
+        static Object proxy() {
+            return java.lang.reflect.Proxy.class;
+        }
+
+        static Object loader() {
+            return java.util.ServiceLoader.class;
+        }
+
+        static Object thread() {
+            return new Thread(() -> { });
+        }
+
+        static Object virtual() {
+            return Thread.ofVirtual();
+        }
+
+        static Object executor() {
+            return Executors.newSingleThreadExecutor();
+        }
+
+        static Object pool() {
+            return new ForkJoinPool();
+        }
+
+        static Object timer() {
+            return new Timer();
+        }
+    }
+
+    /** What the guards must not flag: same names, different owners, or no construction. */
+    @SuppressWarnings("unused")
+    static final class LookAlikes {
+        static final String NEAR = "dev.vexelray.runtimes";
+
+        static Object charset() {
+            return Charset.forName("UTF-8");
+        }
+
+        static Object current() {
+            return Thread.currentThread();
+        }
+
+        static Object future() {
+            return new CompletableFuture<>();
+        }
+
+        static Object below() {
+            return KnowledgeApi.class;
+        }
+    }
+
+    static final Module API = MODULES.getFirst();
+
+    @Test
+    void guard1SeesAnUpwardReferenceAndANonJdkReferenceInTheApi() {
+        List<String> v = layering(API, ConstantPool.of(Planted.class));
+        assertTrue(v.contains("dev/vexelray/knowledge/shard/KnowledgeShard"), v.toString());
+        assertTrue(v.contains("org/junit/jupiter/api/Test"), v.toString());
+        Module shard = MODULES.stream().filter(m -> m.name().equals("knowledge-shard")).findFirst().orElseThrow();
+        assertTrue(layering(shard, ConstantPool.of(LookAlikes.class)).stream()
+                .noneMatch(c -> c.startsWith(ENGINE + "api/")), "a downward reference is allowed");
+    }
+
+    @Test
+    void guard2SeesForNameProxyAndServiceLoader() {
+        List<String> v = reflection(ConstantPool.of(Planted.class));
+        assertTrue(v.contains("java/lang/Class.forName"), v.toString());
+        assertTrue(v.contains("java/lang/reflect/Proxy"), v.toString());
+        assertTrue(v.contains("java/util/ServiceLoader"), v.toString());
+        assertEquals(List.of(), reflection(ConstantPool.of(LookAlikes.class)), "Charset.forName is not reflection");
+    }
+
+    @Test
+    void guard3SeesThreadsExecutorsPoolsAndTimers() {
+        List<String> v = threads(ConstantPool.of(Planted.class));
+        for (String expected : List.of("java/lang/Thread.<init>", "java/lang/Thread.ofVirtual",
+                "java/util/concurrent/Executors.newSingleThreadExecutor", "java/util/concurrent/ForkJoinPool.<init>",
+                "java/util/Timer.<init>")) {
+            assertTrue(v.contains(expected), expected + " not seen in " + v);
+        }
+        assertEquals(List.of(), threads(ConstantPool.of(LookAlikes.class)), "currentThread constructs nothing");
+    }
+
+    @Test
+    void guard4SeesTheRuntimeNamedAsAString() {
+        assertEquals(List.of("dev.vexelray.runtime.api.Daemon"), stack(ConstantPool.of(Planted.class)));
+        assertEquals(List.of(), stack(ConstantPool.of(LookAlikes.class)));
+    }
+}
