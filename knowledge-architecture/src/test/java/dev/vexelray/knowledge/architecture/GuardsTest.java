@@ -1,8 +1,8 @@
 package dev.vexelray.knowledge.architecture;
 
 import dev.vexelray.knowledge.acceptance.Workload;
-import dev.vexelray.knowledge.api.KnowledgeApi;
-import dev.vexelray.knowledge.encoding.KnowledgeEncoding;
+import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.index.KnowledgeIndex;
 import dev.vexelray.knowledge.shard.KnowledgeShard;
 import dev.vexelray.knowledge.storage.KnowledgeStorage;
@@ -53,8 +53,8 @@ final class GuardsTest {
     }
 
     static final List<Module> MODULES = List.of(
-            new Module("knowledge-api", KnowledgeApi.class, Set.of("api")),
-            new Module("knowledge-encoding", KnowledgeEncoding.class, Set.of("encoding", "api")),
+            new Module("knowledge-api", Id.class, Set.of("api")),
+            new Module("knowledge-encoding", Keys.class, Set.of("encoding", "api")),
             new Module("knowledge-time", KnowledgeTime.class, Set.of("time", "api")),
             new Module("knowledge-storage", KnowledgeStorage.class, Set.of("storage", "encoding", "time", "api")),
             new Module("knowledge-index", KnowledgeIndex.class,
@@ -206,7 +206,7 @@ final class GuardsTest {
         }
 
         static Object forName() throws ClassNotFoundException {
-            return Class.forName("dev.vexelray.knowledge.api.KnowledgeApi");
+            return Class.forName("dev.vexelray.knowledge.api.Id");
         }
 
         static Object proxy() {
@@ -256,7 +256,7 @@ final class GuardsTest {
         }
 
         static Object below() {
-            return KnowledgeApi.class;
+            return Id.class;
         }
     }
 

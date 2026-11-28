@@ -1,6 +1,6 @@
 # Slice 1: the single-node core
 
-Status: **in progress**: S0 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
+Status: **in progress**: S0 and S1 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
 work: what is built, the decisions taken for it, the order to build it in, and how each step is shown to be done.
 
 The slice is the engine's foundation: typed tables in an MVCC row store with a write-ahead log, hybrid-timestamp
