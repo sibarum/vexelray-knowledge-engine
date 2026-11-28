@@ -5,7 +5,7 @@ import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.index.KnowledgeIndex;
 import dev.vexelray.knowledge.shard.KnowledgeShard;
-import dev.vexelray.knowledge.storage.KnowledgeStorage;
+import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.testkit.KnowledgeTestkit;
 import dev.vexelray.knowledge.time.Hlc;
 import dev.vexelray.knowledge.txn.KnowledgeTxn;
@@ -56,7 +56,7 @@ final class GuardsTest {
             new Module("knowledge-api", Id.class, Set.of("api")),
             new Module("knowledge-encoding", Keys.class, Set.of("encoding", "api")),
             new Module("knowledge-time", Hlc.class, Set.of("time", "api")),
-            new Module("knowledge-storage", KnowledgeStorage.class, Set.of("storage", "encoding", "time", "api")),
+            new Module("knowledge-storage", FileIO.class, Set.of("storage", "encoding", "time", "api")),
             new Module("knowledge-index", KnowledgeIndex.class,
                     Set.of("index", "storage", "encoding", "time", "api")),
             new Module("knowledge-txn", KnowledgeTxn.class,

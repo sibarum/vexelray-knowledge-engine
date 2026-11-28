@@ -1,6 +1,6 @@
 # Slice 1: the single-node core
 
-Status: **in progress**: S0, S1 and S2 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
+Status: **in progress**: S0 to S3 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
 work: what is built, the decisions taken for it, the order to build it in, and how each step is shown to be done.
 
 The slice is the engine's foundation: typed tables in an MVCC row store with a write-ahead log, hybrid-timestamp
@@ -107,11 +107,11 @@ downward only.
 | `knowledge-api` | Value types, the entity ID (`Id`), column types, table and index definitions, the public interfaces of §6 (`Engine`, `Txn`, `Outcome`), error types | JDK only |
 | `knowledge-encoding` | Order-preserving key encoding, row codec, varints, CRC32C framing | `-api` |
 | `knowledge-time` | `Hlc`, `Timestamp`, `PhysicalClock`, `ManualClock`, `TimestampCache` | `-api` |
-| `knowledge-storage` | `FileIO`, log writer and reader, memtable, segment writer and reader, manifest, merge iterator, flusher and compactor (step-driven), recovery | `-encoding`, `-time` |
+| `knowledge-storage` | `FileIO`, `FaultyFileIO`, log writer and reader, memtable, segment writer and reader, manifest, merge iterator, flusher and compactor (step-driven), recovery | `-encoding`, `-time` |
 | `knowledge-index` | The index SPI (architecture.md §10) and the B-tree secondary index over the version store | `-storage` |
 | `knowledge-txn` | Catalog, ID generator, transactions, read path, write buffer, the commit sequencer (validation, ranking, group commit), idempotency table, deadline | `-index` |
 | `knowledge-shard` | One shard assembled: `ShardEngine` implementing `Engine`, wiring storage, indexes and txn. What a shard-replica runtime's daemons will host later. | `-txn` |
-| `knowledge-testkit` | `LocalDriver` (plain threads stepping the shard), `FaultyFileIO`, the history recorder and checkers | `-shard` (test-scope users only) |
+| `knowledge-testkit` | `LocalDriver` (plain threads stepping the shard), the history recorder and checkers | `-shard` (test-scope users only) |
 | `knowledge-acceptance` | The native workload binary and the kill test | `-shard`, `-testkit` |
 | `knowledge-architecture` | Guards (§9), test scope only | everything |
 
