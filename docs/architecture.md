@@ -109,13 +109,14 @@ reflection, proxies and bytecode enhancement is done here at compile time or exp
 - **Pipeline:** analyse (names, types, privileges) → logical plan → physical plan → execute. Plans are plain data, so
   they can be shown, recorded and shipped between nodes (§11.5).
 
-**The query language is still open (§17 Q11).** The leading direction is the protocol DSL's language (§16.1), built on
-Pontif and Cardinal. Schemas are structs (§3.2), filters are refinement types the compiler has proved, and
-multi-dispatch on typed signatures picks joins and access paths, so much of the planner is dispatch resolution.
-Queries travel as Cardinal IR, which is isomorphic to its service descriptor: the server re-proves a client's query
-with its own notary instead of trusting it, and the IR is the plan the audit records (§11.5). Pontif already has the
-pieces in design or partly built: conductors, MVCC state, KEYED indexes and stream queries. Slice 1 is below the
-language either way; the decision is needed before slice 2.
+**The plan IR is the contract (§17 Q11, decided for slice 2).** A query is an IR value: plain data with a versioned
+codec, holding no code. Slice 2 builds it with a typed Java API over the metamodel the processor generates, and the
+engine re-analyses every query it receives. The language direction stays the protocol DSL's (§16.1), built on Pontif
+and Cardinal: schemas are structs (§3.2), filters are refinement types the compiler has proved, and multi-dispatch on
+typed signatures picks joins and access paths. A Cardinal front end compiles to the plan IR, whose predicates are the
+fragment refinement types express, so the server can re-prove a client's query with its own notary instead of
+trusting it, and the IR is the plan the audit records (§11.5). That front end is a later slice; it changes no engine
+code.
 
 **SQL is a compatibility layer, if it is built at all** (for JDBC and Postgres-wire tools, §17 Q4). It would expose
 entity types as tables, graphs through SQL/PGQ (SQL:2023) `GRAPH_TABLE(g MATCH ...)`, and vector search through
@@ -861,7 +862,9 @@ enforces it. Modules fall into three layers, and only the top two ever depend on
 | `knowledge-shard` | One shard assembled from the above. | Slice 1 |
 | `knowledge-testkit` | Driver threads, fault-injecting files, manual clock, history checkers. Test use only. | Slice 1 |
 | `knowledge-index-graph` / `-vector` | Adjacency and vector indexes. | Later |
-| `knowledge-query` / `knowledge-exec` | The typed query interface, analyser, planner; executor including scatter-gather. | Slice 2 on |
+| `knowledge-expr` | Typing and evaluation of the plan IR's scalar expressions; the IR's codec. | Slice 2 |
+| `knowledge-query` / `knowledge-exec` | Analyser, planner, `EXPLAIN`; executor, fetch plans, audit records, later scatter-gather. The plan IR and the typed query builder are in `knowledge-api`. | Slice 2 on |
+| `knowledge-processor` | The annotation processor: entity codecs, catalog definitions, metamodel, schemas. Compile time only. | Slice 2 |
 | `knowledge-auth` | Users, roles, grants, row-level security, built-in authenticator. | Later |
 | `knowledge-raft` | Log replication. | Later |
 
@@ -883,7 +886,7 @@ with its own plan in `docs/plans/`:
 |---|---|---|
 | **1** | M0–M2: the single-node core, as libraries | [slice-1-single-node-core.md](plans/slice-1-single-node-core.md) |
 | **R** | The shard hosted by `vexelray-runtime` daemons (the runtime's R6), as soon as the runtime reaches R3 to R5 | To write when the runtime is ready |
-| **2** | M3, plus foreign keys, check constraints, online index builds | To write after slice 1 |
+| **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md) |
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -995,9 +998,11 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 10. **Runtime spawning.** In-VM, child process, or both; one binary or one per runtime kind; how a child's failure
     reaches its parent. Owned by `vexelray-runtime` as its Q12, Q13 and Q14.
 11. **The query language and the protocol DSL (§3.1, §16.1).** *Decided:* the interface is a typed object model,
-    like JPA rather than JDBC, and SQL is at most a compatibility layer. *Open:* is the typed query language the
-    protocol DSL's (one language for queries and protocols, built on Pontif and Cardinal, with proofs as build
-    output), or a Java query API of its own? Where does the timeline construct live? Needed before slice 2.
+    like JPA rather than JDBC, and SQL is at most a compatibility layer. *Decided (2026-11-29, slice 2):* the
+    **plan IR is the contract.** Queries are IR values, plain data with a versioned codec, built first by a typed
+    Java API over the processor's metamodel. The IR's predicates are the fragment refinement types express, so a
+    Cardinal front end can compile to it later and the engine can re-prove what it receives, without changing the
+    engine. *Open:* whether the protocol DSL (§16.1) is that same front end, and where its timeline construct lives.
 12. **A columnar memory layout.** SIMD systems over entities (§3.2) want struct-of-arrays columns; the durable store
     is rows. A columnar in-memory table for hot data, with the row store beneath for durability, is the likely
     shape. Slice 1's interfaces should not assume rows all the way up.
@@ -1020,7 +1025,8 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     its id in the shard's manifest; it reserves timestamps ahead in the log and resumes above the last reservation.
     Later, gateways lease blocks of IDs to their clients.*
 19. **Finding a hierarchical entity by ID alone (§3.3).** An ID index per hierarchical type, as provisional, or IDs
-    that carry their root so the path can be found without one?
+    that carry their root so the path can be found without one? *Provisional (slice 2): the ID index, unique,
+    maintained in the writing transaction.*
 20. **Cross-shard commits (§11.2).** Two-phase commit, or a timestamp every owner can check against its own state so
     each decides alone in one round (as in Accord, and the deterministic line from Calvin)? Synchronised clocks and
     the deadline rule already lean toward the second.

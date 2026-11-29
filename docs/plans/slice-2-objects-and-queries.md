@@ -1,0 +1,458 @@
+# Slice 2: objects and queries
+
+Status: **planned** (2026-11-29), not started. This is the second slice of [architecture.md](../architecture.md), after
+[slice 1](slice-1-single-node-core.md): what is built, the decisions taken for it, the order to build it in, and how
+each step is shown to be done.
+
+Slice 1 left a row store driven by table names and `Row`s. This slice puts the engine's real interface on top of it
+(architecture.md §3.1): `@Entity` records compiled by an annotation processor, typed references, hierarchies and
+extensions, and typed queries that travel as a plan IR and are analysed, planned and executed by the engine. It adds
+what the object model needs underneath: foreign keys with delete rules, check constraints, online index builds, and
+the `decimal`, array and `json` types. It is architecture.md's M3, still on one node with no network.
+
+It settles §17 Q11 (§4): **the plan IR is the contract**, and a typed Java query API builds it. A Cardinal front end
+can compile to the same IR later without changing the engine.
+
+---
+
+## 1. Done when
+
+All of these are green, checked by tests, not by eye:
+
+1. **The bar.** `mvn verify` on `develop` passes, including the architecture guards (§9) with this slice's new rules,
+   each shown red on a planted violation.
+2. **Native.** `mvn -Pnative verify` builds `knowledge-acceptance` with **empty** reachability config. Its workload
+   now declares `@Entity` types, including a hierarchy, an extension and references with each delete rule, and runs
+   queries with joins and aggregates, as a native binary, through a kill and a restart.
+3. **Referential integrity.** A randomized concurrent suite (§8.3) inserting, re-pointing and deleting referenced
+   entities under `SNAPSHOT` never leaves a reference to a missing entity in any snapshot, for `RESTRICT`, `CASCADE`
+   and `SET NULL`, and across crashes (§8.2). The guard rule it depends on is proved in Lean first (§8.1a).
+4. **Online index builds.** An index (unique and not) built on a populated table while writers run equals, at every
+   snapshot at or after it is published, the index rebuilt from the rows at that snapshot. A crash during the build
+   resumes it or leaves the table as it was, never with a half-built index in use.
+5. **Query results.** A differential query fuzzer (§8.4) runs random queries over random data and schemas, and every
+   result equals a naive reference evaluator's at the same snapshot, whatever plan the planner picked.
+6. **Schema evolution.** Registering a changed entity type accepts each compatible change of §7.3 and refuses each
+   incompatible one with a description of the difference, tested change by change.
+
+---
+
+## 2. Scope
+
+**In:**
+
+- `@Entity` records, compiled by `knowledge-processor` into codecs, catalog definitions and a typed metamodel; a
+  generated schema per module, registered explicitly (no discovery).
+- `Ref<T>`: typed references, checked by classifier, resolved explicitly or by a fetch plan.
+- Embedded value records and enums as components; nullability.
+- Types: `decimal`, arrays of scalars, `json` (architecture.md §3).
+- Foreign keys: every `Ref` component is one, with `RESTRICT` (default), `CASCADE` or `SET NULL` on delete
+  (architecture.md §4.2).
+- Check constraints over one entity's own fields.
+- Hierarchies (architecture.md §3.3): parent declarations, ancestor-path storage keys, subtree scans, the per-type ID
+  index, cascading subtree deletes, re-parenting.
+- Extensions (architecture.md §3.2): declared extensions of a base type, promotion and demotion, stored as extension
+  tables keyed by the base entity.
+- Online index builds, and adding a check constraint to a populated table.
+- Schema registration with compatibility checking.
+- The plan IR, its versioned binary codec, the typed query API, the analyser, the planner and the executor: filters,
+  projections, access-path choice, fetch plans, joins along references and general equi-joins, sort, limit, grouping
+  and aggregates; `EXPLAIN` and audit records (architecture.md §11.5).
+
+**Out, and where it goes:**
+
+| Not in slice 2 | Where |
+|---|---|
+| Storage groups (several hot components laid out together, architecture.md §3.2) | A later slice. They are a layout under the same queries; this slice stores every extension as its own table. |
+| Systems (daemons over entity column batches, §3.2), the columnar memory layout (§17 Q12, Q13) | After slice R, when there are daemons to run them. |
+| Graph declarations, adjacency indexes beyond a reference's reverse index, traversals, edge entities | The graph slice (M4). The reverse index this slice builds for every reference is its in-edge index. |
+| Vector sets | The vector slice (M5). |
+| A Cardinal front end; the engine re-proving queries with Cardinal's notary | A later slice, compiling to this slice's IR (§4). |
+| SQL, JDBC, Postgres wire (§17 Q4) | Later, if at all. |
+| `SERIALIZABLE` | Later. This slice's range guards are the first part of its validation. |
+| Cost-based join reordering, statistics, spilling sorts and aggregates to disk | Later. Joins run in the order written (§7.9); sorts and aggregates are bounded in memory. |
+| Indexes over `json` paths or array elements | Later. Arrays may be whole-value index keys; `json` is never a key. |
+| Cross-entity checks (constraints over more than one row) | Later. |
+| Removing a dropped table's data; the other leftovers of slice 1 §13 | Unchanged, except that the crash suite now crashes DDL (§8.2). |
+| Persisting audit records | The server slice. This slice returns them to the caller and to an `AuditSink`. |
+
+---
+
+## 3. Rules that hold for the whole slice
+
+Slice 1's rules hold unchanged (its §3): libraries own no threads, no reflection or runtime discovery, the outside is
+behind interfaces, every file format is versioned and checksummed. In addition:
+
+- **The processor is the only place types are inspected.** It reads `javax.lang.model` at compile time and emits
+  plain Java. Nothing at runtime looks at a record's components; generated code reads and writes them directly.
+- **Queries are data.** The IR holds no lambdas, no `Class` objects and no references to user code. Everything a
+  query says can be encoded, stored, shown and re-checked by the engine.
+- **The engine re-analyses every query.** It trusts nothing the client built: names, types and references are
+  checked against the catalog at the query's snapshot, as the server will have to when queries arrive over a wire.
+- **A protocol change is proved before it is built.** Range guards and the online index build both change what the
+  sequencer accepts or what a read may see; both are modelled in `proofs/` first (§8.1a).
+
+---
+
+## 4. Decisions taken for this slice
+
+These settle architecture.md's open questions where the slice needs an answer. Q11 is decided; the rest are
+provisional defaults, cheap to revisit, and architecture.md §17 records them.
+
+| Question | Decision for slice 2 |
+|---|---|
+| The query language (arch. Q11) | **Decided: the plan IR is the contract.** Queries are IR values (§7.8), built in this slice by a typed Java API over the generated metamodel. The IR is designed so a Cardinal front end can compile to it later: its predicates are the fragment refinement types express (comparisons, boolean connectives, arithmetic, null tests), and it is plain data with a binary codec, so a client's Cardinal IR and the engine's plan IR can be mapped both ways. The protocol DSL (§16.1) is a separate question and stays open. |
+| An entity's own ID | **A component of type `Ref<Self>` marked `@Id`**, required on every entity. `t.newRef(Person_.TYPE)` allocates the ID before the entity is written, so a transaction can create entities that refer to each other. |
+| Nullability | **Components are `NOT NULL` unless annotated `@Nullable`.** Primitive components can never be null. `Optional` is not a component type. |
+| Embedded records and enums | **A component whose type is a record and not an entity is embedded**, flattened into columns named `<component>_<field>` (nested records recursively). The processor refuses a name collision. **An enum is stored as `text`**, its constant's name, so reordering constants changes nothing stored. |
+| Reverse indexes for references | **Every `Ref` component gets a non-unique B-tree index**, created with its table. Delete rules need it to find referrers; the graph slice reuses it as the in-edge index. |
+| Foreign keys under `SNAPSHOT` | **Writing a reference guards the referenced row; deleting a referenced entity guards its reverse-index range** (§7.4). Slice 1's key guards become key and range guards, checked by the sequencer like write conflicts. |
+| A hierarchy's parent | **A `Ref` component marked `@Parent`.** Its delete rule defaults to `RESTRICT` like any reference; `CASCADE` deletes the subtree. Changing it is not a `put`; `t.reparent(ref, newParent)` moves the subtree in one transaction. |
+| Finding a hierarchical entity by ID (arch. Q19) | **An ID index per hierarchical type**, ID to storage key, maintained in the writing transaction. |
+| Extensions | **An extension is a record implementing `Extension<B>`**, so promoting a `B` to an undeclared extension does not compile. Each extension is its own table, keyed by the base entity's storage key; demotion deletes the row, and deleting the base deletes its extensions. Storage groups are later. |
+| Schema compatibility | **Compatible: a new type, a new `@Nullable` component, a new index, a new extension, a new check.** Everything else (a removed, retyped or renamed component, a nullability change, a changed parent) is refused with the difference. Components are matched by name. |
+| Online index build | **Write-only, backfill, then public** (§7.7): the index is maintained by every commit after it is added, filled for the rows as of that commit, then published. A unique build that finds a duplicate fails and the index is dropped. |
+| `decimal` ordering | **By numeric value**: `1.0` and `1.00` are equal and have the same key; a row keeps the scale it was written with. An optional `@Decimal(precision, scale)` bounds a component. |
+| Join order and memory | **Joins run in the order the query writes them**; the planner picks each join's algorithm and each access path. Sorts and aggregates hold at most `query.maxRows` (default 1,000,000) rows in memory and fail the query past it (`QueryTooLarge`). |
+| Audit records | **Returned on request and passed to an optional `AuditSink`** set in the engine's config. Not stored. |
+
+---
+
+## 5. Modules
+
+New modules, and what changes in slice 1's:
+
+| Module | Contents | Depends on |
+|---|---|---|
+| `knowledge-api` | Adds: `@Entity`, `@Id`, `@Parent`, `@Nullable`, `@OnDelete`, `@Check`, `@Index`, `@Decimal`; `Ref<T>`, `Extension<B>`, `Json`; the `EntityType<T>` interface the processor implements; the typed `Txn` methods (§6); the query IR (`dev.vexelray.knowledge.api.query`) and the typed query builder | JDK only |
+| `knowledge-processor` *(new)* | The annotation processor: per entity, a codec, a `TableDef`, a metamodel class (`Person_`); per module, a `Schema` listing its types | `-api` (compile time only) |
+| `knowledge-expr` *(new)* | Typing and evaluation of the IR's scalar expressions; the IR's binary codec | `-api` |
+| `knowledge-encoding` | Adds key and row encodings for `decimal`, arrays and `json` | `-api` |
+| `knowledge-txn` | Adds range guards, reference and delete-rule maintenance, check constraints, hierarchy keys and the ID index, extension tables, online index builds, schema registration | `-index`, `-expr` |
+| `knowledge-query` *(new)* | The analyser, the logical and physical planners, `EXPLAIN` | `-txn` |
+| `knowledge-exec` *(new)* | The executor's operators, fetch-plan resolution, audit records | `-query` |
+| `knowledge-shard` | `ShardEngine` gains the typed API and `query` | `-exec` |
+
+The IR is in `knowledge-api` so that generated code, and later the client and a Cardinal front end, need nothing
+else. `knowledge-expr` is separate so the write path (checks) and the query path evaluate expressions the same way.
+
+---
+
+## 6. The API (indicative)
+
+```java
+@Entity record Team(@Id Ref<Team> id, String name) {}
+
+@Entity
+@Index(name = "person_email", on = "email", unique = true)
+@Check(name = "adult", expr = "age >= 18")                     // parsed by the processor into IR, see §7.5
+record Person(@Id Ref<Person> id, String name, @Nullable String email, int age,
+              @OnDelete(SET_NULL) @Nullable Ref<Team> team) {}
+
+@Entity record Customer(@Id Ref<Customer> id, String name) {}
+@Entity record Order(@Id Ref<Order> id, @Parent @OnDelete(CASCADE) Ref<Customer> customer,
+                     @Decimal(precision = 12, scale = 2) BigDecimal total, List<String> tags) {}
+
+record Flagged(String reason, Instant at) implements Extension<Order> {}
+
+Engine engine = ShardEngine.open(ShardConfig.at(dir), driver);
+engine.register(ShopSchema.INSTANCE);                          // generated; compatibility-checked (§7.3)
+
+try (Txn t = engine.begin(TxnOptions.snapshot())) {
+    Ref<Team> core = t.newRef(Team_.TYPE);
+    Ref<Person> ada = t.newRef(Person_.TYPE);                  // ID known before commit
+    t.put(new Team(core, "core"));
+    t.put(new Person(ada, "Ada", "ada@example.org", 36, core));
+    t.promote(orderRef, new Flagged("chargeback", now));       // only an Extension<Order> compiles
+    t.commit(CommitOptions.sync());
+}
+
+try (Txn t = engine.begin(TxnOptions.snapshot())) {
+    Result<Person> r = t.query(Query.from(Person_.TYPE)
+            .where(Person_.age.ge(30).and(Person_.team.isNotNull()))
+            .orderBy(Person_.name.asc())
+            .limit(50)
+            .fetch(Person_.team));                             // loads each team with the people
+    for (Person p : r) { Team team = r.resolve(p.team()); }    // no query behind the caller's back
+
+    Result<Tuple2<Ref<Team>, Long>> perTeam = t.query(Query.from(Person_.TYPE)
+            .groupBy(Person_.team)
+            .select(Person_.team, Agg.count()));
+
+    Result<Tuple2<Order, Flagged>> flagged = t.query(Query.from(Order_.TYPE)
+            .with(Flagged_.TYPE)                               // has the extension
+            .under(customerRef));                              // a subtree: one range scan
+
+    Plan plan = t.explain(someQuery);                          // the physical plan, as data
+}
+```
+
+- The untyped API of slice 1 (`insert(String, Row)` and so on) stays, for system code and tests.
+- `Outcome.ConstraintViolated` now also names reference, check and delete-rule violations.
+- `Result` is read at the transaction's snapshot and records its reads like any other read (slice 1 §7.5).
+
+---
+
+## 7. Design, by component
+
+### 7.1 Types (`knowledge-encoding`, `knowledge-api`)
+
+- **`decimal`** (`BigDecimal`): key encoding by sign, then a base-100 exponent, then base-100 digit pairs, negatives
+  inverted, as FoundationDB and CockroachDB do; trailing zeros are stripped first, so equal values have equal keys.
+  The row stores the unscaled value and the scale. `@Decimal(precision, scale)` is checked at write time.
+- **Arrays** (`List<T>` of a scalar `T`, not nested): the row stores a count, a null bitmap and the elements. The
+  key is the elements' keys each preceded by a marker byte and the whole ended by a terminator, so arrays order
+  lexicographically and keep the prefix property. An empty array is not null.
+- **`json`** (`Json`, an immutable sealed tree in `-api`): stored in a versioned binary form (type tags, varint
+  lengths, object keys sorted). Equality only; never a key, so never indexed or sorted on.
+- Type tags come from slice 1's reserved range (`ColumnType.FIRST_UNRESERVED_CODE` stays the boundary).
+
+### 7.2 The processor (`knowledge-processor`)
+
+For each `@Entity` record, and each record implementing `Extension<B>`, it emits:
+
+- **`<Type>Entity`**, implementing `EntityType<T>`: the `TableDef` (columns, indexes, checks, parent, delete rules),
+  `toRow` and `fromRow` as straight-line code, and the `@Id` accessor.
+- **`<Type>_`**, the metamodel: a typed field per column (`Column<Person, Integer> age`), per reference
+  (`RefColumn<Person, Team> team`) and per embedded path, and `TYPE`. The query builder takes only these, so a query
+  naming a column that does not exist does not compile.
+- **One `Schema` per package** that has entities, listing its types, which the application registers. Registration
+  is explicit: the engine never looks for schemas.
+
+It refuses at compile time: an entity with no `@Id Ref<Self>` or more than one; a component of an unsupported type;
+an `@Id` or `@Parent` that is `@Nullable`; a `Ref` to a type that is not an entity; a flattened name collision; an
+extension of a non-entity; a check that does not parse or type (§7.5); a cycle of `@Parent` types.
+
+The emitter is plain string building, as `intrabuf-processor` and `vexelray-runtime-processor` do; no code
+generation library.
+
+### 7.3 Registration and schema evolution (`knowledge-txn`)
+
+`engine.register(schema)` is one DDL transaction. For each type it compares the generated `TableDef` with the
+`$table` row at the transaction's snapshot:
+
+- **New type:** create the table, its reverse and ID indexes, its declared indexes.
+- **Compatible change** (§4): add the nullable columns (free, slice 1 §7.1), start the online builds of new indexes
+  and checks (§7.7), record new extensions.
+- **Anything else:** refused, naming each difference (`Person.age: int4 → int8`). Nothing is applied.
+
+A table's classifier is its catalog id, assigned on creation; generated code never knows it. The registered schema
+keeps the map from `EntityType` to classifier, which is what checks a `Ref<T>`'s classifier on every write and read.
+
+### 7.4 References (`knowledge-txn`)
+
+- A `Ref<T>` is stored as an `id` column. Writing one checks its classifier against `T`'s.
+- Every reference column has a **reverse index** (§4), entries `(referenced ID, referrer ID)`.
+- **Insert or re-point:** the referenced entity must exist at the transaction's snapshot (with its own writes),
+  else `ConstraintViolated`. Its row key becomes a **key guard**: if anything writes it after the snapshot, the
+  commit conflicts. A concurrent delete is a write, so it cannot slip under the new reference.
+- **Delete** of an entity with incoming references, per reference column that targets its type:
+  - `RESTRICT`: the reverse-index range for its ID must be empty at the snapshot; that range becomes a **range
+    guard**, so a reference committed into it after the snapshot makes the delete conflict.
+  - `CASCADE`: each referrer found is deleted in the same transaction, recursively, and the range is guarded.
+  - `SET NULL`: each referrer is rewritten with the reference null, and the range is guarded.
+- Guards are validated by the sequencer at the same step as write conflicts (slice 1 §7.5 step 3): against versions
+  committed after the snapshot, in flight, and accepted earlier in the batch. A range guard checks the index's
+  version keys in the range. The Lean model gains guards first (§8.1a).
+
+### 7.5 Check constraints (`knowledge-txn`, `knowledge-expr`)
+
+A check is a boolean IR expression over one entity's own columns, stored in its `$table` row (format 3) as IR bytes.
+It is evaluated at write time on the new row, like `NOT NULL`; `NULL` passes, as in SQL. Its source in `@Check` is
+the IR's text form (§7.8), parsed and typed by the processor so a bad check fails the build, and again by the engine
+when it registers the type.
+
+### 7.6 Hierarchies and extensions (`knowledge-txn`)
+
+- **Storage key:** for a type with a `@Parent`, the parent's storage key followed by its own ID; otherwise its ID
+  (slice 1 §7.1 fixed the encoding for this). The parent must exist, as for any reference; the key guard on it is
+  the same.
+- **ID index:** one per hierarchical type, ID → storage key, unique, maintained with the row. `get(ref)` on a
+  hierarchical type reads it first.
+- **Subtree scan:** `under(ref)` is one range over each descendant type's table whose key begins with `ref`'s key.
+  Each descendant type is its own table, so a subtree of several types is a merge of a few ranges in key order.
+- **Cascade** writes one tombstone per descendant row (range tombstones are later). `RESTRICT` on a parent with
+  children fails, guarded by the child range as a range guard.
+- **`reparent`** reads the subtree at the snapshot, deletes it and writes it again under the new parent's key in the
+  same transaction; IDs do not change, the ID index moves, references into the subtree are untouched.
+- **Extensions:** the extension's table holds one row per promoted base entity, keyed by the base's storage key, so
+  it sits beside its base in the same shard. `promote` inserts (or replaces) it, `demote` deletes it, deleting the
+  base deletes all its extension rows. Extensions may have indexes and checks; they hold no references to their base
+  (the key is the link) and may not be parents.
+
+### 7.7 Online index and check builds (`knowledge-txn`)
+
+Adding an index to a populated table, through registration or DDL:
+
+1. **Write-only.** A DDL commit at timestamp B adds the index to the `$table` row as `building`. Every commit after B
+   maintains it. A writer whose snapshot is before B conflicts on the `$table` guard (slice 1 §7.4) and retries with
+   the new definition.
+2. **Backfill.** A step-driven `IndexBuilder` (owning no thread, like the flusher) scans the table at snapshot B in
+   key order and writes each row's entries **stamped B**, in batches through the sequencer as backfill records,
+   recording its progress in a `$build` row in the same force. After a crash it resumes from that row.
+3. **Validate.** For a unique index, a scan of the finished index finds any duplicate; if there is one, the build
+   fails, the index is dropped, and the failure is the registration's outcome.
+4. **Public.** A DDL commit at P marks it `public`. The planner uses an index only at snapshots at or after P.
+
+The backfill writes below the applied watermark, which no other write does. It is safe only because no read at a
+snapshot below P reads the index, and because the entries for row versions after B are written by their own commits:
+this is the invariant §8.1a proves before it is built. GC keeps the table's versions at B while a build runs (the
+build is a snapshot holder for the horizon, slice 1 §7.3).
+
+Adding a check to a populated table is the same without the backfill: enforced from B, then the rows at B are
+checked; any failure fails the change.
+
+### 7.8 The plan IR (`knowledge-api`, `knowledge-expr`)
+
+- **Scalar expressions:** column references (by table and column, resolved by the analyser), literals of every column
+  type, comparisons, `and`/`or`/`not`, `isNull`, arithmetic on numerics, `like` prefix on text, `in` lists, and
+  `json` path access returning a scalar or null.
+- **Relational nodes:** `Scan(type)`, `Under(ref)`, `With(extension)`/`Without(extension)`, `Filter`, `Project`,
+  `Join(kind, left, right, on)` (inner and left; `on` an equality of columns), `Follow(reference)` (a join along a
+  `Ref`), `GroupBy(keys, aggregates)` (`count`, `sum`, `min`, `max`, `avg`), `Sort`, `Limit`, `Fetch(reference
+  paths)`.
+- **Two forms:** a binary codec (versioned, used for stored checks and later the wire) and a text form for checks,
+  `EXPLAIN` and tests. Both round-trip exactly.
+- The typed builder in `-api` produces these nodes and nothing else; there is no way to put code into a query.
+
+### 7.9 Analyse, plan, execute (`knowledge-query`, `knowledge-exec`)
+
+- **Analyse:** resolve every name against the catalog at the snapshot, type every expression, check classifiers and
+  extension bases, refuse what does not type. The output is a typed logical plan.
+- **Plan:** push filters down to scans; for each scan pick an access path among the table scan, the ID or storage-key
+  range (`under`, ID equality), and each public index whose `cost()` is lowest for the pushed predicate (index
+  prefix, range or equality). Joins keep the written order. A `Follow` is an index-free lookup by ID per row (an ID
+  is the key, or an ID-index probe for hierarchies); a `With` is a merge on the shared key; other equi-joins are hash
+  joins with the smaller estimated side built. `Sort` plus `Limit` becomes a top-k.
+- **Execute:** pull-based operators on the caller's thread over the transaction's read path, so every row read is in
+  the read set and respects the snapshot. `Fetch` collects the referenced IDs and loads them in one pass after the
+  main result.
+- **`EXPLAIN`** returns the physical plan as data, with each choice's estimated cost. **Audit records**
+  (architecture.md §11.5): the plan as run, indexes used, snapshot, watermark waits, rows per operator and timings.
+
+---
+
+## 8. Tests
+
+### 8.1 Deterministic unit tests
+
+- Encodings: `decimal`, arrays and `json` round trips; key order equals value order for `decimal` (with scales and
+  signs) and arrays, and the prefix property holds for both.
+- The processor, through `javax.tools` compile tests: each refusal in §7.2 is a compile error with a clear message;
+  generated codecs round-trip every component type, including embedded records, enums and nulls.
+- Registration: each compatible and incompatible change of §4, one test each.
+- References: each delete rule; re-pointing; a `Ref` of the wrong classifier; a reference to an entity created in
+  the same transaction.
+- Guards: a delete racing an insert of a reference, each order and each rule, in one batch and across batches.
+- Hierarchies: subtree scans over several descendant types; cascade; `reparent` keeps IDs and references; lookup by ID.
+- Extensions: promote, replace, demote, base delete; `with` and `without`.
+- The IR: binary and text round trips for every node; the analyser's refusals; the planner's choices on fixed
+  catalogs (golden `EXPLAIN` output).
+
+### 8.1a Against the Lean model
+
+Before the code: [`proofs/`](../../proofs/README.md) gains
+
+- **Guards** in `Model.lean`: a commit carries key and range guards, refused if a guarded key or range has a version
+  above its snapshot. Proved: with the reference rules of §7.4, no committed state at any timestamp has a reference to
+  a missing entity (`no_dangling_ref`), under each delete rule.
+- **The backfill:** a build that writes at B below the watermark changes no read served at a snapshot below P, and
+  from P on the index equals the index of the rows (`backfill_exact`).
+
+`DifferentialTest` extends its histories with guards and runs them through both, as in slice 1 §8.1a.
+
+### 8.2 Crash suite
+
+Slice 1's suite gains entities with references, hierarchies and extensions in the workload, and **DDL under
+crashes**: registrations, and online index builds crashed during backfill, validation and publication. After
+recovery, slice 1's invariants hold, every reference resolves, and an index is either public and exact or not in use.
+
+### 8.3 Concurrency suite
+
+On `LocalDriver`, with histories checked afterwards:
+
+- **Referential integrity:** concurrent inserts, re-points and deletes over a small set of hot targets, each delete
+  rule; no snapshot read ever finds a dangling reference, and every refusal names a real conflict.
+- **Online builds under load:** writers update and delete the indexed columns throughout a build; afterwards, at
+  sampled snapshots at or after P, the index equals a rebuild from the rows.
+- **Unique builds:** a duplicate inserted during the build fails it, or the insert, never neither.
+
+### 8.4 Query differential fuzzer
+
+Seeded random schemas (types, indexes, references, a hierarchy, an extension), random data, and random queries drawn
+from the IR. Each query runs through the planner and through a reference evaluator that scans every table at the
+snapshot and evaluates the IR naively; results must be equal (as multisets, or in order under `Sort`). The planner's
+choices are also forced to each legal alternative and must agree. Runs in CI on a fixed seed set.
+
+### 8.5 Native
+
+`knowledge-acceptance`'s workload uses the generated code and queries, built native with empty reachability config,
+and survives slice 1's kill test.
+
+---
+
+## 9. Architecture guards (`knowledge-architecture`)
+
+Slice 1's four guards hold, with the new modules placed in the dependency order of §5. New:
+
+5. `knowledge-api` stays JDK-only, now with the IR in it.
+6. Generated code (the processor's test outputs, and `knowledge-acceptance`'s) references nothing outside
+   `knowledge-api` and the JDK, and nothing reflective.
+7. `knowledge-processor` is not a runtime dependency of any main module (it is on the annotation-processor path
+   only).
+
+Each is shown red on a planted violation.
+
+---
+
+## 10. Work order
+
+Each step ends with `mvn verify` green and a commit on `develop`.
+
+| Step | Deliverable | Done when |
+|---|---|---|
+| **T0 Proofs** | Guards and the backfill in `proofs/` (§8.1a); Q11 and this slice's defaults recorded in architecture.md §17 | `lake build`, `AxiomCheck.lean` with no `sorry`; `no_dangling_ref` and `backfill_exact` proved |
+| **T1 Types** | `decimal`, arrays, `json` in `-api` and `-encoding` | §8.1 encoding tests |
+| **T2 IR and expressions** | The IR in `-api`, `knowledge-expr` (typing, evaluation, binary and text codecs) | IR round-trip and evaluation tests |
+| **T3 Processor and registration** | `knowledge-processor`, `EntityType`, the typed `Txn` methods, `Schema`, registration and compatibility | Processor compile tests; registration tests |
+| **T4 References and checks** | Reverse indexes, range guards in the sequencer, delete rules, check constraints | Reference and guard tests; `DifferentialTest` with guards |
+| **T5 Hierarchies** | Parent keys, ID index, `under`, cascade, `reparent` | Hierarchy tests |
+| **T6 Extensions** | Extension tables, `promote`, `demote`, `with`, `without` | Extension tests |
+| **T7 Online builds** | `IndexBuilder`, `$build`, write-only/backfill/validate/public, checks on populated tables | Build tests; §8.3 online and unique builds |
+| **T8 Queries, single type** | `knowledge-query`, `knowledge-exec`: analyse, access paths, filter, project, sort, limit, fetch | Planner golden tests; the fuzzer on single-type queries |
+| **T9 Joins and aggregates** | `Follow`, `With`, hash joins, `GroupBy`, `EXPLAIN`, audit records | The fuzzer on everything |
+| **T10 Hardening** | §8.2 with DDL, §8.3 in full, the acceptance workload native | §1 in full |
+
+T1 and T2 are independent of each other and of T0. T3 needs T1 and T2. T4 needs T0 and T3. T5 and T6 need T4. T7
+needs T0 and T4. T8 needs T3; T9 needs T5, T6 and T8.
+
+---
+
+## 11. Risks
+
+- **The slice is large.** It is a whole milestone plus four items deferred from slice 1. If it runs long, it splits
+  after T7 (the object model, complete) and T9 (queries).
+- **Writing below the watermark.** The backfill is the first write that is not a normal commit. If the proof turns up
+  a case it cannot cover, the fallback is the slower classic build: backfill entries stamped at fresh timestamps as
+  ordinary commits, with a final catch-up from the log before publication.
+- **Planning without statistics.** Index `cost()` estimates are all the planner has; a bad estimate picks a slow
+  plan, never a wrong one (the fuzzer forces every alternative). `EXPLAIN` and audit records make it visible.
+- **The `decimal` key encoding** is easy to get subtly wrong at signs, zero and exponent boundaries; the property
+  tests must cover them before any index uses it.
+- **Processor ergonomics.** Incremental compilation in IDEs can miss a regenerated `Schema`; the processor writes
+  each type's files independently and the `Schema` as an aggregating output, as `vexelray-runtime-processor` does.
+
+---
+
+## 12. After this slice
+
+The graph slice (M4) builds on the reverse indexes, references and edge entities (an edge entity is an entity with
+`@Source` and `@Target` references). Slice R, moving `ShardEngine`'s stepped objects (now including `IndexBuilder`)
+onto daemons, can come before or after it, as soon as `vexelray-runtime` reaches R3. A Cardinal front end compiling to
+the IR can start any time after T9.
+
+---
+
+## 13. Left for later
+
+Filled in while building the slice, as slice 1's §13 was.
