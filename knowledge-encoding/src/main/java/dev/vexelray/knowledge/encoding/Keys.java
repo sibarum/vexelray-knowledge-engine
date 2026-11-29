@@ -142,6 +142,25 @@ public final class Keys {
         };
     }
 
+    /**
+     * The bytes every {@code text} part starting with {@code prefix} begins with: the type code and the escaped
+     * prefix, without the terminator. With {@link #prefixEnd}, the range of texts with that prefix. Escaping is byte by
+     * byte, so the escaped prefix of a text is the prefix of its escaped form.
+     */
+    public static byte[] textPrefix(String prefix) {
+        ColumnType.TEXT.check(prefix);
+        ByteWriter out = new ByteWriter();
+        out.writeByte(ColumnType.TEXT.code());
+        for (byte b : prefix.getBytes(StandardCharsets.UTF_8)) {
+            if (b == ESCAPE) {
+                out.writeByte(ESCAPE).writeByte(ESCAPED_ZERO);
+            } else {
+                out.writeByte(b);
+            }
+        }
+        return out.toByteArray();
+    }
+
     /** Unsigned lexicographic order: the order of the keys' values. */
     public static int compare(byte[] a, byte[] b) {
         return Arrays.compareUnsigned(a, b);

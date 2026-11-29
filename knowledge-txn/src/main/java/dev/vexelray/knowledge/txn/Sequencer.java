@@ -4,8 +4,10 @@ import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.encoding.ByteReader;
 import dev.vexelray.knowledge.encoding.ByteWriter;
+import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.encoding.MalformedException;
 import dev.vexelray.knowledge.encoding.Varint;
+import dev.vexelray.knowledge.index.UniqueCheck;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
 import dev.vexelray.knowledge.storage.log.LogPosition;
 import dev.vexelray.knowledge.storage.store.StoreCorruptedException;
@@ -266,6 +268,11 @@ public final class Sequencer {
         if (!rows.isEmpty()) {
             return new Outcome.Conflict(rows, winner);
         }
+        for (UniqueCheck u : c.unique()) {
+            if (collides(u, c)) {
+                return new Outcome.ConstraintViolated(u.description());
+            }
+        }
         Timestamp ts = clock.tick();
         for (CommitRecord.Write w : c.writes()) {
             ts = Timestamp.max(ts, clock.above(cache.maxFor(cacheKey(w.objectId(), w.key()))));
@@ -281,6 +288,60 @@ public final class Sequencer {
             inFlightKeys.put(k, latest(inFlightKeys.get(k), ts));
         }
         return new Outcome.Committed(ts);
+    }
+
+    /**
+     * Whether, with {@code c} applied, a live entry other than {@code c}'s own would begin with the unique values: in
+     * the store's newest versions, then changed by every commit in flight and accepted earlier in the batch, in order,
+     * then by {@code c}'s own writes. The latest state, not {@code c}'s snapshot: a value taken after its snapshot
+     * counts.
+     */
+    private boolean collides(UniqueCheck u, CommitRequest c) throws IOException {
+        byte[] prefix = u.prefix();
+        java.util.TreeSet<byte[]> live = new java.util.TreeSet<>(Arrays::compareUnsigned);
+        try (VersionStore.Cursor cursor = store.scan(u.objectId(), prefix, Keys.prefixEnd(prefix), Timestamp.MAX)) {
+            while (cursor.next()) {
+                live.add(cursor.key());
+            }
+        }
+        for (InFlight f : inFlight) {
+            replay(live, f.request.writes(), u.objectId(), prefix);
+        }
+        replay(live, c.writes(), u.objectId(), prefix);
+        live.remove(u.own());
+        return !live.isEmpty();
+    }
+
+    private static void replay(java.util.TreeSet<byte[]> live, List<CommitRecord.Write> writes, int objectId,
+                               byte[] prefix) {
+        for (CommitRecord.Write w : writes) {
+            if (w.objectId() == objectId && Keys.startsWith(w.key(), prefix)) {
+                if (w.isTombstone()) {
+                    live.remove(w.key());
+                } else {
+                    live.add(w.key());
+                }
+            }
+        }
+    }
+
+    /**
+     * The applied watermark: every commit at or below it is applied. Below the first timestamp in flight, and at or
+     * below the clock.
+     */
+    public Timestamp appliedWatermark() {
+        lock.lock();
+        try {
+            Timestamp w = clock.current();
+            for (InFlight f : inFlight) {
+                if (!f.ts.isAfter(w)) {
+                    w = f.ts.previous();
+                }
+            }
+            return w;
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** The rank as an ascending order (architecture.md §6.4), at batch time {@code now}. */

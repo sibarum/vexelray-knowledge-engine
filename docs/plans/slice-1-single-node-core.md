@@ -1,6 +1,6 @@
 # Slice 1: the single-node core
 
-Status: **in progress**: S0 to S5 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
+Status: **in progress**: S0 to S6 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
 work: what is built, the decisions taken for it, the order to build it in, and how each step is shown to be done.
 
 The slice is the engine's foundation: typed tables in an MVCC row store with a write-ahead log, hybrid-timestamp
@@ -239,8 +239,27 @@ Dropping a table writes a catalog tombstone; removing its data in a later compac
 
 The SPI from architecture.md §10 (`apply`, `scan`, `cost`, `watermark`, `rebuild`), with one implementation in this
 slice: the B-tree secondary index, stored as versioned entries in the same version store (§7.1). It is local: the
-sequencer applies it inside the commit. Registration is explicit code in `ShardEngine`. It becomes `All<IndexPlugin>`
-from starters when the runtime arrives.
+sequencer applies it inside the commit. Registration is explicit code in the shard assembly (`Shard`, S6). It becomes
+`All<IndexPlugin>` from starters when the runtime arrives.
+
+As built in S6:
+
+- **`apply` is `changes(id, before, after)`:** the entries a row change adds and tombstones, written by the
+  transaction into the same commit as the row, so they share its commit timestamp and no reader sees one without the
+  other. `before` is the row at the transaction's snapshot; if it changed since, the row write conflicts, so the
+  entries are right for every commit accepted. **`scan`** is `bounds(range)` plus `id(entry)`: the transaction reads
+  the entry range at its snapshot, with its own writes, as it reads rows. A remote index (later) would apply committed
+  changes from the log instead.
+- **Entries:** key = encoded indexed values, then the row's ID; value empty. Rows with equal values never conflict on
+  an entry, and come back in ID order.
+- **Unique indexes** are checked by the sequencer at validation, after the conflict check, against the latest state,
+  the batches in flight and the commits accepted earlier in the batch: of concurrent duplicates exactly one commits;
+  the rest get `ConstraintViolated`. A row with `NULL` in any indexed column is exempt, as in SQL. Two rows may swap
+  unique values in one transaction.
+- **Ids and names:** a table's indexes take the object ids after the table's; the `$table` row records them (its
+  format 2). Index names are unique across the database, so `scanIndex` takes a name and a `KeyRange` (`all`,
+  `equal` on leading columns, `between` leading-column tuples, `prefix` of a leading text column).
+- Not built yet: removing a dropped table's index entries, like its rows.
 
 ---
 

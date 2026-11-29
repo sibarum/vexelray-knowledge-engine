@@ -4,12 +4,15 @@ import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.encoding.Keys;
+import dev.vexelray.knowledge.index.BTreeIndex;
+import dev.vexelray.knowledge.index.SecondaryIndex;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
 import dev.vexelray.knowledge.storage.store.VersionStore;
@@ -138,6 +141,11 @@ public final class Shard implements AutoCloseable {
                 if (schema.table(def.name()).isPresent()) {
                     throw new EngineException("table " + def.name() + " exists");
                 }
+                for (IndexDef i : def.indexes()) {
+                    if (schema.index(i.name()).isPresent()) {
+                        throw new EngineException("an index named " + i.name() + " exists");
+                    }
+                }
                 int id;
                 try {
                     id = catalog.nextId(store, at);
@@ -147,21 +155,37 @@ public final class Shard implements AutoCloseable {
                 if (id > Id.MAX_CLASSIFIER) {
                     throw new EngineException("no catalog ids left");
                 }
+                // The table takes the next id, its indexes the ones after: a table's id is its rows' classifier,
+                // an index's is only its object id in the store.
+                List<Integer> indexIds = new ArrayList<>();
+                for (int k = 1; k <= def.indexes().size(); k++) {
+                    indexIds.add(id + k);
+                }
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, Catalog.tableKey(id),
-                        Catalog.encode(new Catalog.Table(id, def))));
+                        Catalog.encode(new Catalog.Table(id, def, indexIds))));
                 writes.add(new CommitRecord.Write(SystemObjects.SEQUENCE, Catalog.SEQUENCE_ROW,
-                        Catalog.sequenceValue(id + 1)));
+                        Catalog.sequenceValue(id + 1 + indexIds.size())));
             }
             case Ddl.DropTable(String name) -> writes.add(CommitRecord.Write.delete(SystemObjects.TABLE,
                     table(schema, name).catalogKey()));
             case Ddl.AddColumn(String name, String column, ColumnType type) -> {
                 Catalog.Table t = table(schema, name);
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
-                        Catalog.encode(new Catalog.Table(t.id(), t.def().withColumn(column, type)))));
+                        Catalog.encode(new Catalog.Table(t.id(), t.def().withColumn(column, type), t.indexIds()))));
             }
         }
         return await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
-                List.of(), List.of())));
+                List.of(), List.of(), List.of())));
+    }
+
+    /** The indexes of {@code table}, as the B-tree plugin makes them: registered here in code (slice 1 plan §7.6). */
+    List<SecondaryIndex> indexes(Catalog.Table table) {
+        List<SecondaryIndex> out = new ArrayList<>();
+        for (int i = 0; i < table.def().indexes().size(); i++) {
+            out.add(BTreeIndex.PLUGIN.create(table.indexIds().get(i), table.def().indexes().get(i), table.def(),
+                    sequencer::appliedWatermark));
+        }
+        return out;
     }
 
     /** The table's definition now. */

@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.KeyRange;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.RowCursor;
@@ -24,7 +25,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 
 /**
  * The acceptance workload (slice 1 plan §8.4), grown with the slice: create a table, write rows in transactions,
- * restart, read them back and check every one. Small segments and memtables, so the run rolls the log, flushes and
+ * restart, read them back and check every one, then scan them by a secondary index. Small segments and memtables, so the run rolls the log, flushes and
  * compacts. Run as a JVM program and as a native binary built with empty reachability config.
  *
  * <p>Usage: {@code knowledge-workload <empty directory>}. Prints {@code ok <rows>} and exits 0, or prints the failure
@@ -40,6 +41,7 @@ public final class Workload {
             .column("weight", ColumnType.FLOAT8)
             .column("seen", ColumnType.TIMESTAMP)
             .column("blob", ColumnType.BYTES)
+            .index("thing_name", "name")
             .build();
 
     static final ShardSettings SETTINGS = ShardSettings.defaults()
@@ -92,6 +94,20 @@ public final class Workload {
         }
         if (read != RECORDS) {
             throw new IllegalStateException("read " + read + " of " + RECORDS);
+        }
+        int prefixed = 0;
+        try (ShardEngine engine = ShardEngine.open(dir, SETTINGS, new LocalDriver());
+             Txn t = engine.begin(TxnOptions.snapshot());
+             RowCursor c = t.scanIndex("thing_name", KeyRange.prefix("thing-1"))) {
+            while (c.next()) {
+                if (!((String) c.row().get(0)).startsWith("thing-1")) {
+                    throw new IllegalStateException("the index returned " + c.row());
+                }
+                prefixed++;
+            }
+        }
+        if (prefixed != 111) {                     // thing-1, thing-10 to 19, thing-100 to 199
+            throw new IllegalStateException("the index found " + prefixed + " names starting thing-1, not 111");
         }
         return read;
     }

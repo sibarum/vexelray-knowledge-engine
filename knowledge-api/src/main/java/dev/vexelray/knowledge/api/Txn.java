@@ -34,6 +34,15 @@ public interface Txn extends AutoCloseable {
     /** Every row of the table, in ID order, as of the snapshot and this transaction's writes. Close the cursor. */
     RowCursor scan(String table);
 
+    /**
+     * The rows whose entries in the secondary index named {@code index} fall in {@code range}, in index order (rows
+     * with equal values in ID order), as of the snapshot and this transaction's writes. Exact: every row returned has
+     * the indexed values the range asks for, at the snapshot. Close the cursor.
+     *
+     * @throws EngineException if there is no such index, or the range does not fit it
+     */
+    RowCursor scanIndex(String index, KeyRange range);
+
     /** Commits, waiting until the outcome is durable. A transaction commits at most once. */
     Outcome commit(CommitOptions options);
 

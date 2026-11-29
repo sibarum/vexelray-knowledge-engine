@@ -65,7 +65,7 @@ final class Bench implements AutoCloseable {
             ws.add(new CommitRecord.Write(OBJECT, key(k), key(id)));
         }
         return new CommitRequest(id, key(idem), NatClock.ts(snapshot), NatClock.ts(stamp), trusted, priority, ws,
-                List.of(), List.of());
+                List.of(), List.of(), List.of());
     }
 
     /** Decides a batch and publishes it: the model's {@code step}. Outcomes by commit id. */

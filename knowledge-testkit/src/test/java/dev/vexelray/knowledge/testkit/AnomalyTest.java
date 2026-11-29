@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.KeyRange;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.RowCursor;
@@ -171,6 +172,102 @@ final class AnomalyTest {
         if (driver.failure() != null) {
             throw new AssertionError(driver.failure());
         }
+    }
+
+    static final TableDef ITEM = TableDef.builder("item")
+            .column("bucket", ColumnType.INT4).notNull()
+            .index("item_bucket", "bucket")
+            .build();
+
+    /**
+     * Rows move between buckets, so their index entries move, while readers scan the index bucket by bucket: every
+     * snapshot finds each row in exactly one bucket, the one its row holds, and scanning again finds the same.
+     */
+    @Test
+    void indexScansAreConsistentSnapshots() throws Exception {
+        LocalDriver driver = new LocalDriver();
+        try (ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+            e.ddl(Ddl.createTable(ITEM));
+            List<Id> items = new ArrayList<>();
+            try (Txn t = e.begin(TxnOptions.snapshot())) {
+                for (int i = 0; i < 20; i++) {
+                    items.add(t.insert("item", Row.of(i % 4)));
+                }
+                t.commit(CommitOptions.none());
+            }
+            AtomicBoolean done = new AtomicBoolean();
+            AtomicInteger moves = new AtomicInteger();
+            AtomicInteger reads = new AtomicInteger();
+            ConcurrentLinkedQueue<Throwable> errors = new ConcurrentLinkedQueue<>();
+            List<Thread> writers = new ArrayList<>();
+            for (int w = 0; w < 5; w++) {
+                long seed = 100 + w;
+                writers.add(Thread.ofPlatform().start(() -> {
+                    Random r = new Random(seed);
+                    try {
+                        for (int i = 0; i < 80; i++) {
+                            try (Txn t = e.begin(TxnOptions.snapshot())) {
+                                for (int k = 0; k < 2; k++) {
+                                    t.update("item", items.get(r.nextInt(items.size())), Row.of(r.nextInt(4)));
+                                }
+                                if (t.commit(CommitOptions.none()).committed()) {
+                                    moves.incrementAndGet();
+                                }
+                            }
+                        }
+                    } catch (Throwable t) {
+                        errors.add(t);
+                    }
+                }));
+            }
+            List<Thread> readers = new ArrayList<>();
+            for (int rd = 0; rd < 3; rd++) {
+                readers.add(Thread.ofPlatform().start(() -> {
+                    try {
+                        while (!done.get()) {
+                            try (Txn t = e.begin(TxnOptions.snapshot())) {
+                                Map<Id, Integer> first = buckets(t);
+                                assertEquals(new java.util.TreeSet<>(items), first.keySet(), "each row in one bucket");
+                                Thread.yield();
+                                assertEquals(first, buckets(t), "a second scan in the same snapshot");
+                                reads.incrementAndGet();
+                            }
+                        }
+                    } catch (Throwable t) {
+                        errors.add(t);
+                    }
+                }));
+            }
+            for (Thread t : writers) {
+                t.join();
+            }
+            done.set(true);
+            for (Thread t : readers) {
+                t.join();
+            }
+            assertTrue(errors.isEmpty(), errors.toString());
+            assertTrue(moves.get() > 100 && reads.get() > 10, moves + " moves, " + reads + " reads");
+        }
+        if (driver.failure() != null) {
+            throw new AssertionError(driver.failure());
+        }
+    }
+
+    /** Every row found by scanning each bucket's index entries, checking the row holds that bucket. */
+    static Map<Id, Integer> buckets(Txn t) {
+        Map<Id, Integer> out = new TreeMap<>();
+        for (int b = 0; b < 4; b++) {
+            try (RowCursor c = t.scanIndex("item_bucket", KeyRange.equal(b))) {
+                while (c.next()) {
+                    assertEquals(b, c.row().get(0), "the index entry and the row agree");
+                    Integer before = out.put(c.id(), b);
+                    if (before != null) {
+                        throw new AssertionError(c.id() + " in buckets " + before + " and " + b);
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     static Map<Id, Long> balances(Txn t) {

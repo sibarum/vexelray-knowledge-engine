@@ -1,6 +1,7 @@
 package dev.vexelray.knowledge.txn;
 
 import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.index.UniqueCheck;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
 
 import java.util.Arrays;
@@ -19,16 +20,18 @@ import java.util.List;
  * @param guards         keys it does not write but that must not have changed since its snapshot, such as the
  *                       definitions of the tables it writes; validated like writes
  * @param reads          what it read, as {@link ReadItem}s: recorded for {@code SERIALIZABLE}, not validated yet
+ * @param unique         the unique indexes its rows must not collide in, checked at validation
  */
 public record CommitRequest(long txnId, byte[] idempotencyKey, Timestamp snapshot, Timestamp stamp, boolean trusted,
                             boolean priority, List<CommitRecord.Write> writes, List<ObjectKey> guards,
-                            List<ReadItem> reads) {
+                            List<ReadItem> reads, List<UniqueCheck> unique) {
 
     public CommitRequest {
         idempotencyKey = idempotencyKey == null ? null : idempotencyKey.clone();
         writes = List.copyOf(writes);
         guards = List.copyOf(guards);
         reads = List.copyOf(reads);
+        unique = List.copyOf(unique);
     }
 
     /** A key of a table or index. */

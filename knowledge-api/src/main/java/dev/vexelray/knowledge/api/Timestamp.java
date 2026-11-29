@@ -40,6 +40,21 @@ public record Timestamp(long wallMicros, int logical) implements Comparable<Time
     }
 
     /**
+     * The greatest timestamp below this one: the inverse of {@link #next()}.
+     *
+     * @throws IllegalStateException for {@link #ZERO}
+     */
+    public Timestamp previous() {
+        if (logical > 0) {
+            return new Timestamp(wallMicros, logical - 1);
+        }
+        if (wallMicros == 0) {
+            throw new IllegalStateException("nothing is below " + this);
+        }
+        return new Timestamp(wallMicros - 1, Integer.MAX_VALUE);
+    }
+
+    /**
      * This timestamp moved by {@code micros} of wall time, counter kept, for windows such as
      * {@code [now − X, now + max_offset]}. Below zero it stops at {@link #ZERO}.
      */

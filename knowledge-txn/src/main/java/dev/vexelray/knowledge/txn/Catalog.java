@@ -34,7 +34,14 @@ import java.util.Optional;
 public final class Catalog {
 
     /** A table as the catalog holds it. */
-    public record Table(int id, TableDef def) {
+    public record Table(int id, TableDef def, List<Integer> indexIds) {
+
+        public Table {
+            indexIds = List.copyOf(indexIds);
+            if (indexIds.size() != def.indexes().size()) {
+                throw new IllegalArgumentException("one object id per index");
+            }
+        }
 
         /** Its row in {@code $table}: what a write to the table guards against concurrent schema changes. */
         public byte[] catalogKey() {
@@ -48,10 +55,23 @@ public final class Catalog {
         public Optional<Table> table(String name) {
             return Optional.ofNullable(byName.get(name));
         }
+
+        /** The table holding the index named {@code index}, and the index's position in it. */
+        public Optional<Map.Entry<Table, Integer>> index(String index) {
+            for (Table t : byName.values()) {
+                for (int i = 0; i < t.def().indexes().size(); i++) {
+                    if (t.def().indexes().get(i).name().equals(index)) {
+                        return Optional.of(Map.entry(t, i));
+                    }
+                }
+            }
+            return Optional.empty();
+        }
     }
 
     static final byte[] SEQUENCE_ROW = Keys.encode(List.of(ColumnType.INT4), List.of(0));
-    private static final int FORMAT = 1;
+    /** Format 2 adds each index's object id. */
+    private static final int FORMAT = 2;
 
     /** Decoded schemas by their version: the commit timestamp of every visible $table row, in key order. */
     private final Map<List<Timestamp>, Schema> cache = new LinkedHashMap<>(16, 0.75f, true) {
@@ -135,6 +155,9 @@ public final class Catalog {
                 text(out, c);
             }
         }
+        for (int indexId : t.indexIds) {
+            Varint.write(out, indexId);
+        }
         return out.toByteArray();
     }
 
@@ -161,10 +184,14 @@ public final class Catalog {
                 }
                 indexes.add(new IndexDef(index, cols, unique));
             }
+            List<Integer> indexIds = new ArrayList<>();
+            for (int k = 0; k < indexes.size(); k++) {
+                indexIds.add(Varint.readLength(in, Integer.MAX_VALUE));
+            }
             if (in.hasRemaining()) {
                 throw new StoreCorruptedException("bytes after a $table row");
             }
-            return new Table(id, new TableDef(name, columns, indexes));
+            return new Table(id, new TableDef(name, columns, indexes), indexIds);
         } catch (MalformedException | IllegalArgumentException e) {
             throw new StoreCorruptedException("a $table row: " + e.getMessage());
         }
