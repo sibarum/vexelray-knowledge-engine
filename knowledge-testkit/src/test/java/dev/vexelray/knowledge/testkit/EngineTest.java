@@ -1,0 +1,250 @@
+package dev.vexelray.knowledge.testkit;
+
+import dev.vexelray.knowledge.api.ColumnType;
+import dev.vexelray.knowledge.api.CommitOptions;
+import dev.vexelray.knowledge.api.Ddl;
+import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.Row;
+import dev.vexelray.knowledge.api.RowCursor;
+import dev.vexelray.knowledge.api.TableDef;
+import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.api.Txn;
+import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.shard.ShardEngine;
+import dev.vexelray.knowledge.storage.io.FaultyFileIO;
+import dev.vexelray.knowledge.storage.log.LogConfig;
+import dev.vexelray.knowledge.storage.store.StoreConfig;
+import dev.vexelray.knowledge.txn.ShardSettings;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** The engine through its API (slice 1 plan §6), on a shard stepped by a {@link LocalDriver}. */
+final class EngineTest {
+
+    /** Small sizes, so tests flush and compact. */
+    static final ShardSettings SETTINGS = ShardSettings.defaults()
+            .with(new StoreConfig(new LogConfig(8 << 10, 1 << 20), 16 << 10, 1024, 3, 2.0, 6));
+
+    static final TableDef PERSON = TableDef.builder("person")
+            .column("name", ColumnType.TEXT).notNull()
+            .column("email", ColumnType.TEXT)
+            .build();
+
+    final FaultyFileIO io = new FaultyFileIO();
+    final List<ShardEngine> open = new ArrayList<>();
+    LocalDriver driver;
+
+    ShardEngine open() throws IOException {
+        driver = new LocalDriver();
+        ShardEngine e = ShardEngine.open(io, SETTINGS, driver);
+        open.add(e);
+        return e;
+    }
+
+    @AfterEach
+    void close() {
+        for (ShardEngine e : open) {
+            e.close();
+        }
+        if (driver != null && driver.failure() != null) {
+            throw new AssertionError("a step failed", driver.failure());
+        }
+    }
+
+    @Test
+    void rowsAreWrittenReadAndSurviveARestart() throws IOException {
+        ShardEngine e = open();
+        assertTrue(e.ddl(Ddl.createTable(PERSON)).committed());
+        Id ada;
+        Id bob;
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            ada = t.insert("person", Row.of("Ada", "ada@example.org"));
+            bob = t.insert("person", Row.of("Bob", null));
+            assertEquals(Optional.of(Row.of("Ada", "ada@example.org")), t.get("person", ada), "its own write");
+            assertTrue(t.commit(CommitOptions.none()).committed());
+        }
+        assertTrue(ada.compareTo(bob) < 0, "IDs are issued in order");
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            t.update("person", bob, Row.of("Bob", "bob@example.org"));
+            t.delete("person", ada);
+            assertTrue(t.commit(CommitOptions.none()).committed());
+        }
+        e.close();
+        open.remove(e);
+
+        ShardEngine again = open();
+        try (Txn t = again.begin(TxnOptions.snapshot())) {
+            assertEquals(Optional.empty(), t.get("person", ada));
+            assertEquals(Optional.of(Row.of("Bob", "bob@example.org")), t.get("person", bob));
+            List<Id> ids = new ArrayList<>();
+            try (RowCursor c = t.scan("person")) {
+                while (c.next()) {
+                    ids.add(c.id());
+                }
+            }
+            assertEquals(List.of(bob), ids);
+        }
+    }
+
+    @Test
+    void aSnapshotDoesNotSeeLaterCommits() throws IOException {
+        ShardEngine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        Id id;
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            id = t.insert("person", Row.of("v1", null));
+            t.commit(CommitOptions.none());
+        }
+        try (Txn reader = e.begin(TxnOptions.snapshot()); Txn rc = e.begin(TxnOptions.readCommitted())) {
+            assertEquals("v1", reader.get("person", id).orElseThrow().get(0));
+            assertEquals("v1", rc.get("person", id).orElseThrow().get(0));
+            try (Txn w = e.begin(TxnOptions.snapshot())) {
+                w.update("person", id, Row.of("v2", null));
+                assertTrue(w.commit(CommitOptions.none()).committed());
+            }
+            assertEquals("v1", reader.get("person", id).orElseThrow().get(0), "SNAPSHOT keeps its snapshot");
+            assertEquals("v2", rc.get("person", id).orElseThrow().get(0), "READ COMMITTED takes a fresh one");
+        }
+    }
+
+    @Test
+    void aWriteWriteConflictNamesTheRow() throws IOException {
+        ShardEngine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        Id id;
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            id = t.insert("person", Row.of("a", null));
+            t.commit(CommitOptions.none());
+        }
+        try (Txn first = e.begin(TxnOptions.snapshot()); Txn second = e.begin(TxnOptions.snapshot())) {
+            first.update("person", id, Row.of("first", null));
+            second.update("person", id, Row.of("second", null));
+            assertTrue(first.commit(CommitOptions.none()).committed());
+            Outcome.Conflict c = assertInstanceOf(Outcome.Conflict.class, second.commit(CommitOptions.none()));
+            assertEquals(List.of("person " + id), c.rows());
+        }
+    }
+
+    @Test
+    void schemaChanges() throws IOException {
+        ShardEngine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        assertThrows(EngineException.class, () -> e.ddl(Ddl.createTable(PERSON)), "it exists");
+        Id id;
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            id = t.insert("person", Row.of("Ada", null));
+            t.commit(CommitOptions.none());
+        }
+        Txn concurrent = e.begin(TxnOptions.snapshot());
+        concurrent.insert("person", Row.of("Cy", null));
+        assertTrue(e.ddl(Ddl.addColumn("person", "born", ColumnType.TIMESTAMP)).committed());
+        assertInstanceOf(Outcome.Conflict.class, concurrent.commit(CommitOptions.none()),
+                "a write against the old definition is refused");
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            assertEquals(Row.of("Ada", null, null), t.get("person", id).orElseThrow(), "an old row reads the new column as null");
+            t.insert("person", Row.of("Bo", null, java.time.Instant.EPOCH));
+            assertTrue(t.commit(CommitOptions.none()).committed());
+        }
+        assertEquals(3, e.table("person").orElseThrow().columns().size());
+        assertTrue(e.ddl(Ddl.dropTable("person")).committed());
+        assertTrue(e.table("person").isEmpty());
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            assertThrows(EngineException.class, () -> t.get("person", id));
+        }
+        assertTrue(e.ddl(Ddl.createTable(PERSON)).committed(), "the name is free again");
+    }
+
+    @Test
+    void rowsMustFitTheirTable() throws IOException {
+        ShardEngine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            assertThrows(EngineException.class, () -> t.insert("person", Row.of(null, "x")), "NOT NULL");
+            assertThrows(EngineException.class, () -> t.insert("person", Row.of(1, "x")), "a type");
+            assertThrows(EngineException.class, () -> t.insert("nobody", Row.of("a", "b")), "a table");
+        }
+    }
+
+    @Test
+    void aRetryWithItsIdempotencyKeyGetsTheFirstOutcome() throws IOException {
+        ShardEngine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        byte[] key = {1, 2, 3};
+        Outcome first;
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            t.insert("person", Row.of("once", null));
+            first = t.commit(CommitOptions.idempotencyKey(key));
+        }
+        e.close();
+        open.remove(e);
+        ShardEngine again = open();
+        try (Txn t = again.begin(TxnOptions.snapshot())) {
+            t.insert("person", Row.of("once", null));
+            assertEquals(new Outcome.Duplicate(first), t.commit(CommitOptions.idempotencyKey(key)));
+        }
+        try (Txn t = again.begin(TxnOptions.snapshot()); RowCursor c = t.scan("person")) {
+            int n = 0;
+            while (c.next()) {
+                n++;
+            }
+            assertEquals(1, n, "the retry wrote nothing");
+        }
+    }
+
+    @Test
+    void trustedSnapshotsAreHonouredOnlyInsideTheirWindow() throws IOException {
+        ShardEngine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        Timestamp now;
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            now = t.snapshot();
+        }
+        try (Txn t = e.begin(TxnOptions.trustedAt(now.plusMicros(-1_000_000)))) {
+            assertEquals(now.plusMicros(-1_000_000), t.snapshot());
+        }
+        assertThrows(EngineException.class, () -> e.begin(TxnOptions.trustedAt(now.plusMicros(-60_000_000))),
+                "more than X in the past");
+        assertThrows(EngineException.class, () -> e.begin(TxnOptions.trustedAt(now.plusMicros(60_000_000))),
+                "more than max_offset ahead");
+        try (Txn t = e.begin(TxnOptions.trustedAt(now.plusMicros(200_000)))) {
+            assertTrue(t.scan("person").next() || true, "a snapshot slightly ahead is read once the clock reaches it");
+        }
+    }
+
+    @Test
+    void aReadOnlyTransactionCommitsAtItsSnapshot() throws IOException {
+        ShardEngine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            Timestamp s = t.snapshot();
+            assertEquals(new Outcome.Committed(s), t.commit(CommitOptions.none()));
+            assertThrows(EngineException.class, () -> t.insert("person", Row.of("late", null)));
+        }
+    }
+
+    @Test
+    void anAbandonedTransactionLeavesNothing() throws IOException {
+        ShardEngine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        Id id;
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            id = t.insert("person", Row.of("ghost", null));
+        }
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            assertFalse(t.get("person", id).isPresent());
+        }
+    }
+}

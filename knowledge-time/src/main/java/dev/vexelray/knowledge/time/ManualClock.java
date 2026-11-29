@@ -23,6 +23,12 @@ public final class ManualClock implements PhysicalClock {
         this.micros = micros;
     }
 
+    /** Moves the time forward to {@code micros} rather than waiting for it. */
+    @Override
+    public synchronized void waitUntil(long micros) {
+        this.micros = Math.max(this.micros, micros);
+    }
+
     /** Moves the time by {@code delta}, which may be negative. */
     public synchronized void advance(long delta) {
         micros = Math.addExact(micros, delta);

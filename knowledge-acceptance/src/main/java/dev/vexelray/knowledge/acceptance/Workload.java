@@ -1,44 +1,49 @@
 package dev.vexelray.knowledge.acceptance;
 
 import dev.vexelray.knowledge.api.ColumnType;
+import dev.vexelray.knowledge.api.CommitOptions;
+import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Row;
-import dev.vexelray.knowledge.encoding.Keys;
-import dev.vexelray.knowledge.encoding.RowCodec;
-import dev.vexelray.knowledge.storage.io.AppendFile;
-import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
-import dev.vexelray.knowledge.storage.log.CommitRecord;
+import dev.vexelray.knowledge.api.RowCursor;
+import dev.vexelray.knowledge.api.TableDef;
+import dev.vexelray.knowledge.api.Txn;
+import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.log.LogConfig;
-import dev.vexelray.knowledge.storage.log.LogRecovery;
-import dev.vexelray.knowledge.storage.log.LogWriter;
-import dev.vexelray.knowledge.time.Hlc;
-import dev.vexelray.knowledge.time.PhysicalClock;
+import dev.vexelray.knowledge.storage.store.StoreConfig;
+import dev.vexelray.knowledge.testkit.LocalDriver;
+import dev.vexelray.knowledge.txn.ShardSettings;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 
 /**
- * The acceptance workload (slice 1 plan §8.4), grown with the slice. So far: encode rows and keys, write them as
- * commits through the log on a real directory with group commit and segment rolls, replace a manifest by
- * write-temp, force and atomic rename, then recover the log, decode every row, and check it all in a sorted map.
- * Run as a JVM program and as a native binary built with empty reachability config.
+ * The acceptance workload (slice 1 plan §8.4), grown with the slice: create a table, write rows in transactions,
+ * restart, read them back and check every one. Small segments and memtables, so the run rolls the log, flushes and
+ * compacts. Run as a JVM program and as a native binary built with empty reachability config.
  *
- * <p>Usage: {@code knowledge-workload <empty directory>}. Prints {@code ok <records>} and exits 0, or prints the
- * failure and exits 1. Later steps replace this with the real workload: create tables, write, read back, restart,
- * verify.
+ * <p>Usage: {@code knowledge-workload <empty directory>}. Prints {@code ok <rows>} and exits 0, or prints the failure
+ * and exits 1. S7 adds the kill test: the binary killed mid-workload and checked on restart.
  */
 public final class Workload {
 
-    /** Commits the run writes. */
+    /** Rows the run writes. */
     static final int RECORDS = 1000;
 
-    static final List<ColumnType> TYPES = List.of(ColumnType.ID, ColumnType.TEXT, ColumnType.FLOAT8,
-            ColumnType.TIMESTAMP, ColumnType.BYTES);
+    static final TableDef THING = TableDef.builder("thing")
+            .column("name", ColumnType.TEXT).notNull()
+            .column("weight", ColumnType.FLOAT8)
+            .column("seen", ColumnType.TIMESTAMP)
+            .column("blob", ColumnType.BYTES)
+            .build();
+
+    static final ShardSettings SETTINGS = ShardSettings.defaults()
+            .with(new StoreConfig(new LogConfig(16 << 10, 1 << 20), 32 << 10, 2048, 3, 2.0, 6));
 
     private Workload() {
     }
@@ -57,56 +62,48 @@ public final class Workload {
         }
     }
 
-    /** Runs the workload in {@code dir} and answers how many records it read back intact. */
+    /** Runs the workload in {@code dir} and answers how many rows it read back intact after the restart. */
     static int run(Path dir) throws IOException {
-        DirectoryFileIO io = new DirectoryFileIO(dir);
-        LogConfig config = new LogConfig(16 << 10, 1 << 20);    // small segments, so the run rolls a few
-        Hlc hlc = new Hlc(PhysicalClock.system(), 500_000);
-
-        try (LogWriter log = LogWriter.open(io, config, LogRecovery.recover(io, config))) {
-            for (int i = 0; i < RECORDS; i++) {
-                Id id = Id.of(1_700_000_000_000L + i, 7, 1, i);
-                byte[] key = Keys.encode(List.of(ColumnType.ID), List.of(id));
-                byte[] row = RowCodec.encode(TYPES, row(id, i));
-                log.appendCommit(new CommitRecord(i, hlc.now(), null, List.of(new CommitRecord.Write(7, key, row))));
-                if (i % 10 == 9) {
-                    log.force();                                 // group commit, ten at a time
+        Map<Id, Integer> written = new ConcurrentSkipListMap<>();
+        try (ShardEngine engine = ShardEngine.open(dir, SETTINGS, new LocalDriver())) {
+            check(engine.ddl(Ddl.createTable(THING)));
+            for (int i = 0; i < RECORDS; ) {
+                try (Txn t = engine.begin(TxnOptions.snapshot())) {
+                    Map<Id, Integer> batch = new ConcurrentSkipListMap<>();
+                    for (int k = 0; k < 10; k++, i++) {
+                        batch.put(t.insert("thing", row(i)), i);
+                    }
+                    check(t.commit(CommitOptions.none()));
+                    written.putAll(batch);
                 }
             }
-            log.force();
         }
-
-        try (AppendFile temp = io.create("MANIFEST.tmp")) {
-            temp.append("log=1\n".getBytes(StandardCharsets.UTF_8));
-            temp.force();
-        }
-        io.rename("MANIFEST.tmp", "MANIFEST");
-        io.syncDirectory();
-        if (!new String(io.readAll("MANIFEST"), StandardCharsets.UTF_8).equals("log=1\n")) {
-            throw new IllegalStateException("manifest not replaced");
-        }
-
-        Map<Id, Row> sorted = new ConcurrentSkipListMap<>();
-        for (CommitRecord c : LogRecovery.recover(io, config).commits()) {
-            CommitRecord.Write w = c.writes().getFirst();
-            Id id = (Id) Keys.decode(w.key()).getFirst();
-            Row row = RowCodec.decode(TYPES, w.value());
-            if (!row.equals(row(id, (int) c.txnId()))) {
-                throw new IllegalStateException("row " + c.txnId() + " came back as " + row);
+        int read = 0;
+        try (ShardEngine engine = ShardEngine.open(dir, SETTINGS, new LocalDriver());
+             Txn t = engine.begin(TxnOptions.snapshot());
+             RowCursor c = t.scan("thing")) {
+            while (c.next()) {
+                Integer i = written.get(c.id());
+                if (i == null || !c.row().equals(row(i))) {
+                    throw new IllegalStateException("row " + c.id() + " came back as " + c.row());
+                }
+                read++;
             }
-            sorted.put(id, row);
         }
-        if (sorted.size() != RECORDS) {
-            throw new IllegalStateException("read " + sorted.size() + " of " + RECORDS);
+        if (read != RECORDS) {
+            throw new IllegalStateException("read " + read + " of " + RECORDS);
         }
-        if (io.list().stream().filter(n -> n.startsWith("log-")).count() < 3) {
-            throw new IllegalStateException("the log did not roll its segments");
-        }
-        return sorted.size();
+        return read;
     }
 
-    static Row row(Id id, int i) {
-        return Row.of(id, "record-" + i + (i % 3 == 0 ? "\0é😀" : ""), i * 0.5,
+    static Row row(int i) {
+        return Row.of("thing-" + i + (i % 3 == 0 ? "\0é😀" : ""), i * 0.5,
                 Instant.ofEpochSecond(1_700_000_000L + i, 1000L * i), new byte[] {(byte) i, 0, (byte) 0xFF});
+    }
+
+    private static void check(Outcome o) {
+        if (!o.committed()) {
+            throw new IllegalStateException("did not commit: " + o);
+        }
     }
 }

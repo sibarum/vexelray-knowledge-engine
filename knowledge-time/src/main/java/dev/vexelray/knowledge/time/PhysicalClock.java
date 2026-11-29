@@ -11,6 +11,17 @@ public interface PhysicalClock {
     /** Microseconds since the Unix epoch, now. */
     long nowMicros();
 
+    /**
+     * Blocks the calling thread until the clock reads at least {@code micros}. A clock that is moved by hand moves
+     * there instead.
+     */
+    default void waitUntil(long micros) throws InterruptedException {
+        long left;
+        while ((left = micros - nowMicros()) > 0) {
+            Thread.sleep(Math.max(1, left / 1000));
+        }
+    }
+
     /** The system's UTC clock. */
     static PhysicalClock system() {
         return SystemClock.INSTANCE;

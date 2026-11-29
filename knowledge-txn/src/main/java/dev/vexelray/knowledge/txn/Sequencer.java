@@ -67,6 +67,29 @@ public final class Sequencer {
     public record Decided(CommitRequest request, Outcome outcome) {
     }
 
+    /**
+     * Something of the engine's own that rides in the sequencer's forces: the ID generator's reservations. Its rows
+     * are written with the next batch, and it is told once they are durable.
+     */
+    public interface SystemWriter {
+
+        /** Whether it has rows to write, so a step should force even with no commits. */
+        boolean wants();
+
+        /** The rows to write now; empty if none. */
+        List<CommitRecord.Write> take();
+
+        /** The rows {@link #take} gave are durable. */
+        void durable();
+    }
+
+    private volatile SystemWriter systemWriter;
+
+    /** Sets what rides in the forces. */
+    public void systemWriter(SystemWriter writer) {
+        this.systemWriter = writer;
+    }
+
     private record Seen(Timestamp time, Outcome outcome) {
     }
 
@@ -156,6 +179,8 @@ public final class Sequencer {
         } finally {
             lock.unlock();
         }
+        SystemWriter w = systemWriter;
+        pending |= w != null && w.wants();
         if (batch.isEmpty() && !pending) {
             return false;
         }
@@ -299,6 +324,13 @@ public final class Sequencer {
             }
             records.add(new CommitRecord(0, at, null, same));
         }
+        SystemWriter writer = systemWriter;
+        List<CommitRecord.Write> own = writer == null ? List.of() : writer.take();
+        if (!own.isEmpty()) {
+            // A fresh tick, so each write of a row of the engine's own lands above the last: the newest version is
+            // always the latest write.
+            records.add(new CommitRecord(0, clock.tick(), null, own));
+        }
         if (!records.isEmpty()) {
             List<LogPosition> at = new ArrayList<>();
             for (CommitRecord r : records) {
@@ -308,6 +340,9 @@ public final class Sequencer {
             for (int i = 0; i < records.size(); i++) {
                 store.apply(records.get(i), at.get(i));
             }
+        }
+        if (!own.isEmpty()) {
+            writer.durable();
         }
         lock.lock();
         try {

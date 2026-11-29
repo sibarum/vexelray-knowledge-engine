@@ -4,9 +4,9 @@ import dev.vexelray.knowledge.acceptance.Workload;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.index.KnowledgeIndex;
-import dev.vexelray.knowledge.shard.KnowledgeShard;
+import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.io.FileIO;
-import dev.vexelray.knowledge.testkit.KnowledgeTestkit;
+import dev.vexelray.knowledge.testkit.LocalDriver;
 import dev.vexelray.knowledge.time.Hlc;
 import dev.vexelray.knowledge.txn.Sequencer;
 import org.junit.jupiter.api.Test;
@@ -61,9 +61,9 @@ final class GuardsTest {
                     Set.of("index", "storage", "encoding", "time", "api")),
             new Module("knowledge-txn", Sequencer.class,
                     Set.of("txn", "index", "storage", "encoding", "time", "api")),
-            new Module("knowledge-shard", KnowledgeShard.class,
+            new Module("knowledge-shard", ShardEngine.class,
                     Set.of("shard", "txn", "index", "storage", "encoding", "time", "api")),
-            new Module("knowledge-testkit", KnowledgeTestkit.class,
+            new Module("knowledge-testkit", LocalDriver.class,
                     Set.of("testkit", "shard", "txn", "index", "storage", "encoding", "time", "api")),
             new Module("knowledge-acceptance", Workload.class,
                     Set.of("acceptance", "testkit", "shard", "txn", "index", "storage", "encoding", "time", "api")));
@@ -198,7 +198,7 @@ final class GuardsTest {
         static final String RUNTIME = "dev.vexelray.runtime.api.Daemon";
 
         static Object upward() {
-            return KnowledgeShard.class;
+            return ShardEngine.class;
         }
 
         static Object notTheJdk() {
@@ -265,7 +265,7 @@ final class GuardsTest {
     @Test
     void guard1SeesAnUpwardReferenceAndANonJdkReferenceInTheApi() {
         List<String> v = layering(API, ConstantPool.of(Planted.class));
-        assertTrue(v.contains("dev/vexelray/knowledge/shard/KnowledgeShard"), v.toString());
+        assertTrue(v.contains("dev/vexelray/knowledge/shard/ShardEngine"), v.toString());
         assertTrue(v.contains("org/junit/jupiter/api/Test"), v.toString());
         Module shard = MODULES.stream().filter(m -> m.name().equals("knowledge-shard")).findFirst().orElseThrow();
         assertTrue(layering(shard, ConstantPool.of(LookAlikes.class)).stream()

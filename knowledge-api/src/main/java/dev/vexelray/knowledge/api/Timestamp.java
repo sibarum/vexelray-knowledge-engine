@@ -48,6 +48,11 @@ public record Timestamp(long wallMicros, int logical) implements Comparable<Time
         return wall < 0 ? ZERO : new Timestamp(wall, logical);
     }
 
+    /** The earlier of the two. */
+    public static Timestamp min(Timestamp a, Timestamp b) {
+        return a.compareTo(b) <= 0 ? a : b;
+    }
+
     /** The later of the two. */
     public static Timestamp max(Timestamp a, Timestamp b) {
         return a.compareTo(b) >= 0 ? a : b;

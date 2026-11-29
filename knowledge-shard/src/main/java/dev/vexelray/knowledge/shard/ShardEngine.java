@@ -1,0 +1,75 @@
+package dev.vexelray.knowledge.shard;
+
+import dev.vexelray.knowledge.api.Ddl;
+import dev.vexelray.knowledge.api.Engine;
+import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.TableDef;
+import dev.vexelray.knowledge.api.Txn;
+import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
+import dev.vexelray.knowledge.storage.io.FileIO;
+import dev.vexelray.knowledge.txn.Shard;
+import dev.vexelray.knowledge.txn.ShardSettings;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.Optional;
+
+/**
+ * One shard as an {@link Engine} (slice 1 plan §5): storage, indexes and transactions wired together, its steps handed
+ * to a {@link Driver}. What a shard-replica runtime's daemons will host later.
+ */
+public final class ShardEngine implements Engine {
+
+    private final Shard shard;
+    private final Driver driver;
+
+    private ShardEngine(Shard shard, Driver driver) {
+        this.shard = shard;
+        this.driver = driver;
+    }
+
+    /** Opens, recovering, the shard in {@code dir}, and starts {@code driver} on its steps. */
+    public static ShardEngine open(Path dir, ShardSettings settings, Driver driver) throws IOException {
+        return open(new DirectoryFileIO(dir), settings, driver);
+    }
+
+    /** Opens, recovering, the shard in {@code io}, and starts {@code driver} on its steps. */
+    public static ShardEngine open(FileIO io, ShardSettings settings, Driver driver) throws IOException {
+        Shard shard = Shard.open(io, settings);
+        driver.start(shard.steps());
+        return new ShardEngine(shard, driver);
+    }
+
+    @Override
+    public Outcome ddl(Ddl ddl) {
+        return shard.ddl(ddl);
+    }
+
+    @Override
+    public Txn begin(TxnOptions options) {
+        return shard.begin(options);
+    }
+
+    @Override
+    public Optional<TableDef> table(String name) {
+        return shard.table(name);
+    }
+
+    /** The shard beneath, for tests and diagnostics. */
+    public Shard shard() {
+        return shard;
+    }
+
+    /** Stops the driver and closes the shard. Commits acknowledged are durable; the next open recovers them. */
+    @Override
+    public void close() {
+        driver.close();
+        try {
+            shard.close();
+        } catch (IOException e) {
+            throw new EngineException("closing the shard", e);
+        }
+    }
+}

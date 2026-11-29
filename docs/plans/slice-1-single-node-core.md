@@ -1,6 +1,6 @@
 # Slice 1: the single-node core
 
-Status: **in progress**: S0 to S4 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
+Status: **in progress**: S0 to S5 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
 work: what is built, the decisions taken for it, the order to build it in, and how each step is shown to be done.
 
 The slice is the engine's foundation: typed tables in an MVCC row store with a write-ahead log, hybrid-timestamp
@@ -92,7 +92,8 @@ revisit, and the doc says so where it matters.
 | Trusted commit stamps | A proposed stamp only ever moves a commit later: every commit timestamp is above the clock. For ranking it counts as `max(stamp, now − δ)`, δ = `max_offset` (architecture.md §6.2). |
 | Per-client starvation | Not addressed in slice 1 beyond reporting conflicts; the escalation fix is architecture.md §17 Q14. A test documents the starving execution. |
 | Entity ID layout (arch. Q17) | **96 bits: 48-bit millisecond timestamp, 16-bit classifier, 16-bit generator, 16-bit sequence**, widenable to 128 by zero-padding (architecture.md §3.4). `Id` holds the 128-bit form in two `long`s; the encoding writes 12 bytes and rejects nonzero padding. The classifier is the table's catalog id. |
-| ID generators (arch. Q18) | **One generator per shard**, its id fixed in the shard's manifest (no lease registry on one node). It reserves timestamps ahead with a small log record and on recovery resumes above the last reservation, so no ID is issued twice, including one handed to a transaction that aborted. |
+| ID generators (arch. Q18) | **One generator per shard**, its id fixed in the shard's `$generator` row, written when the shard is created (no lease registry on one node). It reserves 10 s of timestamps ahead in that row, renewed in the sequencer's forces when less than 5 s is left, and on recovery resumes above the last reservation, so no ID is issued twice, including one handed to a transaction that aborted. (S5: a row rather than a bare log record, so it outlives flushed log segments; each reservation is written strictly above the last row version.) |
+| Restart and the timestamp cache | A read served before a restart was at most `max_offset` ahead of physical time then. A shard that existed before **waits out `max_offset`** on open, as CockroachDB does, so everything it stamps afterwards is above every read served before; a new shard does not wait. (Decided in S5: raising the cache's floor instead put the HLC `max_offset` ahead of physical time after every restart, and trusted reads near the clock were refused.) |
 | Hierarchies | In scope for keys only: the encoding guarantees the prefix property (§7.1). Declaring parents in DDL comes with slice 2. |
 
 ---
@@ -109,8 +110,8 @@ downward only.
 | `knowledge-time` | `Hlc`, `PhysicalClock`, `ManualClock`, `TimestampCache` | `-api` |
 | `knowledge-storage` | `FileIO`, `FaultyFileIO`, log writer and reader, memtable, segment writer and reader, manifest, merge iterator, flusher and compactor (step-driven), recovery | `-encoding`, `-time` |
 | `knowledge-index` | The index SPI (architecture.md §10) and the B-tree secondary index over the version store | `-storage` |
-| `knowledge-txn` | Catalog, ID generator, transactions, read path, write buffer, the commit sequencer (validation, ranking, group commit), idempotency table, deadline | `-index` |
-| `knowledge-shard` | One shard assembled: `ShardEngine` implementing `Engine`, wiring storage, indexes and txn. What a shard-replica runtime's daemons will host later. | `-txn` |
+| `knowledge-txn` | Catalog, ID generator, transactions, read path, write buffer, the commit sequencer (validation, ranking, group commit), idempotency table, deadline; `Shard`, which assembles them, and `Step` | `-index` |
+| `knowledge-shard` | `ShardEngine` implementing `Engine` over `Shard`, the `Driver` interface and a thread-free `ManualDriver`. What a shard-replica runtime's daemons will host later. | `-txn` |
 | `knowledge-testkit` | `LocalDriver` (plain threads stepping the shard), the history recorder and checkers | `-shard` (test-scope users only) |
 | `knowledge-acceptance` | The native workload binary and the kill test | `-shard`, `-testkit` |
 | `knowledge-architecture` | Guards (§9), test scope only | everything |
@@ -201,10 +202,12 @@ try (Txn t = engine.begin(TxnOptions.snapshot())) {
 
 ### 7.4 Catalog (`knowledge-txn`)
 
-System tables `$table`, `$column` and `$index` hold the schema as rows, with ids allocated from a `$sequence` row. A
-table's id is the classifier in its rows' entity IDs.
-The schema at snapshot S is read like any data, and a versioned cache avoids decoding it per statement. Dropping a
-table writes a catalog tombstone; its data is removed by a later compaction.
+The schema is rows, with ids allocated from a `$sequence` row. A table's id is the classifier in its rows' entity
+IDs and its object id in the store. As built in S5, each table's whole definition (columns and indexes) is one
+`$table` row, since it is only ever read and written whole; `$column` and `$index` are not separate tables.
+The schema at snapshot S is read like any data, and a versioned cache avoids decoding it per statement. A write to a
+table guards that table's `$table` row, so a schema change committed after the writer's snapshot refuses it.
+Dropping a table writes a catalog tombstone; removing its data in a later compaction is not built yet.
 
 ### 7.5 Transactions and the sequencer (`knowledge-txn`)
 
