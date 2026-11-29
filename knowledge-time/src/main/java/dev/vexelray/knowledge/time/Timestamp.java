@@ -19,6 +19,9 @@ public record Timestamp(long wallMicros, int logical) implements Comparable<Time
     /** The lowest timestamp: below every timestamp a clock issues. */
     public static final Timestamp ZERO = new Timestamp(0, 0);
 
+    /** The highest timestamp: above every timestamp a clock issues. For seeking to a key's newest version. */
+    public static final Timestamp MAX = new Timestamp(Long.MAX_VALUE, Integer.MAX_VALUE);
+
     public Timestamp {
         if (wallMicros < 0 || logical < 0) {
             throw new IllegalArgumentException("negative timestamp: " + wallMicros + "." + logical);

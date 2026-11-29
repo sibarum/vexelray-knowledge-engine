@@ -1,6 +1,6 @@
 # Slice 1: the single-node core
 
-Status: **in progress**: S0 to S3 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
+Status: **in progress**: S0 to S4 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
 work: what is built, the decisions taken for it, the order to build it in, and how each step is shown to be done.
 
 The slice is the engine's foundation: typed tables in an MVCC row store with a write-ahead log, hybrid-timestamp
@@ -162,11 +162,13 @@ try (Txn t = engine.begin(TxnOptions.snapshot())) {
   subtree is one range scan. It is fixed now because changing it later means changing the on-disk format.
 - **Entity IDs** encode as their 12 bytes, big-endian, which is already order-preserving. The format version of
   each file says the width, so a later 128-bit format reads these as zero-padded.
-- **Version keys:** `tableId | encodedKey | ~commitTs`, where the key is the row's ID (or, for a hierarchy, its
-  parent's key followed by its ID). The inverted timestamp sorts newest first, so "newest version
-  at or below S" is one seek.
-- **Index keys:** `indexId | encodedIndexColumns | encodedPrimaryKey | ~commitTs`, versioned exactly like rows, with
-  tombstones when an update moves an entry. Index reads at S are exact, with no recheck against the row.
+- **Version keys:** the tuple `(tableId, encodedKey, commitTs descending)`, where the key is the row's ID (or, for a
+  hierarchy, its parent's key followed by its ID). Newest first, so "newest version at or below S" is one seek. It is
+  ordered as a tuple, with the whole key compared before the timestamp, and not as the bytes concatenated: by the
+  prefix property a parent's key begins its children's, and `key | ~commitTs` as one byte string would interleave a
+  parent's versions with its children's. Segments store the key's length. (Found in S4.)
+- **Index keys:** `(indexId, encodedIndexColumns | encodedPrimaryKey, commitTs descending)`, versioned exactly like
+  rows, with tombstones when an update moves an entry. Index reads at S are exact, with no recheck against the row.
 - **Row codec:** format byte, column count, null bitmap, fixed-width columns, then variable-width columns behind an
   offset table. Column count in the row is what makes adding a nullable column free for existing rows.
 

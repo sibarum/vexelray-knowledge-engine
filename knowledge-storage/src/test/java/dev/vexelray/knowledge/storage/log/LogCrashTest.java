@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.fail;
  * {@code -Dknowledge.crash.runs=N} runs more, and {@code -Dknowledge.crash.seed=random} picks a random first seed,
  * printed with any failure.
  */
-final class LogCrashTest {
+public final class LogCrashTest {
 
     static final LogConfig SMALL = new LogConfig(300, 4096);
 
@@ -47,6 +47,9 @@ final class LogCrashTest {
             }
         }
         // The suite has teeth only if crashes keep acknowledged work at risk and leave unforced work to lose.
+        if (runs < 100) {
+            return;                                 // one seed, reproducing a failure: no coverage to judge
+        }
         assertTrue(totals[0] > runs * 20L, "too few acknowledged commits checked: " + totals[0]);
         assertTrue(totals[1] > runs, "too few crashes lost unacknowledged commits: " + totals[1]);
         assertTrue(totals[2] > runs, "too few crashes kept unacknowledged commits: " + totals[2]);
@@ -92,7 +95,7 @@ final class LogCrashTest {
     }
 
     /** A random survival: anything from nothing to everything unforced, sometimes torn. */
-    static FaultyFileIO.Survival survival(Random r) {
+    public static FaultyFileIO.Survival survival(Random r) {
         int mode = r.nextInt(4);
         return new FaultyFileIO.Survival() {
             @Override

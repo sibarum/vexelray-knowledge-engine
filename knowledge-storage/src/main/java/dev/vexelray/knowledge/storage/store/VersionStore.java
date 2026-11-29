@@ -1,0 +1,672 @@
+package dev.vexelray.knowledge.storage.store;
+
+import dev.vexelray.knowledge.storage.io.FileIO;
+import dev.vexelray.knowledge.storage.log.CommitRecord;
+import dev.vexelray.knowledge.storage.log.LogFormat;
+import dev.vexelray.knowledge.storage.log.LogPosition;
+import dev.vexelray.knowledge.storage.log.LogRecord;
+import dev.vexelray.knowledge.storage.log.LogRecovery;
+import dev.vexelray.knowledge.storage.log.LogWriter;
+import dev.vexelray.knowledge.time.Timestamp;
+
+import java.io.Closeable;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * One shard's storage (slice 1 plan §7.3): the write-ahead log, the memtables and the segments, with flush, merge
+ * and GC as step methods that something else calls. It owns no threads.
+ *
+ * <ul>
+ *   <li><b>Writing</b> is the sequencer's: {@link #append} commits to the log, {@link #force} once (group commit),
+ *       then {@link #apply} each to the active memtable. A memtable that grows past its size is frozen.</li>
+ *   <li><b>Reading</b> is anyone's, at any snapshot: {@link #get} and {@link #scan} merge the active memtable, the
+ *       frozen ones and the segments, newest first. Whether a snapshot may be read yet (the applied watermark) is
+ *       the caller's business.</li>
+ *   <li><b>{@link #flushStep()}</b> writes the oldest frozen memtable as a segment, then a manifest naming it and the
+ *       log position it covers, then deletes log segments wholly covered.</li>
+ *   <li><b>{@link #compactStep(Timestamp)}</b> merges a size-tiered run of segments into one, keeping for each key
+ *       every version above the GC horizon and the newest at or below it, and dropping that one too if it is a
+ *       tombstone and the run reaches the oldest segment, so it hides nothing older.</li>
+ *   <li><b>{@link #open}</b> recovers: reads the manifest, deletes files it does not name, opens the segments, and
+ *       replays the log after the covered position.</li>
+ * </ul>
+ *
+ * After an {@link IOException} from a write, a force or a step, the store is failed and refuses further writes and
+ * steps; reopen it to recover.
+ */
+public final class VersionStore implements Closeable {
+
+    /** A live segment and its readers: deleted once obsolete and no reader holds it. */
+    private static final class Segment {
+        final SegmentFile file;
+        /** One for the view that holds it, one per reader; -1 once closed. */
+        final AtomicInteger refs = new AtomicInteger(1);
+
+        Segment(SegmentFile file) {
+            this.file = file;
+        }
+
+        boolean retain() {
+            while (true) {
+                int r = refs.get();
+                if (r <= 0) {
+                    return false;
+                }
+                if (refs.compareAndSet(r, r + 1)) {
+                    return true;
+                }
+            }
+        }
+
+        void release() {
+            refs.decrementAndGet();
+        }
+    }
+
+    /** What a reader sees: never changed, only replaced. Newest data first in both lists. */
+    private record View(Memtable active, List<Memtable> frozen, List<Segment> segments) {
+    }
+
+    /** A view a reader holds, with its segments retained. */
+    private final class Held implements Closeable {
+        final View view;
+        boolean released;
+
+        Held(View view) {
+            this.view = view;
+        }
+
+        List<VersionSource> sources() {
+            List<VersionSource> s = new ArrayList<>();
+            s.add(view.active);
+            s.addAll(view.frozen);
+            for (Segment seg : view.segments) {
+                s.add(seg.file);
+            }
+            return s;
+        }
+
+        @Override
+        public void close() {
+            if (!released) {
+                released = true;
+                for (Segment seg : view.segments) {
+                    seg.release();
+                }
+            }
+        }
+    }
+
+    private static final Version BEFORE_ALL = Version.seek(-1, new byte[0], Timestamp.MAX);
+
+    private final FileIO io;
+    private final StoreConfig config;
+    private final LogWriter log;
+    private final LogRecovery.Recovered recovered;
+    private volatile View view;
+    private Manifest manifest;
+    private long nextSegment;
+    private final List<Segment> obsolete = new ArrayList<>();
+    private volatile boolean failed;
+
+    private VersionStore(FileIO io, StoreConfig config, LogWriter log, LogRecovery.Recovered recovered,
+                         Manifest manifest, List<Segment> segments, long nextSegment) {
+        this.io = io;
+        this.config = config;
+        this.log = log;
+        this.recovered = recovered;
+        this.manifest = manifest;
+        this.nextSegment = nextSegment;
+        this.view = new View(new Memtable(), List.of(), List.copyOf(segments));
+    }
+
+    /**
+     * Opens the store in {@code io}, recovering it.
+     *
+     * @throws StoreCorruptedException if the manifest or a segment it names is damaged or missing
+     * @throws dev.vexelray.knowledge.storage.log.LogCorruptedException if the log is
+     */
+    public static VersionStore open(FileIO io, StoreConfig config) throws IOException {
+        io.delete(Manifest.TEMP);
+        Manifest manifest = Manifest.read(io);
+        Set<Long> live = new HashSet<>(manifest.segments());
+        long highest = 0;
+        for (String name : io.list()) {
+            long n = SegmentFile.number(name);
+            if (n > 0) {
+                highest = Math.max(highest, n);
+                if (!live.contains(n)) {
+                    io.delete(name);          // a flush or compaction that never reached the manifest, or an obsolete one
+                }
+            }
+        }
+        List<Segment> segments = new ArrayList<>();
+        try {
+            for (long n : manifest.segments()) {
+                highest = Math.max(highest, n);
+                try {
+                    segments.add(new Segment(SegmentFile.open(io, n)));
+                } catch (FileNotFoundException e) {
+                    throw new StoreCorruptedException("the manifest names segment " + n + ", which is missing");
+                }
+            }
+            io.syncDirectory();
+            LogPosition covered = manifest.covered();
+            LogRecovery.Recovered rec = LogRecovery.recover(io, config.log(), covered == null ? 0 : covered.segment());
+            for (long n : rec.obsolete()) {
+                io.delete(LogFormat.segmentName(n));
+            }
+            LogWriter log = LogWriter.open(io, config.log(), rec);
+            VersionStore store = new VersionStore(io, config, log, rec, manifest, segments, highest + 1);
+            for (LogRecord r : rec.records()) {
+                if (r.type() == LogFormat.COMMIT && (covered == null || r.position().compareTo(covered) > 0)) {
+                    store.applyRecovered(r.commit(), r.position());
+                }
+            }
+            return store;
+        } catch (IOException | RuntimeException e) {
+            for (Segment s : segments) {
+                s.file.close();
+            }
+            throw e;
+        }
+    }
+
+    /** What recovery read from the log, all of it, including commits already in segments. */
+    public LogRecovery.Recovered recovered() {
+        return recovered;
+    }
+
+    // ---- writing: the sequencer's ----
+
+    /** Appends a commit to the log. Not durable until {@link #force()}; not visible until {@link #apply}. */
+    public LogPosition append(CommitRecord commit) throws IOException {
+        alive();
+        try {
+            return log.appendCommit(commit);
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
+    /** Makes every commit appended so far durable. */
+    public void force() throws IOException {
+        alive();
+        try {
+            log.force();
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
+    /** Applies a durable commit, appended at {@code position}, to the active memtable. */
+    public void apply(CommitRecord commit, LogPosition position) throws IOException {
+        alive();
+        applyRecovered(commit, position);
+    }
+
+    private void applyRecovered(CommitRecord commit, LogPosition position) {
+        Memtable active = view.active;
+        for (CommitRecord.Write w : commit.writes()) {
+            active.add(new Version(w.objectId(), w.key(), commit.commitTs(), w.value()));
+        }
+        active.appliedThrough(position);
+        if (active.bytes() >= config.memtableBytes()) {
+            freeze();
+        }
+    }
+
+    /** Freezes the active memtable for flushing, if it holds anything. */
+    public synchronized void freeze() {
+        View v = view;
+        if (v.active.isEmpty() && v.active.last() == null) {
+            return;
+        }
+        List<Memtable> frozen = new ArrayList<>();
+        frozen.add(v.active);
+        frozen.addAll(v.frozen);
+        view = new View(new Memtable(), List.copyOf(frozen), v.segments);
+    }
+
+    // ---- reading: anyone's ----
+
+    /** The value of the newest version of {@code key} at or below {@code at}; {@code null} if none, or deleted. */
+    public byte[] get(int objectId, byte[] key, Timestamp at) throws IOException {
+        try (Held held = hold()) {
+            Version best = null;
+            for (VersionSource s : held.sources()) {
+                Iterator<Version> it = s.from(Version.seek(objectId, key, at));
+                if (it.hasNext()) {
+                    Version v = it.next();
+                    if (v.objectId() == objectId && Arrays.equals(v.key(), key)
+                            && (best == null || v.ts().isAfter(best.ts()))) {
+                        best = v;
+                    }
+                }
+            }
+            return best == null ? null : best.value();
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    /**
+     * The keys of {@code objectId} in {@code [from, to)} as of {@code at}, each with the value of its newest version
+     * at or below {@code at}, deleted keys left out. Close the cursor.
+     *
+     * @param to the exclusive end; {@code null} for the end of the object
+     */
+    public Cursor scan(int objectId, byte[] from, byte[] to, Timestamp at) {
+        Held held = hold();
+        List<Iterator<Version>> its = new ArrayList<>();
+        Version start = Version.seek(objectId, from, Timestamp.MAX);
+        for (VersionSource s : held.sources()) {
+            its.add(s.from(start));
+        }
+        return new Cursor(held, new MergeIterator(its), objectId, to, at);
+    }
+
+    /** A scan's position. Not thread-safe. */
+    public static final class Cursor implements Closeable {
+
+        private final Closeable held;
+        private final MergeIterator versions;
+        private final int objectId;
+        private final byte[] to;
+        private final Timestamp at;
+        private Version peeked;
+        private Version current;
+
+        private Cursor(Closeable held, MergeIterator versions, int objectId, byte[] to, Timestamp at) {
+            this.held = held;
+            this.versions = versions;
+            this.objectId = objectId;
+            this.to = to;
+            this.at = at;
+        }
+
+        /** Moves to the next live key; {@code false} at the end. */
+        public boolean next() throws IOException {
+            try {
+                while (true) {
+                    Version first = peek();
+                    if (first == null || first.objectId() != objectId
+                            || (to != null && Arrays.compareUnsigned(first.key(), to) >= 0)) {
+                        current = null;
+                        return false;
+                    }
+                    Version found = null;
+                    for (Version v = peek(); v != null && v.sameKey(first); v = peek()) {
+                        peeked = null;
+                        if (found == null && v.ts().compareTo(at) <= 0) {
+                            found = v;
+                        }
+                    }
+                    if (found != null && !found.isTombstone()) {
+                        current = found;
+                        return true;
+                    }
+                }
+            } catch (UncheckedIOException e) {
+                throw e.getCause();
+            }
+        }
+
+        private Version peek() {
+            if (peeked == null && versions.hasNext()) {
+                peeked = versions.next();
+            }
+            return peeked;
+        }
+
+        public byte[] key() {
+            return current().key().clone();
+        }
+
+        public byte[] value() {
+            return current().value().clone();
+        }
+
+        /** The commit timestamp of the version read. */
+        public Timestamp ts() {
+            return current().ts();
+        }
+
+        private Version current() {
+            if (current == null) {
+                throw new NoSuchElementException();
+            }
+            return current;
+        }
+
+        @Override
+        public void close() throws IOException {
+            held.close();
+        }
+    }
+
+    // ---- steps: the flusher's and the compactor's ----
+
+    /**
+     * Flushes the oldest frozen memtable: writes it as a segment, then a manifest naming the segment and covering the
+     * log through its last commit, then deletes the log segments that covers wholly.
+     *
+     * @return whether there was one to flush
+     */
+    public boolean flushStep() throws IOException {
+        alive();
+        try {
+            deleteUnused();
+            Memtable m;
+            long n;
+            synchronized (this) {
+                View v = view;
+                if (v.frozen.isEmpty()) {
+                    return false;
+                }
+                m = v.frozen.getLast();
+                n = nextSegment++;
+            }
+            Segment segment = null;
+            if (!m.isEmpty()) {
+                SegmentFile.write(io, n, m.all(), config.blockBytes());
+                io.syncDirectory();               // the segment's name is durable before a manifest names it
+                segment = new Segment(SegmentFile.open(io, n));
+            }
+            LogPosition covered;
+            synchronized (this) {
+                View v = view;
+                List<Segment> segments = new ArrayList<>();
+                if (segment != null) {
+                    segments.add(segment);
+                }
+                segments.addAll(v.segments);
+                covered = m.last() != null ? m.last() : manifest.covered();
+                Manifest next = manifest.next(covered, numbers(segments));
+                next.write(io);
+                manifest = next;
+                List<Memtable> frozen = new ArrayList<>(v.frozen);
+                frozen.remove(m);
+                view = new View(v.active, List.copyOf(frozen), List.copyOf(segments));
+            }
+            if (covered != null) {
+                for (String name : io.list()) {
+                    long s = LogFormat.segmentNumber(name);
+                    if (s > 0 && s < covered.segment()) {
+                        io.delete(name);
+                    }
+                }
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
+    /**
+     * Merges one size-tiered run of segments, if one is due (slice 1 plan §7.3), collecting garbage below
+     * {@code horizon}: min(oldest open snapshot, now − R). No snapshot below the horizon may be read afterwards.
+     *
+     * @return whether a run was merged
+     */
+    public boolean compactStep(Timestamp horizon) throws IOException {
+        alive();
+        int[] run;
+        synchronized (this) {
+            run = chooseRun(view.segments);
+        }
+        return run != null && compact(run[0], run[1], horizon);
+    }
+
+    /** Merges every segment into one, collecting garbage below {@code horizon}. */
+    public boolean compactAll(Timestamp horizon) throws IOException {
+        alive();
+        int count;
+        synchronized (this) {
+            count = view.segments.size();
+        }
+        return count > 0 && compact(0, count, horizon);
+    }
+
+    /** Merges segments {@code [from, to)} of the newest-first list. Only the compactor removes segments. */
+    boolean compact(int from, int to, Timestamp horizon) throws IOException {
+        try {
+            deleteUnused();
+            List<Segment> run;
+            boolean reachesOldest;
+            long n;
+            synchronized (this) {
+                List<Segment> segments = view.segments;
+                run = List.copyOf(segments.subList(from, to));
+                reachesOldest = to == segments.size();
+                n = nextSegment++;
+            }
+            List<Iterator<Version>> its = new ArrayList<>();
+            for (Segment s : run) {
+                its.add(s.file.from(BEFORE_ALL));
+            }
+            Iterator<Version> kept = new Collector(new MergeIterator(its), horizon, reachesOldest);
+            Segment output = null;
+            long written = SegmentFile.write(io, n, kept, config.blockBytes());
+            if (written > 0) {
+                io.syncDirectory();
+                output = new Segment(SegmentFile.open(io, n));
+            } else {
+                io.delete(SegmentFile.name(n));
+            }
+            synchronized (this) {
+                View v = view;
+                List<Segment> segments = new ArrayList<>(v.segments);
+                int at = segments.indexOf(run.getFirst());       // flushes only add at the front
+                segments.subList(at, at + run.size()).clear();
+                if (output != null) {
+                    segments.add(at, output);
+                }
+                Manifest next = manifest.next(manifest.covered(), numbers(segments));
+                next.write(io);
+                manifest = next;
+                view = new View(v.active, v.frozen, List.copyOf(segments));
+                for (Segment s : run) {
+                    s.release();                                  // the view's reference
+                    obsolete.add(s);
+                }
+            }
+            deleteUnused();
+            return true;
+        } catch (UncheckedIOException e) {
+            failed = true;
+            throw e.getCause();
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
+    /**
+     * Garbage collection over one key's versions at a time (slice 1 plan §7.3): every version above the horizon, the
+     * newest at or below it, and not even that if it is a tombstone and nothing older can exist.
+     */
+    private static final class Collector implements Iterator<Version> {
+        private final Iterator<Version> in;
+        private final Timestamp horizon;
+        private final boolean reachesOldest;
+        private Version previous;
+        private boolean keptAtOrBelow;
+        private Version next;
+
+        Collector(Iterator<Version> in, Timestamp horizon, boolean reachesOldest) {
+            this.in = in;
+            this.horizon = horizon;
+            this.reachesOldest = reachesOldest;
+            this.next = advance();
+        }
+
+        private Version advance() {
+            while (in.hasNext()) {
+                Version v = in.next();
+                if (previous == null || !v.sameKey(previous)) {
+                    keptAtOrBelow = false;
+                }
+                previous = v;
+                if (v.ts().isAfter(horizon)) {
+                    return v;
+                }
+                if (!keptAtOrBelow) {
+                    keptAtOrBelow = true;
+                    if (!(v.isTombstone() && reachesOldest)) {
+                        return v;
+                    }
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return next != null;
+        }
+
+        @Override
+        public Version next() {
+            if (next == null) {
+                throw new NoSuchElementException();
+            }
+            Version v = next;
+            next = advance();
+            return v;
+        }
+    }
+
+    /** The cheapest run of {@code compactionWidth} adjacent segments due to merge, as {@code [from, to)}; or null. */
+    private int[] chooseRun(List<Segment> segments) {
+        int width = config.compactionWidth();
+        int[] tier = null;
+        int[] any = null;
+        long tierCost = Long.MAX_VALUE;
+        long anyCost = Long.MAX_VALUE;
+        for (int i = 0; i + width <= segments.size(); i++) {
+            long min = Long.MAX_VALUE;
+            long max = 0;
+            long total = 0;
+            for (Segment s : segments.subList(i, i + width)) {
+                min = Math.min(min, s.file.size());
+                max = Math.max(max, s.file.size());
+                total += s.file.size();
+            }
+            if (max <= config.sizeRatio() * min && total < tierCost) {
+                tier = new int[] {i, i + width};
+                tierCost = total;
+            }
+            if (total < anyCost) {
+                any = new int[] {i, i + width};
+                anyCost = total;
+            }
+        }
+        if (tier != null) {
+            return tier;
+        }
+        return segments.size() > config.maxSegments() ? any : null;
+    }
+
+    /** Closes and deletes obsolete segments no reader holds any more. */
+    private synchronized void deleteUnused() throws IOException {
+        for (Iterator<Segment> it = obsolete.iterator(); it.hasNext(); ) {
+            Segment s = it.next();
+            if (s.refs.compareAndSet(0, -1)) {
+                s.file.close();
+                io.delete(SegmentFile.name(s.file.number()));
+                it.remove();
+            }
+        }
+    }
+
+    private Held hold() {
+        while (true) {
+            View v = view;
+            List<Segment> got = new ArrayList<>();
+            boolean ok = true;
+            for (Segment s : v.segments) {
+                if (s.retain()) {
+                    got.add(s);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                return new Held(v);
+            }
+            for (Segment s : got) {
+                s.release();
+            }
+        }
+    }
+
+    private static List<Long> numbers(List<Segment> segments) {
+        return segments.stream().map(s -> s.file.number()).toList();
+    }
+
+    // ---- for tests and the shard ----
+
+    /** Frozen memtables waiting for a flush. */
+    public int frozenCount() {
+        return view.frozen.size();
+    }
+
+    /** Every version the live segments hold, merged, in order. For tests. */
+    List<Version> segmentContents() throws IOException {
+        try (Held held = hold()) {
+            List<Iterator<Version>> its = new ArrayList<>();
+            for (Segment s : held.view.segments) {
+                its.add(s.file.from(BEFORE_ALL));
+            }
+            List<Version> out = new ArrayList<>();
+            new MergeIterator(its).forEachRemaining(out::add);
+            return out;
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    /** Live segments. */
+    public int segmentCount() {
+        return view.segments.size();
+    }
+
+    /** Versions in live segments. */
+    public long segmentVersions() {
+        return view.segments.stream().mapToLong(s -> s.file.count()).sum();
+    }
+
+    private void alive() throws IOException {
+        if (failed) {
+            throw new IOException("the version store has failed; reopen it to recover");
+        }
+    }
+
+    /** Closes the log and the segments. Commits applied but not flushed are recovered from the log on the next open. */
+    @Override
+    public synchronized void close() throws IOException {
+        failed = true;
+        log.close();
+        for (Segment s : view.segments) {
+            s.file.close();
+        }
+        for (Segment s : obsolete) {
+            s.file.close();
+        }
+    }
+}

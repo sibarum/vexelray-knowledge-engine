@@ -52,10 +52,11 @@ public final class LogRecovery {
      * The log as recovered.
      *
      * @param records every record, in log order
-     * @param first   the first segment's number; 0 when there are none
-     * @param tail    where it ends
+     * @param first    the first segment read; 0 when there are none
+     * @param tail     where it ends
+     * @param obsolete segments below the cutoff, skipped unread: the caller may delete them
      */
-    public record Recovered(List<LogRecord> records, long first, Tail tail) {
+    public record Recovered(List<LogRecord> records, long first, Tail tail, List<Long> obsolete) {
 
         /** The commit records, decoded, in log order. */
         public List<CommitRecord> commits() {
@@ -69,15 +70,32 @@ public final class LogRecovery {
      * @throws LogCorruptedException if the log is damaged beyond a torn tail
      */
     public static Recovered recover(FileIO io, LogConfig config) throws IOException {
+        return recover(io, config, 0);
+    }
+
+    /**
+     * Reads the segments numbered {@code from} and up. Those below are skipped unread and listed as obsolete: the
+     * version store passes the segment its manifest covers to, so segments wholly flushed are never read again, and a
+     * crash that kept only some of their deletions leaves no gap that looks like damage.
+     *
+     * @throws LogCorruptedException if the log is damaged beyond a torn tail, or segment {@code from} is missing
+     */
+    public static Recovered recover(FileIO io, LogConfig config, long from) throws IOException {
         List<Long> segments = new ArrayList<>();
+        List<Long> obsolete = new ArrayList<>();
         for (String name : io.list()) {
             long n = LogFormat.segmentNumber(name);
-            if (n > 0) {
+            if (n > 0 && n < from) {
+                obsolete.add(n);
+            } else if (n > 0) {
                 segments.add(n);
             }
         }
+        if (from > 0 && (segments.isEmpty() || segments.getFirst() != from)) {
+            throw new LogCorruptedException("segment " + from + ", which holds the last flushed commit, is missing");
+        }
         if (segments.isEmpty()) {
-            return new Recovered(List.of(), 0, new Tail(TailState.NONE, 0, 0, 0, 0));
+            return new Recovered(List.of(), 0, new Tail(TailState.NONE, 0, 0, 0, 0), List.of());
         }
         for (int i = 1; i < segments.size(); i++) {
             if (segments.get(i) != segments.get(i - 1) + 1) {
@@ -91,7 +109,7 @@ public final class LogRecovery {
             boolean last = i == segments.size() - 1;
             tail = readSegment(io.readAll(LogFormat.segmentName(n)), n, last, config, records);
         }
-        return new Recovered(List.copyOf(records), segments.getFirst(), tail);
+        return new Recovered(List.copyOf(records), segments.getFirst(), tail, List.copyOf(obsolete));
     }
 
     private static Tail readSegment(byte[] bytes, long segment, boolean last, LogConfig config,
