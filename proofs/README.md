@@ -258,6 +258,7 @@ timestamps in the opposite order to the log.
 | `KnowledgeProofs/Moving.lean` | copies and handoff together: copies' reads survive any number of handoffs; the handoff timestamp must cover the owner's closed timestamp |
 | `KnowledgeProofs/Partial.lean` | one shard of several units with copies of some of them and a lead per unit: partial copies' reads are exact and compose into snapshots; per-unit timestamp order; mixed leads break whole-log order; the HLC refuses leading stamps |
 | `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
+| `Differential.lean` | not a proof: the model as an oracle. Reads histories of model actions on stdin and prints what `Model.lean` does with them, for the Java sequencer's differential test (`knowledge-txn`'s `DifferentialTest`). Run with `lake env lean --run Differential.lean < histories.txt` after a build |
 
 ## Building
 

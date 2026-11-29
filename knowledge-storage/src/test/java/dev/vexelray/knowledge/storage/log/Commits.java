@@ -1,6 +1,6 @@
 package dev.vexelray.knowledge.storage.log;
 
-import dev.vexelray.knowledge.time.Timestamp;
+import dev.vexelray.knowledge.api.Timestamp;
 
 import java.util.ArrayList;
 import java.util.List;

@@ -4,7 +4,7 @@ import dev.vexelray.knowledge.storage.io.AppendFile;
 import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
 import dev.vexelray.knowledge.storage.io.FaultyFileIO;
 import dev.vexelray.knowledge.storage.io.FileIO;
-import dev.vexelray.knowledge.time.Timestamp;
+import dev.vexelray.knowledge.api.Timestamp;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 

@@ -1,4 +1,4 @@
-package dev.vexelray.knowledge.time;
+package dev.vexelray.knowledge.api;
 
 /**
  * A hybrid-logical-clock timestamp: wall time in microseconds since the Unix epoch, and a logical counter that orders

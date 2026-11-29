@@ -207,7 +207,7 @@ final class LogTest {
             CommitRecord c = Commits.random(r, r.nextLong(1L << 40));
             assertEquals(c, CommitRecord.decode(c.encode()));
         }
-        CommitRecord none = new CommitRecord(1, dev.vexelray.knowledge.time.Timestamp.ZERO, null,
+        CommitRecord none = new CommitRecord(1, dev.vexelray.knowledge.api.Timestamp.ZERO, null,
                 List.of(CommitRecord.Write.delete(3, new byte[] {1})));
         CommitRecord back = CommitRecord.decode(none.encode());
         assertNull(back.idempotencyKey());

@@ -8,7 +8,7 @@ import dev.vexelray.knowledge.encoding.Varint;
 import dev.vexelray.knowledge.storage.io.AppendFile;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.storage.io.ReadFile;
-import dev.vexelray.knowledge.time.Timestamp;
+import dev.vexelray.knowledge.api.Timestamp;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;

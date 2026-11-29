@@ -1,5 +1,7 @@
 package dev.vexelray.knowledge.time;
 
+import dev.vexelray.knowledge.api.Timestamp;
+
 /**
  * A hybrid logical clock (Kulkarni et al., 2014) over a {@link PhysicalClock}: every timestamp it issues is above
  * every timestamp it issued or observed before, and its wall part tracks physical time.

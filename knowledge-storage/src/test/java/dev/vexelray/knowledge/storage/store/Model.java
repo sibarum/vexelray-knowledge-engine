@@ -1,7 +1,7 @@
 package dev.vexelray.knowledge.storage.store;
 
 import dev.vexelray.knowledge.storage.log.CommitRecord;
-import dev.vexelray.knowledge.time.Timestamp;
+import dev.vexelray.knowledge.api.Timestamp;
 
 import java.io.IOException;
 import java.util.ArrayList;

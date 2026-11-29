@@ -87,7 +87,7 @@ revisit, and the doc says so where it matters.
 | Committed wins, or a tentative window? (arch. Q1) | **Committed always wins.** No tentative window. |
 | X, R, `max_offset` (arch. Q2) | **X = 10 s, R = 5 min (hard cap 1 h), `max_offset` = 500 ms.** Per engine, configurable. Per-role or per-session X is later. |
 | Intrabuf on disk? (arch. Q9) | **Not yet.** Log and segment formats are hand-written, versioned binary. Revisit when the wire uses intrabuf and its compatibility modes have a track record. |
-| Idempotency window | **10 min**, configurable. Keys are logged, so deduplication survives a restart within the window. |
+| Idempotency window | **10 min**, configurable. Decided keys, refusals included, are rows of the system table `$idempotency`, written in the same force as their batch, so deduplication survives a restart within the window, and outlives the log segments a flush deletes. A refusal is answered only after that force, like a commit. (Changed in S5: "keys are logged" did not survive S4 deleting flushed log segments.) |
 | When a read at T may be served | Only when the **applied watermark** has reached T: every commit stamped at or below T is applied, including batches stamped but still waiting for their log force. Waiting for the clock alone is not enough (Lean counterexample `clock_wait_not_enough`, architecture.md §6.2). A snapshot above the clock therefore waits too, bounded by `max_offset`. |
 | Trusted commit stamps | A proposed stamp only ever moves a commit later: every commit timestamp is above the clock. For ranking it counts as `max(stamp, now − δ)`, δ = `max_offset` (architecture.md §6.2). |
 | Per-client starvation | Not addressed in slice 1 beyond reporting conflicts; the escalation fix is architecture.md §17 Q14. A test documents the starving execution. |
@@ -104,9 +104,9 @@ downward only.
 
 | Module | Contents | Depends on |
 |---|---|---|
-| `knowledge-api` | Value types, the entity ID (`Id`), column types, table and index definitions, the public interfaces of §6 (`Engine`, `Txn`, `Outcome`), error types | JDK only |
+| `knowledge-api` | Value types, the entity ID (`Id`), `Timestamp` (moved from `-time` in S5, so `Outcome` can carry one), column types, table and index definitions, the public interfaces of §6 (`Engine`, `Txn`, `Outcome`), error types | JDK only |
 | `knowledge-encoding` | Order-preserving key encoding, row codec, varints, CRC32C framing | `-api` |
-| `knowledge-time` | `Hlc`, `Timestamp`, `PhysicalClock`, `ManualClock`, `TimestampCache` | `-api` |
+| `knowledge-time` | `Hlc`, `PhysicalClock`, `ManualClock`, `TimestampCache` | `-api` |
 | `knowledge-storage` | `FileIO`, `FaultyFileIO`, log writer and reader, memtable, segment writer and reader, manifest, merge iterator, flusher and compactor (step-driven), recovery | `-encoding`, `-time` |
 | `knowledge-index` | The index SPI (architecture.md §10) and the B-tree secondary index over the version store | `-storage` |
 | `knowledge-txn` | Catalog, ID generator, transactions, read path, write buffer, the commit sequencer (validation, ranking, group commit), idempotency table, deadline | `-index` |
@@ -268,8 +268,15 @@ from starters when the runtime arrives.
 
 [`proofs/KnowledgeProofs/Model.lean`](../../proofs/KnowledgeProofs/Model.lean) is executable. Seeded histories (clock
 ticks, reads, batches, forces) are run through the Lean model and through the sequencer, and their logs, outcomes
-and read results must match. How the histories cross between the two (a shared text format, the Lean model built as
-a CLI) is decided in S5.
+and read results must match.
+
+Decided in S5: the histories cross as a line-based text format, and the Lean side is
+[`proofs/Differential.lean`](../../proofs/Differential.lean), a script that calls the model's own `prepare`, `serve`
+and `publish`, run with `lake env lean --run` (interpreted from the built proofs: a compiled `lake exe` would compile
+all of Mathlib natively). `knowledge-txn`'s `DifferentialTest` generates the histories, runs both and compares them
+line for line; it runs with `-Dknowledge.lean=<path to proofs/>` and is skipped without it. The rank clamp δ is off
+in these runs, since the model ranks by the raw stamp (`clamped_advantage` is proved separately); the clamp has its
+own test.
 
 ### 8.2 Crash suite
 

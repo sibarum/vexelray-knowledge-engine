@@ -7,7 +7,7 @@ import dev.vexelray.knowledge.storage.log.CommitRecord;
 import dev.vexelray.knowledge.storage.log.LogConfig;
 import dev.vexelray.knowledge.storage.log.LogFormat;
 import dev.vexelray.knowledge.storage.log.LogPosition;
-import dev.vexelray.knowledge.time.Timestamp;
+import dev.vexelray.knowledge.api.Timestamp;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 

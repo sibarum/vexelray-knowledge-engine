@@ -7,7 +7,7 @@ import dev.vexelray.knowledge.storage.log.LogPosition;
 import dev.vexelray.knowledge.storage.log.LogRecord;
 import dev.vexelray.knowledge.storage.log.LogRecovery;
 import dev.vexelray.knowledge.storage.log.LogWriter;
-import dev.vexelray.knowledge.time.Timestamp;
+import dev.vexelray.knowledge.api.Timestamp;
 
 import java.io.Closeable;
 import java.io.FileNotFoundException;
@@ -244,6 +244,21 @@ public final class VersionStore implements Closeable {
 
     /** The value of the newest version of {@code key} at or below {@code at}; {@code null} if none, or deleted. */
     public byte[] get(int objectId, byte[] key, Timestamp at) throws IOException {
+        Version v = version(objectId, key, at);
+        return v == null ? null : v.value();
+    }
+
+    /**
+     * The commit timestamp of the newest version of {@code key}, a tombstone included; {@code null} if it has none.
+     * What commit validation asks: was this key written after a snapshot?
+     */
+    public Timestamp newestTimestamp(int objectId, byte[] key) throws IOException {
+        Version v = version(objectId, key, Timestamp.MAX);
+        return v == null ? null : v.ts();
+    }
+
+    /** The newest version of {@code key} at or below {@code at}, a tombstone included; {@code null} if none. */
+    public Version version(int objectId, byte[] key, Timestamp at) throws IOException {
         try (Held held = hold()) {
             Version best = null;
             for (VersionSource s : held.sources()) {
@@ -256,7 +271,7 @@ public final class VersionStore implements Closeable {
                     }
                 }
             }
-            return best == null ? null : best.value();
+            return best;
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }

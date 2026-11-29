@@ -23,3 +23,8 @@ jobs:
       - name: Every declaration uses only the standard axioms
         working-directory: proofs
         run: lake env lean AxiomCheck.lean
+
+      # The model as an oracle for the Java sequencer's differential test: it must keep compiling against Model.lean.
+      - name: The differential oracle compiles and runs
+        working-directory: proofs
+        run: printf 'config 10 600\nprepare 1\ncommit 0 0 0 0 0 0 0\npublish\nend\n' | lake env lean --run Differential.lean

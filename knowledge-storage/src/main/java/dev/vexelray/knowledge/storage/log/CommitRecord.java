@@ -4,7 +4,7 @@ import dev.vexelray.knowledge.encoding.ByteReader;
 import dev.vexelray.knowledge.encoding.ByteWriter;
 import dev.vexelray.knowledge.encoding.MalformedException;
 import dev.vexelray.knowledge.encoding.Varint;
-import dev.vexelray.knowledge.time.Timestamp;
+import dev.vexelray.knowledge.api.Timestamp;
 
 import java.util.ArrayList;
 import java.util.Arrays;

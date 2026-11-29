@@ -1,0 +1,242 @@
+package dev.vexelray.knowledge.txn;
+
+import dev.vexelray.knowledge.api.Outcome;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+/**
+ * Slice 1 plan §8.1a: seeded histories of clock ticks, reads, batches and forces, run through the Lean model
+ * ({@code proofs/Differential.lean}, which calls {@code Model.lean}'s own {@code prepare}, {@code serve} and
+ * {@code publish}) and through the Java sequencer on a real version store. Every outcome, every read's result and
+ * every final log must match.
+ *
+ * <p>How they cross: a line-based text format (documented in {@code Differential.lean}); the Lean side runs under
+ * {@code lake env lean --run}, which interprets the model from the built proofs without compiling Mathlib natively.
+ * The rank clamp δ is off here, since the model ranks by the raw stamp; the clamp has its own test.
+ *
+ * <p>Runs only with {@code -Dknowledge.lean=<path to proofs/>} and a built proofs project ({@code lake build}).
+ * {@code -Dknowledge.differential.histories=N} sets how many (default 2,000), {@code -Dknowledge.differential.seed}
+ * the first seed, {@code -Dknowledge.lean.lake} the lake executable.
+ */
+final class DifferentialTest {
+
+    static final long X = 10;
+    static final long W = 30;
+
+    @Test
+    void theSequencerDoesWhatTheLeanModelDoes() throws Exception {
+        String proofs = System.getProperty("knowledge.lean");
+        Assumptions.assumeTrue(proofs != null, "set -Dknowledge.lean=<path to proofs/> to run against the model");
+        int count = Integer.getInteger("knowledge.differential.histories", 2_000);
+        long seed = Long.getLong("knowledge.differential.seed", 0L);
+
+        List<List<String>> histories = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            histories.add(history(new Random(seed + i)));
+        }
+        List<List<String>> lean = runLean(Path.of(proofs), histories);
+        assertEquals(count, lean.size(), "the model answered a different number of histories");
+        int decided = 0;
+        int served = 0;
+        for (int i = 0; i < count; i++) {
+            List<String> java = runJava(histories.get(i));
+            if (!java.equals(lean.get(i))) {
+                fail("history " + i + " (seed " + (seed + i) + ") differs.\ninput:\n" + String.join("\n", histories.get(i))
+                        + "\nlean:\n" + String.join("\n", lean.get(i)) + "\njava:\n" + String.join("\n", java));
+            }
+            decided += (int) java.stream().filter(l -> l.startsWith("decided")).count();
+            served += (int) java.stream().filter(l -> l.startsWith("served")).count();
+        }
+        assertTrue(decided > count * 3 && served > count, "too little exercised: " + decided + " batches, "
+                + served + " reads served");
+    }
+
+    /** A random history: ticks, reads (some above the clock, some at timestamps in flight), batches, forces. */
+    static List<String> history(Random r) {
+        List<String> h = new ArrayList<>();
+        h.add("config " + X + " " + W);
+        long clock = 0;
+        long nextId = 0;
+        List<Long> idems = new ArrayList<>();
+        boolean inFlight = false;
+        for (int step = 0; step < 25; step++) {
+            int a = r.nextInt(10);
+            if (a < 2) {
+                long d = r.nextInt(4);
+                h.add("tick " + d);
+                clock += d;
+            } else if (a < 4) {
+                // Mostly at or below the clock, sometimes at timestamps in flight or above it, which must wait.
+                long t = r.nextInt(4) == 0 ? clock + r.nextInt(2) : Math.max(0, clock - 2 - r.nextInt(8));
+                if (r.nextBoolean()) {
+                    h.add("readkey " + r.nextInt(5) + " " + t);
+                } else {
+                    long lo = r.nextInt(5);
+                    h.add("readrange " + lo + " " + (lo + r.nextInt(3)) + " " + t);
+                }
+            } else if (a < 8) {
+                int n = 1 + r.nextInt(4);
+                h.add("prepare " + n);
+                for (int i = 0; i < n; i++) {
+                    long idem = !idems.isEmpty() && r.nextInt(5) == 0 ? idems.get(r.nextInt(idems.size())) : 100 + nextId;
+                    idems.add(idem);
+                    boolean trusted = r.nextInt(4) == 0;
+                    long snapshot = Math.max(0, clock - r.nextInt((int) X + 3));
+                    long stamp = trusted ? Math.max(0, clock - 5 + r.nextInt(9)) : clock;
+                    StringBuilder c = new StringBuilder("commit " + nextId++ + " " + idem + " " + snapshot + " "
+                            + stamp + " " + (trusted ? 1 : 0) + " " + (r.nextInt(8) == 0 ? 1 : 0));
+                    for (int k = 0; k < 1 + r.nextInt(2); k++) {
+                        c.append(' ').append(r.nextInt(5));
+                    }
+                    h.add(c.toString());
+                }
+                inFlight = true;
+                // The model's clock moves with the stamps; the generator only needs it roughly.
+                clock += 2;
+            } else if (inFlight) {
+                h.add("publish");
+                inFlight = false;
+            }
+        }
+        h.add("end");
+        return h;
+    }
+
+    /** Runs a history through the Java sequencer, printing what {@code Differential.lean} prints. */
+    static List<String> runJava(List<String> history) throws IOException {
+        List<String> out = new ArrayList<>();
+        Bench b = null;
+        List<String> log = new ArrayList<>();
+        List<String> inFlight = new ArrayList<>();
+        try {
+            for (int i = 0; i < history.size(); i++) {
+                String[] w = history.get(i).split(" ");
+                switch (w[0]) {
+                    case "config" -> b = new Bench(Long.parseLong(w[1]), Long.parseLong(w[2]), Long.MAX_VALUE);
+                    case "tick" -> b.clock.advance(Long.parseLong(w[1]));
+                    case "readkey" -> out.add(read(b, Long.parseLong(w[1]), Long.parseLong(w[1]), Long.parseLong(w[2]),
+                            new CommitRequest.KeyRead(Bench.OBJECT, Bench.key(Long.parseLong(w[1])))));
+                    case "readrange" -> {
+                        long lo = Long.parseLong(w[1]);
+                        long hi = Long.parseLong(w[2]);
+                        out.add(read(b, lo, hi, Long.parseLong(w[3]),
+                                new CommitRequest.RangeRead(Bench.OBJECT, Bench.key(lo), Bench.key(hi + 1))));
+                    }
+                    case "prepare" -> {
+                        int n = Integer.parseInt(w[1]);
+                        List<CommitRequest> batch = new ArrayList<>();
+                        for (int k = 1; k <= n; k++) {
+                            String[] c = history.get(i + k).split(" ");
+                            long[] keys = new long[c.length - 7];
+                            for (int j = 7; j < c.length; j++) {
+                                keys[j - 7] = Long.parseLong(c[j]);
+                            }
+                            batch.add(Bench.commit(Long.parseLong(c[1]), Long.parseLong(c[2]), Long.parseLong(c[3]),
+                                    Long.parseLong(c[4]), c[5].equals("1"), c[6].equals("1"), keys));
+                        }
+                        i += n;
+                        List<String> line = new ArrayList<>();
+                        for (Sequencer.Decided d : b.sequencer.prepare(batch)) {
+                            Outcome o = d.outcome() instanceof Outcome.Duplicate(Outcome original) ? original : d.outcome();
+                            line.add(d.request().txnId() + "=" + show(o));
+                            if (!(d.outcome() instanceof Outcome.Duplicate) && o instanceof Outcome.Committed(var ts)) {
+                                inFlight.add(d.request().txnId() + "@" + ts.wallMicros());
+                            }
+                        }
+                        out.add("decided " + String.join(" ", line));
+                    }
+                    case "publish" -> {
+                        b.sequencer.publish();
+                        log.addAll(inFlight);
+                        inFlight.clear();
+                    }
+                    case "end" -> out.add("end clock=" + b.clock.value() + " log=" + String.join(",", log));
+                    default -> throw new IllegalArgumentException(history.get(i));
+                }
+            }
+        } finally {
+            if (b != null) {
+                b.close();
+            }
+        }
+        return out;
+    }
+
+    static String read(Bench b, long lo, long hi, long at, CommitRequest.ReadItem item) throws IOException {
+        if (!b.sequencer.tryServe(item, NatClock.ts(at))) {
+            return "waiting";
+        }
+        Map<Long, Long> seen = b.visible(lo, hi, at);
+        return seen.isEmpty() ? "served" : "served " + seen.entrySet().stream()
+                .map(e -> e.getKey() + ":" + e.getValue()).collect(Collectors.joining(" "));
+    }
+
+    static String show(Outcome o) {
+        return switch (o) {
+            case Outcome.Committed(var ts) -> "c" + ts.wallMicros();
+            case Outcome.Conflict c -> "x";
+            case Outcome.DeadlineExceeded d -> "e";
+            default -> throw new IllegalStateException(o.toString());
+        };
+    }
+
+    /** Runs every history through the model in one Lean process; its output split per history at each {@code end}. */
+    static List<List<String>> runLean(Path proofs, List<List<String>> histories) throws Exception {
+        Path input = Files.createTempFile("histories", ".txt");
+        try {
+            Files.writeString(input, histories.stream().map(h -> String.join("\n", h)).collect(Collectors.joining("\n"))
+                    + "\n", StandardCharsets.UTF_8);
+            String lake = System.getProperty("knowledge.lean.lake", "lake");
+            Process p = new ProcessBuilder(lake, "env", "lean", "--run", "Differential.lean")
+                    .directory(proofs.toFile())
+                    .redirectInput(input.toFile())
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            CompletableFuture<String> stdout = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            if (!p.waitFor(20, TimeUnit.MINUTES)) {
+                p.destroyForcibly();
+                fail("the Lean model did not finish");
+            }
+            assertEquals(0, p.exitValue(), "the Lean model failed");
+            List<List<String>> out = new ArrayList<>();
+            List<String> current = new ArrayList<>();
+            for (String line : stdout.get().split("\r?\n")) {
+                if (line.startsWith("decided") || line.startsWith("served") || line.equals("waiting")) {
+                    current.add(line);
+                } else if (line.startsWith("end clock=")) {
+                    current.add(line);
+                    out.add(current);
+                    current = new ArrayList<>();
+                }
+            }
+            return out;
+        } finally {
+            Files.deleteIfExists(input);
+            OutputStream unused = OutputStream.nullOutputStream();
+            unused.close();
+        }
+    }
+}

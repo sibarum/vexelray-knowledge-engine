@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.time;
 
+import dev.vexelray.knowledge.api.Timestamp;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;

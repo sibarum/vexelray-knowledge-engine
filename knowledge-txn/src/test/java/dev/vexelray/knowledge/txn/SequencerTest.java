@@ -1,0 +1,238 @@
+package dev.vexelray.knowledge.txn;
+
+import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.Timestamp;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static dev.vexelray.knowledge.txn.Bench.commit;
+import static dev.vexelray.knowledge.txn.Bench.committed;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Slice 1 plan §8.1, the sequencer: each ranking tier decides a batch as specified; committed always wins; deadline
+ * refusal; idempotent retry returns the original outcome, including after a restart; trusted timestamps; and the Lean
+ * findings as regression tests. All on the model's clock ({@link NatClock}), with X = 10 and W = 600 as in
+ * {@code proofs/KnowledgeProofs/Counterexamples.lean}.
+ */
+final class SequencerTest {
+
+    static final long X = 10;
+    static final long W = 600;
+
+    static Bench bench() throws IOException {
+        return new Bench(X, W, Long.MAX_VALUE);
+    }
+
+    /** Two commits on one key in one batch: the first ranked commits, the other conflicts with it. */
+    static void firstWins(CommitRequest winner, CommitRequest loser) throws IOException {
+        try (Bench b = bench()) {
+            b.clock.advance(5);
+            Map<Long, Outcome> o = b.step(loser, winner);
+            assertTrue(o.get(winner.txnId()).committed(), "winner: " + o);
+            Outcome.Conflict c = assertInstanceOf(Outcome.Conflict.class, o.get(loser.txnId()), "loser: " + o);
+            assertEquals(((Outcome.Committed) o.get(winner.txnId())).commitTs(), c.winner());
+        }
+    }
+
+    @Test
+    void tier1APriorityHolderBeatsANewerSnapshot() throws IOException {
+        firstWins(commit(2, 2, 1, 5, false, true, 7), commit(1, 1, 4, 5, false, false, 7));
+    }
+
+    @Test
+    void tier2TheNewerSnapshotWins() throws IOException {
+        firstWins(commit(2, 2, 4, 5, false, false, 7), commit(1, 1, 3, 1, true, false, 7));
+    }
+
+    @Test
+    void tier3TheEarlierStampWins() throws IOException {
+        firstWins(commit(2, 2, 4, 2, false, false, 7), commit(1, 1, 4, 3, true, false, 7));
+    }
+
+    @Test
+    void tier4ATrustedClientBeatsAnUntrustedOne() throws IOException {
+        firstWins(commit(2, 2, 4, 3, true, false, 7), commit(1, 1, 4, 3, false, false, 7));
+    }
+
+    @Test
+    void tier5TheLowerIdWins() throws IOException {
+        firstWins(commit(1, 1, 4, 3, false, false, 7), commit(2, 2, 4, 3, false, false, 7));
+    }
+
+    @Test
+    void aCommittedVersionAlwaysWins() throws IOException {
+        try (Bench b = bench()) {
+            assertEquals(committed(1), b.step(commit(1, 1, 0, 0, false, false, 7)).get(1L));
+            Outcome o = b.step(commit(2, 2, 0, 0, true, true, 7)).get(2L);
+            assertInstanceOf(Outcome.Conflict.class, o, "priority, trust and an early stamp do not revoke a commit");
+            assertTrue(b.step(commit(3, 3, 1, 1, false, false, 7)).get(3L).committed(), "a snapshot after it may");
+        }
+    }
+
+    @Test
+    void aCommitAtItsDeadlineIsRefused() throws IOException {
+        try (Bench b = bench()) {
+            b.clock.advance(X + 3);
+            assertInstanceOf(Outcome.DeadlineExceeded.class, b.step(commit(1, 1, 3, 3, false, false, 7)).get(1L));
+            assertTrue(b.step(commit(2, 2, 4, 4, false, false, 7)).get(2L).committed(), "one tick inside it");
+        }
+    }
+
+    @Test
+    void aRetryGetsTheOriginalOutcomeWithinTheWindowAndAfterARestart() throws IOException {
+        try (Bench b = bench()) {
+            Outcome first = b.step(commit(1, 42, 0, 0, false, false, 7)).get(1L);
+            assertEquals(committed(1), first);
+            assertEquals(new Outcome.Duplicate(first), b.step(commit(9, 42, 0, 0, false, false, 7)).get(9L));
+            assertEquals(Map.of(7L, 1L), b.visible(7, 7, 100), "and nothing was written twice");
+
+            Map<Long, Outcome> inOne = b.step(commit(3, 43, 1, 1, false, false, 8), commit(4, 43, 1, 1, false, false, 8));
+            assertTrue(inOne.get(3L).committed());
+            assertEquals(new Outcome.Duplicate(inOne.get(3L)), inOne.get(4L), "a duplicate in the same batch");
+
+            Outcome conflict = b.step(commit(5, 44, 0, 0, false, false, 7)).get(5L);
+            assertInstanceOf(Outcome.Conflict.class, conflict);
+
+            b.restart();
+            assertEquals(new Outcome.Duplicate(first), b.step(commit(10, 42, 0, 0, false, false, 7)).get(10L));
+            assertEquals(new Outcome.Duplicate(conflict), b.step(commit(11, 44, 5, 5, false, false, 9)).get(11L),
+                    "a refusal is remembered too");
+
+            b.clock.advance(W + 1);
+            assertTrue(b.step(commit(12, 42, b.clock.value(), b.clock.value(), false, false, 7)).get(12L).committed(),
+                    "past the window the key is decided afresh");
+        }
+    }
+
+    @Test
+    void aTrustedStampAboveTheClockIsHonouredAndOneBelowIsAFloor() throws IOException {
+        try (Bench b = bench()) {
+            b.clock.advance(10);
+            assertEquals(committed(15), b.step(commit(1, 1, 10, 15, true, false, 1)).get(1L));
+            assertEquals(committed(16), b.step(commit(2, 2, 15, 3, true, false, 2)).get(2L));
+        }
+    }
+
+    @Test
+    void aWriteIsStampedAboveAReadAlreadyServed() throws Exception {
+        try (Bench b = bench()) {
+            b.sequencer.serve(new CommitRequest.KeyRead(Bench.OBJECT, Bench.key(7)), NatClock.ts(20), 1, TimeUnit.SECONDS);
+            Outcome o = b.step(commit(1, 1, 15, 15, false, false, 7)).get(1L);
+            assertTrue(((Outcome.Committed) o).commitTs().isAfter(NatClock.ts(20)), o.toString());
+        }
+    }
+
+    // ---- the Lean findings, as regressions ----
+
+    /**
+     * {@code clock_wait_not_enough}: a read at a timestamp stamped but not yet forced waits for the force, instead of
+     * reading nothing and then seeing the version appear beneath it.
+     */
+    @Test
+    void aReadWaitsForABatchInFlightNotOnlyTheClock() throws Exception {
+        try (Bench b = bench()) {
+            assertEquals(committed(1), b.sequencer.prepare(List.of(commit(0, 0, 0, 0, false, false, 0)))
+                    .getFirst().outcome());
+            assertTrue(b.clock.current().compareTo(NatClock.ts(1)) >= 0, "the clock is past the read");
+            assertFalse(b.sequencer.canRead(NatClock.ts(1)), "but the batch is in flight");
+            assertTrue(b.sequencer.canRead(NatClock.ts(0)));
+
+            AtomicReference<Map<Long, Long>> seen = new AtomicReference<>();
+            CompletableFuture<Void> reader = CompletableFuture.runAsync(() -> {
+                try {
+                    b.sequencer.serve(new CommitRequest.KeyRead(Bench.OBJECT, Bench.key(0)), NatClock.ts(1), 10,
+                            TimeUnit.SECONDS);
+                    seen.set(b.visible(0, 0, 1));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            Thread.sleep(50);
+            assertFalse(reader.isDone(), "the read is waiting");
+            b.sequencer.publish();
+            reader.get(10, TimeUnit.SECONDS);
+            assertEquals(Map.of(0L, 1L), seen.get(), "and sees the version once it is applied");
+        }
+    }
+
+    /**
+     * {@code honour_past_hides_write}: a trusted stamp below the clock never puts a version beneath an earlier one,
+     * so an acknowledged write is never hidden.
+     */
+    @Test
+    void aTrustedStampInThePastCannotHideAWrite() throws IOException {
+        try (Bench b = bench()) {
+            b.clock.advance(10);
+            assertEquals(committed(11), b.step(commit(1, 1, 10, 10, false, false, 0)).get(1L));
+            Outcome t = b.step(commit(2, 2, 11, 5, true, false, 0)).get(2L);
+            assertEquals(committed(12), t, "above the clock, not at 5");
+            assertEquals(Map.of(0L, 12L), b.visible(0, 0, 100), "t's write is the one readers see");
+        }
+    }
+
+    /**
+     * {@code clamped_advantage}: for ranking, a trusted stamp counts as {@code max(stamp, now − δ)}, so stamping the
+     * distant past gains at most δ. Unclamped (the model's rank), it beats any commit of the last X.
+     */
+    @Test
+    void aTrustedStampGainsAtMostDeltaOfPrecedence() throws IOException {
+        long delta = 3;
+        for (boolean clamp : new boolean[] {false, true}) {
+            try (Bench b = new Bench(X, W, clamp ? delta : Long.MAX_VALUE)) {
+                b.clock.advance(100);
+                CommitRequest pastStamp = commit(1, 1, 95, 0, true, false, 7);       // claims 0, ranks as 97
+                CommitRequest arrivedAt96 = commit(2, 2, 95, 96, false, false, 7);   // honest, 4 ticks ago
+                CommitRequest arrivedAt98 = commit(3, 3, 95, 98, false, false, 8);   // 2 ticks ago, other key
+                CommitRequest pastStamp2 = commit(4, 4, 95, 0, true, false, 8);
+                Map<Long, Outcome> o = b.step(pastStamp, arrivedAt96, arrivedAt98, pastStamp2);
+                assertEquals(!clamp, o.get(1L).committed(), "clamped, a stamp of 0 does not beat one 4 ticks old");
+                assertEquals(clamp, o.get(2L).committed());
+                assertTrue(o.get(4L).committed(), "within δ, the trusted stamp still wins: its gain is at most δ");
+                assertFalse(o.get(3L).committed());
+            }
+        }
+    }
+
+    /**
+     * {@code starvation} (Liveness.lean): a client retries forever and loses every round, to a rival on the same key
+     * that begins one tick later and lands in the same batch. Documented, not fixed: architecture.md §17 Q14.
+     */
+    @Test
+    void aRetryingClientCanLoseEveryRound() throws IOException {
+        try (Bench b = bench()) {
+            long idem = 1000;
+            for (int round = 0; round < 200; round++) {
+                long c = b.clock.value();
+                CommitRequest loser = commit(0, idem++, c, c, false, false, 5);
+                CommitRequest rival = commit(1, idem++, c + 1, c + 1, false, false, 5);
+                b.clock.advance(1);
+                Map<Long, Outcome> o = b.step(loser, rival);
+                assertTrue(o.get(1L).committed(), "round " + round);
+                assertInstanceOf(Outcome.Conflict.class, o.get(0L), "round " + round);
+            }
+        }
+    }
+
+    @Test
+    void submittedCommitsAreAnsweredAfterTheForce() throws Exception {
+        try (Bench b = bench()) {
+            CompletableFuture<Outcome> f = b.sequencer.submit(commit(1, 1, 0, 0, false, false, 7));
+            assertFalse(f.isDone());
+            assertTrue(b.sequencer.step());
+            assertEquals(committed(1), f.get());
+            assertFalse(b.sequencer.step(), "nothing left");
+            Timestamp before = b.clock.current();
+            assertEquals(Map.of(7L, 1L), b.visible(7, 7, before.wallMicros()));
+        }
+    }
+}

@@ -1,4 +1,4 @@
-package dev.vexelray.knowledge.time;
+package dev.vexelray.knowledge.api;
 
 import org.junit.jupiter.api.Test;
 

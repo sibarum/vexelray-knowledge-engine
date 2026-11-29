@@ -1,6 +1,6 @@
 package dev.vexelray.knowledge.storage.store;
 
-import dev.vexelray.knowledge.time.Timestamp;
+import dev.vexelray.knowledge.api.Timestamp;
 
 import java.util.Arrays;
 import java.util.Comparator;

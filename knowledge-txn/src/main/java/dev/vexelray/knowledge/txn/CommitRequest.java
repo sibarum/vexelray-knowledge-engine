@@ -1,0 +1,63 @@
+package dev.vexelray.knowledge.txn;
+
+import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.storage.log.CommitRecord;
+
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * A commit as the sequencer receives it: the model's {@code Commit} ({@code proofs/KnowledgeProofs/Model.lean}).
+ *
+ * @param txnId          the transaction's id: the rank's last tiebreak
+ * @param idempotencyKey the client's key, or {@code null}
+ * @param snapshot       the snapshot it read at
+ * @param stamp          its proposed commit timestamp: a trusted client's own, otherwise the clock when it arrived
+ * @param trusted        whether the client holds {@code TRUSTED_CLOCK}
+ * @param priority       whether it holds {@code COMMIT_PRIORITY}
+ * @param writes         what it writes
+ * @param guards         keys it does not write but that must not have changed since its snapshot, such as the
+ *                       definitions of the tables it writes; validated like writes
+ * @param reads          what it read, as {@link ReadItem}s: recorded for {@code SERIALIZABLE}, not validated yet
+ */
+public record CommitRequest(long txnId, byte[] idempotencyKey, Timestamp snapshot, Timestamp stamp, boolean trusted,
+                            boolean priority, List<CommitRecord.Write> writes, List<ObjectKey> guards,
+                            List<ReadItem> reads) {
+
+    public CommitRequest {
+        idempotencyKey = idempotencyKey == null ? null : idempotencyKey.clone();
+        writes = List.copyOf(writes);
+        guards = List.copyOf(guards);
+        reads = List.copyOf(reads);
+    }
+
+    /** A key of a table or index. */
+    public record ObjectKey(int objectId, byte[] key) {
+
+        public ObjectKey {
+            key = key.clone();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof ObjectKey k && objectId == k.objectId && Arrays.equals(key, k.key);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * objectId + Arrays.hashCode(key);
+        }
+    }
+
+    /** What a read covered: one key, or every key of an object in {@code [from, to)}. */
+    public sealed interface ReadItem {
+    }
+
+    /** A read of one key. */
+    public record KeyRead(int objectId, byte[] key) implements ReadItem {
+    }
+
+    /** A scan of {@code [from, to)}; {@code to == null} for the end of the object. */
+    public record RangeRead(int objectId, byte[] from, byte[] to) implements ReadItem {
+    }
+}

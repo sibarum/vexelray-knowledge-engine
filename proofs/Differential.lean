@@ -1,0 +1,84 @@
+import KnowledgeProofs.Model
+
+/-!
+# The model as an oracle for the Java sequencer
+
+Reads histories of model actions on standard input and prints what `KnowledgeProofs/Model.lean` does with each,
+using the model's own `prepare`, `serve` and `publish`, nothing re-implemented. The Java differential test
+(`knowledge-txn`'s `DifferentialTest`) runs the same histories through the Java sequencer and compares the output
+line for line. Run from `proofs/`:
+
+    lake env lean --run Differential.lean < histories.txt
+
+Input, one action per line (slice 1 plan §8.1a):
+
+    config X W              start a history: a fresh node, deadline X, idempotency window W, reads wait
+    tick d                  physical time advances by d
+    readkey k T             a read of key k at T
+    readrange lo hi T       a read of keys lo..hi at T
+    prepare n               a batch of the n commits on the next n lines:
+    commit id idem snapshot stamp trusted priority k...     trusted and priority are 0 or 1
+    publish                 the log force completes
+    end                     end of the history
+
+Output, one line per action that has one:
+
+    decided id=o ...        each commit's outcome in the order decided: c<ts> committed, x conflict, e expired
+    served k:ts ...         the newest version per key the read saw, by key; or `waiting` if it was not served
+    end clock=<n> log=id@ts,...
+-/
+
+open Knowledge
+
+/-- The words of a line. -/
+def words (l : String) : List String := (l.splitOn " ").filter (· ≠ "")
+
+def showOutcome : Outcome → String
+  | .committed ts => s!"c{ts}"
+  | .conflict => "x"
+  | .expired => "e"
+
+/-- The newest timestamp of each key among `vs`, by key. -/
+def newest (vs : List (ℕ × ℕ)) : List (ℕ × ℕ) :=
+  let keys := ((vs.map Prod.fst).eraseDups).insertionSort (· ≤ ·)
+  keys.map fun k => (k, (vs.filter (·.1 == k)).foldl (fun m p => max m p.2) 0)
+
+def parseCommit (l : String) : Option Commit :=
+  match words l with
+  | "commit" :: id :: idem :: snap :: stamp :: tr :: pr :: keys =>
+    some ⟨id.toNat!, idem.toNat!, snap.toNat!, stamp.toNat!, tr == "1", pr == "1", [], keys.map String.toNat!⟩
+  | _ => none
+
+/-- Runs the lines, from a node in state `s` under `cfg`, appending output lines to `out`. -/
+partial def run (cfg : Config) (s : State) (out : Array String) : List String → Array String
+  | [] => out
+  | l :: rest =>
+    match words l with
+    | ["config", x, w] => run { X := x.toNat!, W := w.toNat! } State.init out rest
+    | ["tick", d] => run cfg (exec cfg (.tick d.toNat!) s) out rest
+    | ["readkey", k, t] => read cfg s out rest (.key k.toNat!) t.toNat!
+    | ["readrange", lo, hi, t] => read cfg s out rest (.range lo.toNat! hi.toNat!) t.toNat!
+    | ["prepare", n] =>
+      let b := (rest.take n.toNat!).filterMap parseCommit
+      let (s', outcomes) := prepare cfg s b
+      let line := " ".intercalate (outcomes.map fun (c, o) => s!"{c.id}={showOutcome o}")
+      run cfg s' (out.push s!"decided {line}") (rest.drop n.toNat!)
+    | ["publish"] => run cfg (publish s) out rest
+    | ["end"] =>
+      let log := ",".intercalate (s.log.map fun e => s!"{e.id}@{e.ts}")
+      run cfg s (out.push s!"end clock={s.clock} log={log}") rest
+    | _ => run cfg s out rest
+where
+  read (cfg : Config) (s : State) (out : Array String) (rest : List String) (r : ReadItem) (t : ℕ) :
+      Array String :=
+    if canRead cfg s t then
+      let seen := " ".intercalate ((newest (visible s.log r t)).map fun (k, ts) => s!"{k}:{ts}")
+      run cfg (serve cfg s r t) (out.push (if seen.isEmpty then "served" else s!"served {seen}")) rest
+    else
+      run cfg s (out.push "waiting") rest
+
+def main : IO Unit := do
+  let input ← (← IO.getStdin).readToEnd
+  let lines := input.splitOn "\n"
+  for l in run { X := 10, W := 600 } State.init #[] lines do
+    IO.println l

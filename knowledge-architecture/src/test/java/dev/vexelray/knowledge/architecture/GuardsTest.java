@@ -8,7 +8,7 @@ import dev.vexelray.knowledge.shard.KnowledgeShard;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.testkit.KnowledgeTestkit;
 import dev.vexelray.knowledge.time.Hlc;
-import dev.vexelray.knowledge.txn.KnowledgeTxn;
+import dev.vexelray.knowledge.txn.Sequencer;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.Charset;
@@ -59,7 +59,7 @@ final class GuardsTest {
             new Module("knowledge-storage", FileIO.class, Set.of("storage", "encoding", "time", "api")),
             new Module("knowledge-index", KnowledgeIndex.class,
                     Set.of("index", "storage", "encoding", "time", "api")),
-            new Module("knowledge-txn", KnowledgeTxn.class,
+            new Module("knowledge-txn", Sequencer.class,
                     Set.of("txn", "index", "storage", "encoding", "time", "api")),
             new Module("knowledge-shard", KnowledgeShard.class,
                     Set.of("shard", "txn", "index", "storage", "encoding", "time", "api")),

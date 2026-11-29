@@ -1,5 +1,7 @@
 package dev.vexelray.knowledge.time;
 
+import dev.vexelray.knowledge.api.Timestamp;
+
 /**
  * An observed timestamp more than {@code max_offset} ahead of the physical clock. The {@link Hlc} refuses it and
  * stays as it was: taking it would put the HLC further ahead of physical time than the configured bound allows.
