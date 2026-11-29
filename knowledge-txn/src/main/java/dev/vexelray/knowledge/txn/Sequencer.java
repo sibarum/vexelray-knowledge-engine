@@ -95,7 +95,8 @@ public final class Sequencer {
     private record Seen(Timestamp time, Outcome outcome) {
     }
 
-    private record InFlight(CommitRequest request, Timestamp ts) {
+    /** A commit stamped and waiting for the force; {@code seen} is its decided idempotency key's row, if any. */
+    private record InFlight(CommitRequest request, Timestamp ts, CommitRecord.Write seen) {
     }
 
     private record Submitted(CommitRequest request, CompletableFuture<Outcome> answer) {
@@ -233,9 +234,16 @@ public final class Sequencer {
                 Outcome o = judge(c, now, accepted);
                 if (idem != null) {
                     seen.put(idem, new Seen(now, o));
-                    unsavedSeen.add(new CommitRecord.Write(SystemObjects.IDEMPOTENCY, c.idempotencyKey(),
-                            seenRow(now, o)));
-                    unsavedSeenAt.add(now);
+                    CommitRecord.Write row = new CommitRecord.Write(SystemObjects.IDEMPOTENCY, c.idempotencyKey(),
+                            seenRow(now, o));
+                    if (o instanceof Outcome.Committed) {
+                        // In the commit's own record, so the commit and its key survive a crash together.
+                        InFlight f = inFlight.getLast();
+                        inFlight.set(inFlight.size() - 1, new InFlight(f.request, f.ts, row));
+                    } else {
+                        unsavedSeen.add(row);
+                        unsavedSeenAt.add(now);
+                    }
                 }
                 decided.add(new Decided(c, o));
             }
@@ -281,7 +289,7 @@ public final class Sequencer {
             ts = Timestamp.max(ts, c.stamp());
         }
         clock.raise(ts);
-        inFlight.add(new InFlight(c, ts));
+        inFlight.add(new InFlight(c, ts, null));
         for (CommitRecord.Write w : c.writes()) {
             CommitRequest.ObjectKey k = new CommitRequest.ObjectKey(w.objectId(), w.key());
             accepted.put(k, ts);
@@ -373,7 +381,12 @@ public final class Sequencer {
         }
         List<CommitRecord> records = new ArrayList<>();
         for (InFlight f : batch) {
-            records.add(new CommitRecord(f.request.txnId(), f.ts, f.request.idempotencyKey(), f.request.writes()));
+            List<CommitRecord.Write> writes = f.request.writes();
+            if (f.seen != null) {
+                writes = new ArrayList<>(writes);
+                writes.add(f.seen);
+            }
+            records.add(new CommitRecord(f.request.txnId(), f.ts, f.request.idempotencyKey(), writes));
         }
         // Decided keys, written at the time they were decided. They are the engine's own rows, never read at a
         // snapshot, so their versions need not sit above the clock.

@@ -5,13 +5,17 @@ Native-image first, no reflection. Graph structure and vectors are indexes over 
 built from it change in one atomic commit. Built as a network of portable daemons on `vexelray-runtime`.
 
 - [docs/architecture.md](docs/architecture.md): the design and the decision record.
-- [docs/plans/slice-1-single-node-core.md](docs/plans/slice-1-single-node-core.md): the first slice, ready to start.
+- [docs/plans/slice-1-single-node-core.md](docs/plans/slice-1-single-node-core.md): the first slice, done.
 - [proofs/](proofs/README.md): Lean proofs of the commit protocol and clock bounds, and an executable model of it.
 
 ## Status
 
-Slice 1 (the single-node core: storage, MVCC, transactions, secondary indexes) is under way. S0, the skeleton, is
-done: every module of the slice exists (empty for now), with the architecture guards and a native build.
+Slice 1, the single-node core, is done: typed tables in an MVCC row store with a write-ahead log, flush and
+compaction with GC; hybrid-timestamp transactions with the full conflict model (ranking, the deadline, idempotency,
+trusted timestamps, the timestamp cache); secondary indexes and unique constraints; a programmatic Java API. The
+sequencer is checked line for line against the Lean model, and crash, anomaly and kill tests cover the rest, also as
+a native binary. See the [slice plan](docs/plans/slice-1-single-node-core.md) for what was built and what was left.
+Slice 2, the typed object model and queries, is next.
 
 ## Build
 
@@ -20,4 +24,5 @@ JDK 25 (GraalVM for `-Pnative`) and Maven 3.9.
 ```
 mvn verify              # every module's tests and the architecture guards
 mvn -Pnative verify     # also builds knowledge-acceptance as a native binary and runs it
+mvn verify -pl knowledge-txn -Dtest=DifferentialTest "-Dknowledge.lean=<absolute path to proofs/>"   # against the Lean model
 ```

@@ -32,6 +32,11 @@ public record ShardSettings(PhysicalClock clock, StoreConfig store, SequencerCon
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId, waitMillis);
     }
 
+    /** The same with retention R, in microseconds. */
+    public ShardSettings withRetention(long retentionMicros) {
+        return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId, waitMillis);
+    }
+
     public ShardSettings with(SequencerConfig sequencer) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId, waitMillis);
     }

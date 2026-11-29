@@ -50,18 +50,113 @@ public final class Workload {
     private Workload() {
     }
 
+    /**
+     * {@code knowledge-workload <dir>}: the whole run. {@code knowledge-workload write <dir>}: commit batches until
+     * killed, printing {@code acked <n>} after each. {@code knowledge-workload verify <dir>}: check what a killed writer
+     * left, printing {@code ok <rows>}.
+     */
     public static void main(String[] args) {
-        if (args.length != 1) {
-            System.err.println("usage: knowledge-workload <directory>");
-            System.exit(2);
-        }
         try {
-            int read = run(Path.of(args[0]));
-            System.out.println("ok " + read);
+            if (args.length == 1) {
+                System.out.println("ok " + run(Path.of(args[0])));
+            } else if (args.length == 2 && args[0].equals("write")) {
+                write(Path.of(args[1]));
+            } else if (args.length == 2 && args[0].equals("verify")) {
+                System.out.println("ok " + verify(Path.of(args[1])));
+            } else {
+                System.err.println("usage: knowledge-workload [write | verify] <directory>");
+                System.exit(2);
+            }
         } catch (IOException | RuntimeException e) {
             System.out.println("failed: " + e);
             System.exit(1);
         }
+    }
+
+    // ---- the kill test's halves (slice 1 plan §8.4) ----
+
+    /** Rows numbered 0, 1, 2, ..., each number unique. */
+    static final TableDef SEQ = TableDef.builder("seq")
+            .column("n", ColumnType.INT8).notNull()
+            .uniqueIndex("seq_n", "n")
+            .build();
+
+    /** Rows per commit. */
+    static final int BATCH = 5;
+
+    /**
+     * Commits batches of {@link #BATCH} rows numbered on from what is there, forever, printing {@code acked <n>} once
+     * the commit holding row {@code n} is durable. Killing it at any moment must leave every acknowledged row, and no
+     * part of a commit.
+     */
+    static void write(Path dir) throws IOException {
+        try (ShardEngine engine = ShardEngine.open(dir, SETTINGS, new LocalDriver())) {
+            if (engine.table("seq").isEmpty()) {
+                check(engine.ddl(Ddl.createTable(SEQ)));
+            }
+            long next = count(engine);
+            while (true) {
+                try (Txn t = engine.begin(TxnOptions.snapshot())) {
+                    for (int k = 0; k < BATCH; k++) {
+                        t.insert("seq", Row.of(next + k));
+                    }
+                    check(t.commit(CommitOptions.none()));
+                }
+                next += BATCH;
+                System.out.println("acked " + (next - 1));
+                System.out.flush();
+            }
+        }
+    }
+
+    /**
+     * What a killed writer left: the rows are numbered exactly 0 to k − 1, k a whole number of batches, and the unique
+     * index holds each once. Answers k, which the caller checks covers every acknowledged row.
+     */
+    static long verify(Path dir) throws IOException {
+        try (ShardEngine engine = ShardEngine.open(dir, SETTINGS, new LocalDriver())) {
+            if (engine.table("seq").isEmpty()) {
+                return 0;
+            }
+            java.util.TreeSet<Long> seen = new java.util.TreeSet<>();
+            try (Txn t = engine.begin(TxnOptions.snapshot()); RowCursor c = t.scan("seq")) {
+                while (c.next()) {
+                    if (!seen.add((Long) c.row().get(0))) {
+                        throw new IllegalStateException("row " + c.row() + " twice");
+                    }
+                }
+            }
+            long k = seen.size();
+            if (k % BATCH != 0 || (k > 0 && (seen.first() != 0 || seen.last() != k - 1))) {
+                throw new IllegalStateException("not a prefix of whole commits: " + k + " rows from " + seen.first()
+                        + " to " + seen.last());
+            }
+            long indexed = 0;
+            try (Txn t = engine.begin(TxnOptions.snapshot());
+                 RowCursor c = t.scanIndex("seq_n", KeyRange.all())) {
+                long expect = 0;
+                while (c.next()) {
+                    if ((Long) c.row().get(0) != expect++) {
+                        throw new IllegalStateException("the index is out of order at " + c.row());
+                    }
+                    indexed++;
+                }
+            }
+            if (indexed != k) {
+                throw new IllegalStateException("the index holds " + indexed + " of " + k + " rows");
+            }
+            return k;
+        }
+    }
+
+    private static long count(ShardEngine engine) {
+        long n = 0;
+        try (Txn t = engine.begin(TxnOptions.snapshot()); RowCursor c = t.scan("seq")) {
+            while (c.next()) {
+                n++;
+            }
+        }
+        return n;
     }
 
     /** Runs the workload in {@code dir} and answers how many rows it read back intact after the restart. */

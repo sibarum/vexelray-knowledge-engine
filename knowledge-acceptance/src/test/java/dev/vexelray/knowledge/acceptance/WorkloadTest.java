@@ -30,6 +30,14 @@ final class WorkloadTest {
                 dir.resolve("run").toString()));
     }
 
+    /** The kill test (slice 1 plan §8.4) on the JVM program. */
+    @Test
+    void theWorkloadSurvivesBeingKilled() throws Exception {
+        Path java = Path.of(System.getProperty("java.home"), "bin", "java");
+        Kill.killAndVerify(List.of(java.toString(), "-cp", System.getProperty("java.class.path"),
+                Workload.class.getName()), dir.resolve("kill"), 3, 200);
+    }
+
     /** Runs {@code command}, which must print {@code ok <records>} and exit 0 within a minute. */
     static void runs(List<String> command) throws Exception {
         Process p = new ProcessBuilder(command).redirectErrorStream(true).start();

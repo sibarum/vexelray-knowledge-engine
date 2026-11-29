@@ -18,14 +18,24 @@ final class WorkloadNativeTest {
     @TempDir
     Path dir;
 
-    @Test
-    void theWorkloadRunsAsANativeBinary() throws Exception {
+    static Path binary() {
         String binary = System.getProperty("native.binary");
         Path path = Path.of(binary);
         if (!Files.exists(path)) {
             path = Path.of(binary + ".exe");
         }
         assertTrue(Files.exists(path), "no native image at " + binary);
-        WorkloadTest.runs(List.of(path.toString(), dir.resolve("run").toString()));
+        return path;
+    }
+
+    @Test
+    void theWorkloadRunsAsANativeBinary() throws Exception {
+        WorkloadTest.runs(List.of(binary().toString(), dir.resolve("run").toString()));
+    }
+
+    /** Slice 1 plan §1.3: the native binary survives being killed mid-workload and verifies on restart. */
+    @Test
+    void theNativeBinarySurvivesBeingKilled() throws Exception {
+        Kill.killAndVerify(List.of(binary().toString()), dir.resolve("kill"), 3, 300);
     }
 }

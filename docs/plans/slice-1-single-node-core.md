@@ -1,6 +1,6 @@
 # Slice 1: the single-node core
 
-Status: **in progress**: S0 to S6 done (2026-11-28). Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
+Status: **done** (2026-11-28): S0 to S7, and §1 holds in full. What was left for later is in §13. Planned 2026-11-17. This is the first slice of [architecture.md](../architecture.md), turned into
 work: what is built, the decisions taken for it, the order to build it in, and how each step is shown to be done.
 
 The slice is the engine's foundation: typed tables in an MVCC row store with a write-ahead log, hybrid-timestamp
@@ -372,3 +372,23 @@ S1 and S2 are independent and can run in parallel. S3 needs S1; S4 needs S3; S5 
 Slice 2 is the typed object model and queries over this core (architecture.md M3) with foreign keys, check constraints and online index builds.
 In parallel, as soon as `vexelray-runtime` reaches R3, a small step moves `ShardEngine`'s stepped objects onto
 daemons in a `knowledge-shard-runtime` module, which is where the runtime's R6 starts.
+
+---
+
+## 13. Left for later
+
+Found or decided while building the slice, and not done in it:
+
+- **A dropped table's data** (rows and index entries) stays in the store; compaction does not yet know which objects
+  are dropped.
+- **Idempotency keys past the window** are no longer answered from, but are not deleted: the in-memory map and
+  `$idempotency` grow until a cleanup writes their tombstones.
+- **The crash suite does not crash DDL**: the table is created before the crashes begin. Schema changes are commits
+  like any other, but are not exercised under crashes.
+- **The last log segment's blind spot** (S3): a record damaged *after* it was forced, in the last segment only, reads
+  as a torn tail and is dropped with what follows. Sealed segments are checked whole.
+- **`FaultyFileIO` keeps unsynced directory changes in order** (S4), so a sync that is redundant under that model,
+  such as the one after a flushed segment is written, is not shown necessary by the suite.
+- **The differential tests are opt-in** (`-Dknowledge.lean`): the Maven build has no Lean toolchain, and CI checks
+  only that the oracle compiles. A CI job with both toolchains would run them on every change.
+- **Per-client starvation** remains documented, not fixed (§4, architecture.md §17 Q14).
