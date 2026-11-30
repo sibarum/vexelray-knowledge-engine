@@ -1,6 +1,6 @@
 # Slice 3: the graph
 
-Status: **in progress**: G1 to G3 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
+Status: **in progress**: G1 to G4 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
 [slice 2](slice-2-objects-and-queries.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -280,6 +280,29 @@ As built in G3:
   by `query.maxRows`.
 - **Distinct:** keys hashed as join keys are (slice 2 T9), first occurrence kept.
 - Audit records count each operator's rows and the adjacency reads.
+
+As built in G4 (§7.5, §7.6):
+
+- **A hop is a list of legs**, one per label per direction it is followed in: the out-legs in label order, then the
+  in-legs. Each leg names its table, the column at the node's end and at the far end (none for a reference's own row),
+  the far table, and its adjacency path, chosen by the same `Planner.Chooser` as a scan's path, so the fuzzer forces
+  every alternative. `QueryReads` needed nothing new: `scanIndex` reads a reverse index, `under` a subtree.
+- **Costs are constants** until there are degree statistics: a reference's column 1, a co-located subtree 10, a
+  reverse index 20; the cheapest is the subtree, so a co-located edge's out-edges are read as a range by default.
+- **A self-loop counts once going both ways**: the in-leg of a label the hop also follows out skips the edges whose far
+  end is the node itself. For a reference followed in, the referring row is the far node, so the same rule skips the
+  node's own row when it refers to itself.
+- **The analyser refuses**: no such graph or label; a source that is not an entity, or whose table is not a node of the
+  graph; a label that does not lead from the source's type in the direction asked; labels reaching several node types;
+  an edge binding over a reference or over edges of two tables; a name bound twice.
+- **The audit record gains `adjacencyReads`**, one per node, label and direction read; a reverse index used for
+  adjacency is listed among the record's indexes once.
+- **`Distinct`** keeps the first row per key tuple, keys hashed as join keys, nulls equal; it holds at most
+  `query.maxRows` keys, `QueryTooLarge` past it. The fuzzer projects a distinct's rows to its keys, since which row is
+  first depends on the plan.
+- The hop fuzzer (`GraphFuzzTest`) is G4's part of §8.4: two node types (one hierarchical), edge tables co-located and
+  not, two references, self-loops and cycles; chains of one or two hops. Planting a self-loop counted twice, or in-legs
+  reading the wrong end, fails it.
 
 ### 7.7 The typed API (`knowledge-api`, `knowledge-processor`)
 

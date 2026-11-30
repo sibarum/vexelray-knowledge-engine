@@ -59,7 +59,7 @@ final class QueryTxn implements Txn {
         Physical plan = Planner.plan(query, reads.schema(), reads::indexes, chooser);
         Executor.Output out = Executor.run(plan, reads, Executor.MAX_ROWS);
         AuditRecord audit = new AuditRecord(IrText.print(query), reads.at(), Planner.explain(plan), out.indexes(),
-                out.operators(), out.rows().size(), System.nanoTime() - start);
+                out.operators(), out.rows().size(), System.nanoTime() - start, out.adjacencyReads());
         if (sink != null) {
             sink.record(audit);
         }

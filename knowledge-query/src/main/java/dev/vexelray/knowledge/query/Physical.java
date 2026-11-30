@@ -39,6 +39,25 @@ public sealed interface Physical {
     record IndexScan(String index, KeyRange range) implements Path {
     }
 
+    /**
+     * How a hop reads one label's edges at a node, in one direction (slice 3 plan §7.5): an adjacency path. Offered to
+     * the {@link Planner.Chooser} like a scan's paths, so each alternative can be forced.
+     */
+    sealed interface Adjacency extends Path {
+    }
+
+    /** Out along a reference: the node's own column, the far node looked up by ID. */
+    record ByColumn(String column) implements Adjacency {
+    }
+
+    /** The rows of the edge (or referring) table whose {@code index}, a reverse index, equals the node's ID. */
+    record ByReverseIndex(String index) implements Adjacency {
+    }
+
+    /** A co-located edge table's rows under the node: its out-edges, one range. */
+    record BySubtree() implements Adjacency {
+    }
+
     /** A way the planner could read a table, and its estimated cost. */
     record Candidate(Path path, long cost) {
     }
@@ -122,6 +141,44 @@ public sealed interface Physical {
      */
     record Group(Physical input, List<Rel.Named> keys, List<Compiled> keyCompiled, List<Rel.Agg> aggregates,
                  List<Compiled> args, String as, Map<String, Shape> scope) implements Physical {
+    }
+
+    /**
+     * One label of a hop in one direction.
+     *
+     * @param label      the label's name in the graph
+     * @param out        whether it is followed from source to target
+     * @param table      the edge table, or the table holding the reference
+     * @param reference  whether the label is a reference column, not an edge table
+     * @param near       the column naming the node the hop starts from: for a reference followed out, none
+     *                   ({@code null}), the node itself holding it
+     * @param far        the column naming the far node: for a reference followed in, none ({@code null}), the referring
+     *                   row being the far node
+     * @param farTable   the far node's table
+     * @param skipLoops  whether to skip an edge whose other end is the node too: the in-leg of a label that a
+     *                   {@code BOTH} hop also follows out, so a self-loop counts once
+     * @param path       how its edges are read
+     * @param candidates every path it could have read by; {@code path} is one of them
+     */
+    record Leg(String label, boolean out, Catalog.Table table, boolean reference, String near, String far,
+               Catalog.Table farTable, boolean skipLoops, Adjacency path, long cost, List<Candidate> candidates) {
+    }
+
+    /**
+     * One hop (slice 3 plan §7.6): per input row, each leg's edges at its {@code source} node, in leg order, the far
+     * node looked up once per ID per query and bound as {@code nodeAs}, the edge's row as {@code edgeAs} if bound. A
+     * left hop keeps a row with no edge, binding nulls.
+     */
+    record Expand(Physical input, String source, String graph, List<Leg> legs, String edgeAs, String nodeAs,
+                  Rel.JoinKind kind, Map<String, Shape> scope) implements Physical {
+    }
+
+    /** The first row of each distinct key tuple of {@code input}, in input order; nulls equal, as a grouping has them. */
+    record Distinct(Physical input, List<Expr> keys, List<Compiled> compiled) implements Physical {
+        @Override
+        public Map<String, Shape> scope() {
+            return input.scope();
+        }
     }
 
     /**

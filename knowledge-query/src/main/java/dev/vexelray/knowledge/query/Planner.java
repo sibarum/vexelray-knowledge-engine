@@ -2,6 +2,7 @@ package dev.vexelray.knowledge.query;
 
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.KeyRange;
@@ -35,8 +36,12 @@ import java.util.function.Function;
  *
  * <p>Joins keep the order written. An equi-join is a hash join, building the side estimated smaller (the right side
  * of a left join); a {@code Follow} looks each reference up by ID; {@code With} and {@code Without} look the
- * extension up by the base's key. A filter over a join, follow or extension pushes each conjunct naming only the
+ * extension up by the base's key. A filter over a join, follow, extension or hop pushes each conjunct naming only the
  * left (or, for an inner join, only the right) side's sources into that side.
+ *
+ * <p>A hop (slice 3 plan §7.5) resolves its graph and labels at the snapshot and gives each label, in each direction,
+ * an adjacency path: a reference's own column going out, a reverse index going in or along an edge table, or, for a
+ * co-located edge table's out-edges, the range under the node. Where there are two, the chooser picks, as for scans.
  */
 public final class Planner {
 
@@ -109,9 +114,9 @@ public final class Planner {
                     extension(build(input), source, extension, null, false);
             case Rel.GroupBy(Rel input, List<Rel.Named> keys, List<Rel.Agg> aggregates, String as) ->
                     group(build(input), keys, aggregates, as);
-            case Rel.Expand x -> throw new EngineException("traversals are not planned yet (slice 3, G4)");
-            case Rel.Reach x -> throw new EngineException("traversals are not planned yet (slice 3, G5)");
-            case Rel.Distinct x -> throw new EngineException("distinct is not planned yet (slice 3, G4)");
+            case Rel.Expand x -> expand(build(x.input()), x);
+            case Rel.Reach x -> throw new EngineException("reach is not planned yet (slice 3, G5)");
+            case Rel.Distinct x -> distinct(build(x.input()), x.keys());
         };
     }
 
@@ -204,7 +209,133 @@ public final class Planner {
             case Physical.Fetch x -> estimate(x.input());
             case Physical.Follow x -> estimate(x.input());
             case Physical.Extension x -> estimate(x.input());
+            case Physical.Expand x -> estimate(x.input()) > Long.MAX_VALUE / 4 ? Long.MAX_VALUE : estimate(x.input()) * 4;
+            case Physical.Distinct x -> estimate(x.input());
         };
+    }
+
+    // ---- traversals ----
+
+    /** What reading one node's out-edges as one range under it costs, for a co-located edge table. */
+    static final long BY_SUBTREE = 10;
+    /** What reading one node's edges through a reverse index costs: the index range, then each row by ID. */
+    static final long BY_REVERSE_INDEX = 20;
+
+    /** The table a reference column of {@code t} names. */
+    private Catalog.Table target(Catalog.Table t, String column) {
+        RefDef r = t.def().references().stream().filter(x -> x.column().equals(column)).findFirst()
+                .orElseThrow(() -> new EngineException(t.def().name() + "." + column + " is not a reference"));
+        return schema.table(r.target()).orElseThrow(() -> new EngineException("no table " + r.target()));
+    }
+
+    /**
+     * Analyses a hop (slice 3 plan §7.5): the graph and its labels at the snapshot; the source must be an entity of a
+     * node type of the graph, every label must lead from it in the direction asked, and all of them to one node type
+     * (§4). Each label in each direction gets an adjacency path.
+     */
+    private Physical expand(Physical input, Rel.Expand x) {
+        Shape s = input.scope().get(x.source());
+        if (s == null || !s.entity()) {
+            throw new EngineException("a hop from " + x.source() + ", which is not an entity source here");
+        }
+        GraphDef g = schema.graph(x.graph()).orElseThrow(() -> new EngineException("no graph " + x.graph()));
+        String node = s.table().def().name();
+        if (!g.nodes().contains(node)) {
+            throw new EngineException(node + " is not a node of graph " + g.name());
+        }
+        List<Physical.Leg> outs = new ArrayList<>();
+        List<Physical.Leg> ins = new ArrayList<>();
+        java.util.Set<String> farTables = new java.util.TreeSet<>();
+        java.util.Set<String> edgeTables = new java.util.TreeSet<>();
+        boolean anyReference = false;
+        String dir = x.direction().name().toLowerCase(java.util.Locale.ROOT);
+        for (String name : x.labels()) {
+            GraphDef.Label l = g.label(name).orElseThrow(() -> new EngineException("graph " + g.name()
+                    + " has no label " + name));
+            Catalog.Table t = schema.table(l.table()).orElseThrow(() -> new EngineException("no table " + l.table()));
+            String nearOut;
+            String farOut;
+            Catalog.Table from;
+            Catalog.Table to;
+            if (l.isReference()) {
+                anyReference = true;
+                nearOut = null;
+                farOut = l.column();
+                from = t;
+                to = target(t, l.column());
+            } else {
+                if (!t.def().isEdge()) {
+                    throw new EngineException("label " + name + ": " + t.def().name() + " is not an edge table");
+                }
+                edgeTables.add(t.def().name());
+                nearOut = t.def().edge().source();
+                farOut = t.def().edge().target();
+                from = target(t, nearOut);
+                to = target(t, farOut);
+            }
+            boolean out = x.direction() != Rel.Direction.IN && from.def().name().equals(node);
+            boolean in = x.direction() != Rel.Direction.OUT && to.def().name().equals(node);
+            if (!out && !in) {
+                throw new EngineException("label " + name + " does not lead from " + node + " going " + dir);
+            }
+            if (out) {
+                outs.add(leg(name, true, t, l.isReference(), nearOut, farOut, to, false));
+                farTables.add(to.def().name());
+            }
+            if (in) {
+                // A reference followed in: the referring rows, found by its reverse index, are the far nodes.
+                ins.add(leg(name, false, t, l.isReference(), l.isReference() ? l.column() : farOut,
+                        l.isReference() ? null : nearOut, from, out));
+                farTables.add(from.def().name());
+            }
+        }
+        if (farTables.size() != 1) {
+            throw new EngineException("a hop from " + node + " along " + x.labels() + " going " + dir
+                    + " reaches several node types, " + farTables + ": one step leads to one type");
+        }
+        Map<String, Shape> bound = new java.util.LinkedHashMap<>();
+        if (x.edgeAs() != null) {
+            if (anyReference || edgeTables.size() != 1) {
+                throw new EngineException("a hop binds its edge as " + x.edgeAs() + " only along edges of one table, "
+                        + "not " + x.labels());
+            }
+            bound.put(x.edgeAs(), Shape.of(schema.table(edgeTables.iterator().next()).orElseThrow()));
+        }
+        List<Physical.Leg> legs = new ArrayList<>(outs);
+        legs.addAll(ins);
+        bound.put(x.nodeAs(), Shape.of(legs.getFirst().farTable()));
+        return new Physical.Expand(input, x.source(), g.name(), legs, x.edgeAs(), x.nodeAs(), x.kind(),
+                merge(input.scope(), bound));
+    }
+
+    /** One leg, its adjacency path chosen among those that can read it. */
+    private Physical.Leg leg(String label, boolean out, Catalog.Table t, boolean reference, String near, String far,
+                             Catalog.Table farTable, boolean skipLoops) {
+        List<Physical.Candidate> candidates = new ArrayList<>();
+        if (reference && out) {
+            candidates.add(new Physical.Candidate(new Physical.ByColumn(far), BY_ID));
+        } else {
+            if (out && t.def().coLocated()) {
+                candidates.add(new Physical.Candidate(new Physical.BySubtree(), BY_SUBTREE));
+            }
+            candidates.add(new Physical.Candidate(new Physical.ByReverseIndex(t.def().name() + "__" + near),
+                    BY_REVERSE_INDEX));
+        }
+        int k = chooser.choose(candidates);
+        if (k < 0 || k >= candidates.size()) {
+            k = candidates.size() - 1;
+        }
+        Physical.Candidate chosen = candidates.get(k);
+        return new Physical.Leg(label, out, t, reference, near, far, farTable, skipLoops,
+                (Physical.Adjacency) chosen.path(), chosen.cost(), candidates);
+    }
+
+    private Physical distinct(Physical input, List<Expr> keys) {
+        List<Compiled> compiled = new ArrayList<>();
+        for (Expr k : keys) {
+            compiled.add(compile(k, input.scope()));
+        }
+        return new Physical.Distinct(input, keys, compiled);
     }
 
     private Physical follow(Physical input, String source, String column, String as, Rel.JoinKind kind) {
@@ -319,6 +450,7 @@ public final class Planner {
             case Physical.HashJoin j -> j.left();
             case Physical.Follow x -> x.input();
             case Physical.Extension x -> x.input();
+            case Physical.Expand x -> x.input();
             default -> null;
         };
         if (left == null) {
@@ -351,6 +483,12 @@ public final class Planner {
                     merge(newLeft.scope(), Map.of(x.as(), x.scope().get(x.as()))));
             case Physical.Extension x -> new Physical.Extension(newLeft, x.source(), x.extension(), x.as(), x.with(),
                     x.with() ? merge(newLeft.scope(), Map.of(x.as(), x.scope().get(x.as()))) : newLeft.scope());
+            case Physical.Expand x -> {
+                Map<String, Shape> bound = new java.util.LinkedHashMap<>(x.scope());
+                bound.keySet().removeAll(x.input().scope().keySet());
+                yield new Physical.Expand(newLeft, x.source(), x.graph(), x.legs(), x.edgeAs(), x.nodeAs(), x.kind(),
+                        merge(newLeft.scope(), bound));
+            }
             default -> throw new IllegalStateException();
         };
         Expr above = and(stay);
@@ -480,6 +618,8 @@ public final class Planner {
             case Physical.Follow x -> checkFetches(x.input(), top);
             case Physical.Extension x -> checkFetches(x.input(), top);
             case Physical.Group g -> checkFetches(g.input(), top);
+            case Physical.Expand x -> checkFetches(x.input(), top);
+            case Physical.Distinct x -> checkFetches(x.input(), top);
             case Physical.Access a -> {
             }
         }
@@ -755,6 +895,26 @@ public final class Planner {
                 }
                 yield new Plan("fetch", d.toString(), 0, List.of(explain(f.input())));
             }
+            case Physical.Expand x -> {
+                StringBuilder d = new StringBuilder(x.source()).append(' ').append(x.graph());
+                long cost = 0;
+                for (int i = 0; i < x.legs().size(); i++) {
+                    Physical.Leg l = x.legs().get(i);
+                    d.append(i == 0 ? " " : ", ").append(l.label()).append(l.out() ? " out by " : " in by ")
+                            .append(describe(l.path(), l.table()));
+                    cost += l.cost();
+                }
+                d.append(" as ").append(x.edgeAs() == null ? "" : x.edgeAs() + " ").append(x.nodeAs()).append(' ')
+                        .append(x.kind().name().toLowerCase(java.util.Locale.ROOT));
+                yield new Plan("expand", d.toString(), cost, List.of(explain(x.input())));
+            }
+            case Physical.Distinct x -> {
+                StringBuilder d = new StringBuilder();
+                for (Expr k : x.keys()) {
+                    d.append(d.isEmpty() ? "" : " ").append(IrText.print(k));
+                }
+                yield new Plan("distinct", d.toString(), 0, List.of(explain(x.input())));
+            }
         };
     }
 
@@ -764,6 +924,16 @@ public final class Planner {
             case Physical.IdLookup(Id id) -> "id " + id;
             case Physical.UnderScan(Id ancestor) -> "under " + ancestor;
             case Physical.IndexScan(String index, KeyRange range) -> "index " + index + " " + describe(range, index, a);
+            case Physical.Adjacency x -> describe(x, a.table());
+        };
+    }
+
+    /** An adjacency path, as {@code EXPLAIN} names it. */
+    private static String describe(Physical.Adjacency path, Catalog.Table table) {
+        return switch (path) {
+            case Physical.ByColumn(String column) -> "column " + table.def().name() + "." + column;
+            case Physical.ByReverseIndex(String index) -> "index " + index;
+            case Physical.BySubtree x -> "subtree of " + table.def().name();
         };
     }
 

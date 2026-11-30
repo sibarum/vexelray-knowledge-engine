@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.exec;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.KeyRange;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.query.AuditRecord;
 import dev.vexelray.knowledge.api.query.QueryResult;
@@ -41,6 +42,9 @@ import java.util.function.Function;
  * groups at most {@code maxRows}. A fetch loads the entities its paths reach from the final rows, a level at a time,
  * after the main result. Each operator counts its rows and time, for the audit record.
  *
+ * <p>A hop reads each leg's adjacency path per input row and looks each far node up once per query; a distinct holds
+ * at most {@code maxRows} keys. The audit record counts the adjacency reads.
+ *
  * <p>A row is each source's row by name; a source a left join or follow found nothing for is bound to {@code null},
  * and reads as all nulls.
  */
@@ -64,7 +68,7 @@ public final class Executor {
      */
     public record Output(List<Map<String, Bound>> rows, Map<String, Shape> scope, Map<Id, Row> fetched,
                          Map<Id, Catalog.Table> fetchedTables, List<AuditRecord.OperatorStats> operators,
-                         List<String> indexes) {
+                         List<String> indexes, long adjacencyReads) {
     }
 
     private final QueryReads reads;
@@ -72,6 +76,7 @@ public final class Executor {
     private final List<String> names = new ArrayList<>();
     private final List<long[]> stats = new ArrayList<>();
     private final List<String> indexes = new ArrayList<>();
+    private long adjacencyReads;
 
     private Executor(QueryReads reads, long maxRows) {
         this.reads = reads;
@@ -92,7 +97,7 @@ public final class Executor {
         for (int i = 0; i < x.names.size(); i++) {
             ops.add(new AuditRecord.OperatorStats(x.names.get(i), x.stats.get(i)[0], x.stats.get(i)[1]));
         }
-        return new Output(rows, plan.scope(), fetched, tables, ops, x.indexes);
+        return new Output(rows, plan.scope(), fetched, tables, ops, x.indexes, x.adjacencyReads);
     }
 
     /**
@@ -159,6 +164,8 @@ public final class Executor {
             case Physical.Follow f -> follow(f);
             case Physical.Extension x -> extension(x);
             case Physical.Group g -> group(g);
+            case Physical.Expand x -> expand(x);
+            case Physical.Distinct x -> distinct(x);
         };
         return counted(it, stats.get(at));
     }
@@ -175,6 +182,8 @@ public final class Executor {
             case Physical.Follow f -> "follow " + f.source() + "." + f.column();
             case Physical.Extension x -> (x.with() ? "with " : "without ") + x.extension().def().name();
             case Physical.Group g -> "group as " + g.as();
+            case Physical.Expand x -> "expand " + x.source() + " " + x.graph() + " as " + x.nodeAs();
+            case Physical.Distinct x -> "distinct";
         };
     }
 
@@ -224,6 +233,7 @@ public final class Executor {
                 indexes.add(index);
                 yield reads.scanIndex(a.table(), index, range);
             }
+            case Physical.Adjacency x -> throw new IllegalStateException("an adjacency path on a scan");
         };
         Iterator<Map<String, Bound>> bound = map(rows.iterator(),
                 e -> row(a.as(), new Bound(e.getKey(), shape, e.getValue())));
@@ -450,6 +460,102 @@ public final class Executor {
         });
     }
 
+    // ---- traversals ----
+
+    /**
+     * A hop (slice 3 plan §7.6): per input row, each leg's edges at the source node, in leg order. The far node is
+     * looked up once per ID per query; an in-leg that a {@code BOTH} hop also follows out skips the edges whose far end
+     * is the node itself, so a self-loop counts once.
+     */
+    private Iterator<Map<String, Bound>> expand(Physical.Expand x) {
+        Shape nodeShape = x.scope().get(x.nodeAs());
+        Shape edgeShape = x.edgeAs() == null ? null : x.scope().get(x.edgeAs());
+        Map<Id, Row> far = new HashMap<>();
+        return flatMap(open(x.input()), r -> {
+            Bound b = r.get(x.source());
+            List<Map<String, Bound>> out = new ArrayList<>();
+            for (Physical.Leg l : b == null ? List.<Physical.Leg>of() : x.legs()) {
+                adjacencyReads++;
+                if (l.path() instanceof Physical.ByColumn(String column)) {
+                    Row target = b.get(column) instanceof Id id ? lookup(far, l.farTable(), id) : null;
+                    if (target != null) {
+                        out.add(hop(r, x, null, edgeShape, new Bound((Id) b.get(column), nodeShape, target)));
+                    }
+                    continue;
+                }
+                List<Map.Entry<Id, Row>> edges = switch (l.path()) {
+                    case Physical.BySubtree s -> reads.under(l.table(), b.id());
+                    case Physical.ByReverseIndex(String index) -> {
+                        if (!indexes.contains(index)) {
+                            indexes.add(index);
+                        }
+                        yield reads.scanIndex(l.table(), index, KeyRange.equal(b.id()));
+                    }
+                    case Physical.ByColumn c -> throw new IllegalStateException();
+                };
+                int farColumn = l.far() == null ? -1 : l.table().def().columnIndex(l.far());
+                for (Map.Entry<Id, Row> e : edges) {
+                    Id farId = farColumn < 0 ? e.getKey() : (Id) e.getValue().get(farColumn);
+                    if (farId == null || l.skipLoops() && farId.equals(b.id())) {
+                        continue;
+                    }
+                    Row target = farColumn < 0 ? e.getValue() : lookup(far, l.farTable(), farId);
+                    if (target != null) {
+                        Bound edge = edgeShape == null || l.reference() ? null
+                                : new Bound(e.getKey(), edgeShape, e.getValue());
+                        out.add(hop(r, x, edge, edgeShape, new Bound(farId, nodeShape, target)));
+                    }
+                }
+            }
+            if (out.isEmpty() && x.kind() == Rel.JoinKind.LEFT) {
+                out.add(hop(r, x, null, edgeShape, null));
+            }
+            return out;
+        });
+    }
+
+    private static Map<String, Bound> hop(Map<String, Bound> r, Physical.Expand x, Bound edge, Shape edgeShape,
+                                          Bound node) {
+        Map<String, Bound> m = new LinkedHashMap<>(r);
+        if (edgeShape != null) {
+            m.put(x.edgeAs(), edge);
+        }
+        m.put(x.nodeAs(), node);
+        return m;
+    }
+
+    /** Row {@code id} of {@code t}, read once per query; {@code null} if it is not one of {@code t}'s. */
+    private Row lookup(Map<Id, Row> cache, Catalog.Table t, Id id) {
+        if (id.classifier() != t.id()) {
+            return null;
+        }
+        if (cache.containsKey(id)) {
+            return cache.get(id);
+        }
+        Row row = reads.get(t, id);
+        cache.put(id, row);
+        return row;
+    }
+
+    /** The first row of each distinct key tuple, keys hashed as join keys are, nulls equal; at most maxRows kept. */
+    private Iterator<Map<String, Bound>> distinct(Physical.Distinct x) {
+        java.util.Set<List<Object>> seen = new java.util.HashSet<>();
+        return flatMap(open(x.input()), r -> {
+            Bindings b = bindings(r);
+            List<Object> key = new ArrayList<>(x.compiled().size());
+            for (Compiled c : x.compiled()) {
+                key.add(key(c.type(), c.type(), c.eval(b)));
+            }
+            if (!seen.add(key)) {
+                return List.of();
+            }
+            if (seen.size() > maxRows) {
+                throw new QueryTooLarge("a distinct holds more than " + maxRows + " keys");
+            }
+            return List.of(r);
+        });
+    }
+
     // ---- grouping ----
 
     /** One aggregate's running state. */
@@ -639,6 +745,8 @@ public final class Executor {
             case Physical.Follow x -> fetch(x.input(), rows, fetched, tables);
             case Physical.Extension x -> fetch(x.input(), rows, fetched, tables);
             case Physical.Group g -> fetch(g.input(), rows, fetched, tables);
+            case Physical.Expand x -> fetch(x.input(), rows, fetched, tables);
+            case Physical.Distinct x -> fetch(x.input(), rows, fetched, tables);
             case Physical.Access a -> {
             }
         }

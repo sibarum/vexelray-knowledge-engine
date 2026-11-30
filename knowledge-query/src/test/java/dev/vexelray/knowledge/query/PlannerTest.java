@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.query;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.DeleteRule;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
@@ -44,6 +45,21 @@ final class PlannerTest {
             .column("total", ColumnType.INT8)
             .build();
     static final TableDef FLAG = TableDef.builder("flag").column("why", ColumnType.TEXT).extensionOf("person").build();
+    static final TableDef REPORT = TableDef.builder("report").column("title", ColumnType.TEXT).build();
+    static final TableDef AUTHORED = TableDef.builder("authored")
+            .column("author", ColumnType.ID).notNull().references("person", DeleteRule.CASCADE).parent().source()
+            .column("report", ColumnType.ID).notNull().references("report", DeleteRule.CASCADE).target()
+            .column("year", ColumnType.INT4).build();
+    static final TableDef KNOWS = TableDef.builder("knows")
+            .column("from", ColumnType.ID).notNull().references("person", DeleteRule.CASCADE).source()
+            .column("to", ColumnType.ID).notNull().references("person", DeleteRule.CASCADE).target()
+            .column("since", ColumnType.INT4).build();
+    static final TableDef FOLLOWS = TableDef.builder("follows")
+            .column("a", ColumnType.ID).notNull().references("person", DeleteRule.CASCADE).source()
+            .column("b", ColumnType.ID).notNull().references("person", DeleteRule.CASCADE).target().build();
+    static final GraphDef ORG = new GraphDef("org", List.of("person", "team", "report"), List.of(
+            GraphDef.Label.edge("authored"), GraphDef.Label.edge("knows"), GraphDef.Label.edge("follows"),
+            GraphDef.Label.reference("person", "team")));
 
     static final Catalog.Schema SCHEMA;
 
@@ -51,7 +67,7 @@ final class PlannerTest {
         Map<String, Catalog.Table> byName = new HashMap<>();
         Map<Integer, Catalog.Table> byId = new HashMap<>();
         int next = 16;
-        for (TableDef d : List.of(TEAM, PERSON, ORDER, FLAG)) {
+        for (TableDef d : List.of(TEAM, PERSON, ORDER, FLAG, REPORT, AUTHORED, KNOWS, FOLLOWS)) {
             List<Integer> ids = new ArrayList<>();
             for (int i = 0; i < d.allIndexes().size(); i++) {
                 ids.add(next + 1 + i);
@@ -62,7 +78,7 @@ final class PlannerTest {
             byId.put(t.id(), t);
             next += 10;
         }
-        SCHEMA = new Catalog.Schema(Map.copyOf(byName), Map.copyOf(byId));
+        SCHEMA = new Catalog.Schema(Map.copyOf(byName), Map.copyOf(byId), Map.of("org", ORG));
     }
 
     static List<SecondaryIndex> indexes(Catalog.Table t) {
@@ -215,6 +231,76 @@ final class PlannerTest {
                 + "(aggs (n count) (s sum p.age) (a avg p.age) (m min p.name)))");
         assertEquals(List.of(ColumnType.INT4, ColumnType.INT8, ColumnType.INT8, ColumnType.DECIMAL, ColumnType.TEXT),
                 g.scope().get("g").types());
+    }
+
+    @Test
+    void eachLabelGetsItsAdjacencyPathInEachDirection() {
+        String person = "\n  access person as p by table scan  [cost 1000]";
+        assertEquals("expand p org person.team out by column person.team as t inner  [cost 1]" + person,
+                explain("(expand (scan person p) p org (person.team) out - t inner)"), "a reference, out");
+        assertEquals("expand t org person.team in by index person__team as p inner  [cost 20]\n"
+                        + "  access team as t by table scan  [cost 1000]",
+                explain("(expand (scan team t) t org (person.team) in - p inner)"), "a reference, in");
+        assertEquals("expand p org authored out by subtree of authored as a r inner  [cost 10]" + person,
+                explain("(expand (scan person p) p org (authored) out a r inner)"), "a co-located edge, out");
+        assertEquals("expand r org authored in by index authored__report as p left  [cost 20]\n"
+                        + "  access report as r by table scan  [cost 1000]",
+                explain("(expand (scan report r) r org (authored) in - p left)"), "a co-located edge, in");
+        assertEquals("expand p org knows out by index knows__from as k q inner  [cost 20]" + person,
+                explain("(expand (scan person p) p org (knows) out k q inner)"), "an edge, out");
+        assertEquals("expand p org knows in by index knows__to as q inner  [cost 20]" + person,
+                explain("(expand (scan person p) p org (knows) in - q inner)"), "an edge, in");
+        assertEquals("expand p org knows out by index knows__from, follows out by index follows__a, "
+                        + "knows in by index knows__to, follows in by index follows__b as q left  [cost 80]" + person,
+                explain("(expand (scan person p) p org (knows follows) both - q left)"), "both: out-edges, then in");
+        assertEquals("""
+                        distinct q.id
+                          expand t org person.team in by index person__team as q inner  [cost 20]
+                            expand p org person.team out by column person.team as t inner  [cost 1]
+                              access person as p by index person_name = ("ada") where (= p.name "ada")  [cost 10]""",
+                explain("(distinct (expand (expand (filter (scan person p) (= p.name \"ada\")) p org (person.team) "
+                        + "out - t inner) t org (person.team) in - q inner) q.id)"),
+                "a chain, the filter on its start pushed into the scan");
+        assertEquals("""
+                        filter (> k.since 3)
+                          expand p org knows out by index knows__from as k q inner  [cost 20]
+                            access person as p by index person_name = ("ada") where (= p.name "ada")  [cost 10]""",
+                explain("(filter (expand (scan person p) p org (knows) out k q inner) "
+                        + "(and (= p.name \"ada\") (> k.since 3)))"), "a conjunct on the start is pushed below the hop");
+        Physical.Expand co = (Physical.Expand) plan("(expand (scan person p) p org (authored) out - r inner)");
+        assertEquals(List.of("BySubtree", "ByReverseIndex"), co.legs().getFirst().candidates().stream()
+                .map(c -> c.path().getClass().getSimpleName()).toList(), "a co-located edge has two paths out");
+        assertEquals(List.of("p", "r"), List.copyOf(co.scope().keySet()));
+        Physical.Expand forced = (Physical.Expand) Planner.plan(IrText.parseRel(
+                "(expand (scan person p) p org (authored) out a r inner)"), SCHEMA, PlannerTest::indexes, cs -> 1);
+        assertEquals(new Physical.ByReverseIndex("authored__author"), forced.legs().getFirst().path());
+        assertEquals(List.of("p", "a", "r"), List.copyOf(forced.scope().keySet()));
+    }
+
+    @Test
+    void theAnalyserRefusesTraversalsThatDoNotFitTheGraph() {
+        record Case(String rel, String problem) {
+        }
+        for (Case c : List.of(
+                new Case("(expand (scan person p) p nosuch (knows) out - q inner)", "no graph nosuch"),
+                new Case("(expand (scan person p) p org (likes) out - q inner)", "graph org has no label likes"),
+                new Case("(expand (scan person p) x org (knows) out - q inner)", "a hop from x"),
+                new Case("(expand (project (scan person p) z (n p.name)) z org (knows) out - q inner)", "a hop from z"),
+                new Case("(expand (scan order_ o) o org (knows) out - q inner)", "order_ is not a node of graph org"),
+                new Case("(expand (scan team t) t org (knows) out - q inner)", "label knows does not lead from team"),
+                new Case("(expand (scan team t) t org (person.team) out - q inner)",
+                        "label person.team does not lead from team going out"),
+                new Case("(expand (scan person p) p org (knows authored) out - q inner)", "reaches several node types"),
+                new Case("(expand (scan person p) p org (person.team knows) both - q inner)",
+                        "reaches several node types"),
+                new Case("(expand (scan person p) p org (person.team) out e t inner)", "only along edges of one table"),
+                new Case("(expand (scan person p) p org (knows follows) out e q inner)", "only along edges of one table"),
+                new Case("(expand (scan person p) p org (knows) out - p inner)", "two sources are named p"),
+                new Case("(distinct (scan person p) p.nosuch)", "no column p.nosuch"),
+                new Case("(reach (scan person p) p org (knows) out 1 2 q -)", "not planned yet"))) {
+            EngineException x = assertThrows(EngineException.class, () -> plan(c.rel()), c.rel());
+            assertTrue(x.getMessage().contains(c.problem()), x.getMessage() + " / " + c.problem());
+        }
     }
 
     @Test

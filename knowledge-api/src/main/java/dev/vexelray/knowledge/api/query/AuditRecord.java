@@ -16,13 +16,21 @@ import java.util.List;
  * @param operators each operator's rows and time, in the plan's pre-order (a node, then its inputs)
  * @param rows      the rows it returned
  * @param nanos     how long it ran, planning included
+ * @param adjacencyReads how many adjacency paths its hops read, one per node and label and direction (slice 3 plan
+ *                       §7.6): a reverse-index range, a subtree, or a reference column
  */
 public record AuditRecord(String query, Timestamp snapshot, Plan plan, List<String> indexes,
-                          List<OperatorStats> operators, long rows, long nanos) {
+                          List<OperatorStats> operators, long rows, long nanos, long adjacencyReads) {
 
     public AuditRecord {
         indexes = List.copyOf(indexes);
         operators = List.copyOf(operators);
+    }
+
+    /** A record of a query that read no adjacency path. */
+    public AuditRecord(String query, Timestamp snapshot, Plan plan, List<String> indexes, List<OperatorStats> operators,
+                       long rows, long nanos) {
+        this(query, snapshot, plan, indexes, operators, rows, nanos, 0);
     }
 
     /**
