@@ -9,3 +9,5 @@ import KnowledgeProofs.Handoff
 import KnowledgeProofs.Expiry
 import KnowledgeProofs.Moving
 import KnowledgeProofs.Partial
+import KnowledgeProofs.References
+import KnowledgeProofs.Backfill

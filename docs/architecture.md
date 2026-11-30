@@ -956,6 +956,13 @@ timestamp (`forget_closed_breaks_read`), are fixed in §11.1.4.
      (`unit_ordered`). It found that mixed leads put a shard's log out of timestamp order across units
      (`mixed_leads_unordered`), and that an HLC following §6.2 refuses a leading stamp (`hlc_refuses_lead`); both
      are recorded in §11.1.1, §6.2 and Q21.
+- **Slice 2's proof targets, before T4 and T7:** *Done.* The commit model has guards: keys and ranges a commit
+  relies on without writing them, refused like write conflicts (`guards_hold`). With a reference guarding the row
+  it names and a delete guarding the range of references to it, references never dangle at any timestamp
+  (`References.lean`, `no_dangling_ref`); without the range guard they do (`unguarded_dangles`). An index
+  backfilled at its creation timestamp, below the applied watermark, is exact from its publication on, and its
+  reads are stable (`Backfill.lean`, `backfill_exact`); published before the backfill finishes, it misses rows
+  (`early_publish_misses`).
 - **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
   histories through both and compare.
 - **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's

@@ -1,6 +1,6 @@
 # Slice 2: objects and queries
 
-Status: **planned** (2026-11-29), not started. This is the second slice of [architecture.md](../architecture.md), after
+Status: **in progress**: T0 done (2026-11-29). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
 [slice 1](slice-1-single-node-core.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -360,6 +360,20 @@ Before the code: [`proofs/`](../../proofs/README.md) gains
   from P on the index equals the index of the rows (`backfill_exact`).
 
 `DifferentialTest` extends its histories with guards and runs them through both, as in slice 1 §8.1a.
+
+As built in T0:
+
+- `Commit` and `Entry` carry `guards`, and `conflicts` refuses a commit whose written *or guarded* keys changed
+  after its snapshot; every slice 1 result still holds (`guards_hold` is new). The oracle's commit lines take
+  guards as extra tokens, `g<k>` for a key and `g<lo>-<hi>` for a range, so slice 1's histories still parse (T4
+  generates them).
+- `References.lean` proves `no_dangling_ref` for every log the sequencer produces, **given that each commit is
+  well-formed**: it follows §7.4 against its own view, and writes its rows' reverse-index entries. That is the
+  transaction layer's obligation in T4, and the T4 tests check it. `unguarded_dangles` shows the delete's range
+  guard is needed.
+- `Backfill.lean` abstracts the sequencer to its timestamp rule (commits applied one at a time with the right
+  `before`, which validation guarantees). It does not model unique validation, GC during a build or a crash
+  mid-build; those are T7's tests (§8.2, §8.3). `early_publish_misses` shows publication must wait for the backfill.
 
 ### 8.2 Crash suite
 

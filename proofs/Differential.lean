@@ -17,7 +17,8 @@ Input, one action per line (slice 1 plan §8.1a):
     readkey k T             a read of key k at T
     readrange lo hi T       a read of keys lo..hi at T
     prepare n               a batch of the n commits on the next n lines:
-    commit id idem snapshot stamp trusted priority k...     trusted and priority are 0 or 1
+    commit id idem snapshot stamp trusted priority t...     trusted and priority are 0 or 1; each t is
+                            a key written (`k`), a key guarded (`gk`) or a range guarded (`glo-hi`), slice 2 §7.4
     publish                 the log force completes
     end                     end of the history
 
@@ -43,10 +44,18 @@ def newest (vs : List (ℕ × ℕ)) : List (ℕ × ℕ) :=
   let keys := ((vs.map Prod.fst).eraseDups).insertionSort (· ≤ ·)
   keys.map fun k => (k, (vs.filter (·.1 == k)).foldl (fun m p => max m p.2) 0)
 
+/-- A guard token without its `g`: `k` guards key `k`, `lo-hi` the keys `lo..hi`. -/
+def parseGuard (w : String) : ReadItem :=
+  match w.splitOn "-" with
+  | [lo, hi] => .range lo.toNat! hi.toNat!
+  | _ => .key w.toNat!
+
 def parseCommit (l : String) : Option Commit :=
   match words l with
-  | "commit" :: id :: idem :: snap :: stamp :: tr :: pr :: keys =>
-    some ⟨id.toNat!, idem.toNat!, snap.toNat!, stamp.toNat!, tr == "1", pr == "1", [], keys.map String.toNat!⟩
+  | "commit" :: id :: idem :: snap :: stamp :: tr :: pr :: rest =>
+    let guards := (rest.filter (·.startsWith "g")).map fun w => parseGuard (w.drop 1).toString
+    let keys := (rest.filter fun w => !w.startsWith "g").map String.toNat!
+    some ⟨id.toNat!, idem.toNat!, snap.toNat!, stamp.toNat!, tr == "1", pr == "1", [], keys, guards⟩
   | _ => none
 
 /-- Runs the lines, from a node in state `s` under `cfg`, appending output lines to `out`. -/

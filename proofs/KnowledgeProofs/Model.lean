@@ -11,8 +11,9 @@ timestamp, and a reader at snapshot `S` sees the versions at or below `S`. On on
    commits past their deadline, `snapshot + X`;
 2. sorts the rest by rank: a `COMMIT_PRIORITY` holder first, then the newer snapshot, the earlier proposed
    commit timestamp, a trusted client over an untrusted one, the lower transaction id;
-3. validates them in that order: a commit conflicts with any version on a key it writes that was committed
-   after its snapshot, including versions accepted earlier in the same batch;
+3. validates them in that order: a commit conflicts with any version on a key it writes or guards that was
+   committed after its snapshot, including versions accepted earlier in the same batch (guards are slice-2
+   §7.4's: keys and ranges a commit relies on without writing them);
 4. gives each accepted commit a timestamp above the clock, the trusted client's stamp, and the timestamp cache
    of every key it writes;
 5. appends the accepted commits to the log and applies them.
@@ -88,6 +89,9 @@ structure Commit where
   reads : List ReadItem
   /-- The keys it writes. -/
   writes : List Key
+  /-- Its guards (slice-2 §7.4): keys and ranges it does not write but that must not have changed since its
+  snapshot. A reference guards the row it names; a delete guards the range of references to it. -/
+  guards : List ReadItem := []
   deriving DecidableEq, Repr
 
 /-- An accepted commit: what the log holds. Each written key gets a version at `ts`. -/
@@ -97,6 +101,8 @@ structure Entry where
   snapshot : Ts
   ts : Ts
   writes : List Key
+  /-- The guards it was validated with. The sequencer never reads them again; the invariants do. -/
+  guards : List ReadItem := []
   deriving DecidableEq, Repr
 
 /-- The outcome of a commit. -/
@@ -179,9 +185,12 @@ def assignTs (cfg : Config) (served : List Served) (clock : Ts) (c : Commit) : T
 /-- Whether two write sets share a key. -/
 def overlaps (ks ks' : List Key) : Bool := ks.any (fun k => decide (k ∈ ks'))
 
-/-- Step 3: some version in `vs` on a key `c` writes was committed after `c`'s snapshot. -/
+/-- Whether a guard in `gs` covers a key in `ks`. -/
+def guarded (gs : List ReadItem) (ks : List Key) : Bool := ks.any (fun k => gs.any (·.covers k))
+
+/-- Step 3: some version in `vs` committed after `c`'s snapshot is on a key `c` writes or guards. -/
 def conflicts (vs : List Entry) (c : Commit) : Bool :=
-  vs.any (fun e => decide (c.snapshot < e.ts) && overlaps e.writes c.writes)
+  vs.any (fun e => decide (c.snapshot < e.ts) && (overlaps e.writes c.writes || guarded c.guards e.writes))
 
 /-- The outcome recorded for idempotency key `k`, if it was decided no more than `W` before `now`. -/
 def lookupSeen (cfg : Config) (seen : List Seen) (now : Ts) (k : ℕ) : Option Outcome :=
@@ -208,7 +217,7 @@ structure Acc where
   outcomes : List (Commit × Outcome)
 
 /-- The log entry for `c` committed at `ts`. -/
-def Commit.entry (c : Commit) (ts : Ts) : Entry := ⟨c.id, c.idem, c.snapshot, ts, c.writes⟩
+def Commit.entry (c : Commit) (ts : Ts) : Entry := ⟨c.id, c.idem, c.snapshot, ts, c.writes, c.guards⟩
 
 /-- Steps 1, 3 and 4 for a commit whose key was not seen: deadline, validation against `base` (the log and
 batches in flight) and the batch's acceptances so far, then the timestamp. -/

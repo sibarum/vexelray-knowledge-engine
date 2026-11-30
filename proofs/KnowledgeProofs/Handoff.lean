@@ -362,13 +362,13 @@ theorem no_double_commit {o : Opts} (hm : o.moveSeen = true) {u : UState} (h : R
 /-- Node `0` serves a read of key `1` at `5`, hands the unit to node `1` at `5`, node `1` hands it straight to
 node `2` at `0`, and node `2` commits a write to key `1`. -/
 def floorSteps : List Step :=
-  [.tick 0 5, .read (.key 1) 5, .handoff 1 5, .handoff 2 0, .commit ⟨0, 0, 0, 0, [1]⟩]
+  [.tick 0 5, .read (.key 1) 5, .handoff 1 5, .handoff 2 0, .commit ⟨0, 0, 0, 0, [1], []⟩]
 
 /-- Where `floorSteps` leads without `keepFloor`. -/
 def floorEnd : UState := run { keepFloor := false } UState.init floorSteps
 
 theorem floor_facts :
-    (floorEnd.node 0).served = [⟨.key 1, 5, []⟩] ∧ floorEnd.log = [⟨0, 0, 0, 1, [1]⟩] := by
+    (floorEnd.node 0).served = [⟨.key 1, 5, []⟩] ∧ floorEnd.log = [⟨0, 0, 0, 1, [1], []⟩] := by
   decide +kernel
 
 /-- **The handoff timestamp must not fall.** Without `keepFloor`, a node that took the unit over and did
@@ -384,12 +384,12 @@ theorem forget_floor_breaks_read :
 /-- Node `0` commits with idempotency key `7`, hands the unit to node `1` at `1`, and the commit is resent to
 node `1`. -/
 def seenSteps : List Step :=
-  [.commit ⟨0, 7, 0, 0, [1]⟩, .handoff 1 1, .commit ⟨0, 7, 0, 0, [1]⟩]
+  [.commit ⟨0, 7, 0, 0, [1], []⟩, .handoff 1 1, .commit ⟨0, 7, 0, 0, [1], []⟩]
 
 /-- Where `seenSteps` leads without `moveSeen`. -/
 def seenEnd : UState := run { moveSeen := false } UState.init seenSteps
 
-theorem seen_facts : seenEnd.log = [⟨0, 7, 0, 1, [1]⟩, ⟨0, 7, 0, 2, [1]⟩] := by
+theorem seen_facts : seenEnd.log = [⟨0, 7, 0, 1, [1], []⟩, ⟨0, 7, 0, 2, [1], []⟩] := by
   decide +kernel
 
 /-- **The idempotency entries must move.** Without `moveSeen`, a commit resent to the new owner after a handoff

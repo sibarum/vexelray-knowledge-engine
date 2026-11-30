@@ -224,6 +224,46 @@ timestamps in the opposite order to the log.
 **Leading stamps must stay out of the HLC** (`hlc_refuses_lead`): a stamp `λ + 1` ahead of the physical clock with
 `λ ≥ max_offset` is beyond what `ClockSync.hlcStep` accepts, so a node following §6.2 would refuse it.
 
+### Guards
+
+Slice 2 adds **guards** to a commit (slice-2 §7.4): keys and ranges it relies on without writing them. The
+sequencer refuses a commit if anything it writes *or guards* has a version after its snapshot (`Model.lean`'s
+`conflicts`). Every result above still holds with them. **Guards hold** (`guards_hold`, in `Safety.lean`): of two
+accepted commits where the later one guards a key the earlier one wrote, the earlier one is at or below the later
+one's snapshot.
+
+### References never dangle
+
+`KnowledgeProofs/References.lean` puts rows on the log: each entry's **body** says which rows it writes, absent or
+present with the entities they reference. The sequencer never looks at bodies. A commit is **well-formed** if it
+follows slice-2 §7.4, judged against its transaction's view (the log at or below its snapshot, plus its own
+writes): a reference names a row present in that view and guards it; a deleted row has no reference to it in that
+view, and the delete guards the range of reverse-index entries for it; and each row written writes its key and its
+references' reverse-index entries. `RESTRICT`, `CASCADE` and `SET NULL` all produce well-formed commits.
+
+**No dangling references** (`sound_of_log`, `no_dangling_ref`). In any log in timestamp order whose guards hold,
+built from well-formed commits, at every timestamp no reference in a present row names an absent one. Every log
+the sequencer produces is such a log.
+
+**The delete's range guard is needed** (`unguarded_dangles`). An insert referring to an entity and a delete of it,
+in one batch at one snapshot, write no common key. Without the range guard both commit and the reference dangles;
+with it the delete is refused (`guarded_refused`).
+
+### Building an index on a populated table
+
+`KnowledgeProofs/Backfill.lean` models slice-2 §7.7. The index is added at `B` and from then on every commit
+maintains it. A backfill writes each row's entry as of `B`, **stamped `B`**, below what has already been applied,
+in any order and interleaved with commits. The index is published at `P` once every row present at `B` is
+backfilled, and read only at or above `P`. The sequencer is abstracted to its timestamp rule.
+
+**The index is exact once public** (`backfill_exact`): at every `T ≥ P`, an entry `(v, r)` is present exactly
+when row `r` has value `v` at `T`. **Index reads are exact and stable** (`index_reads_exact`, `served_stable`):
+every index read served was at or above `P`, saw exactly the rows at its timestamp, and the index there never
+changes afterwards.
+
+**Publishing early misses rows** (`early_publish_misses`). Published before the backfill is done, the index serves
+a read that misses a row.
+
 ### Not covered
 
 - One node only in the commit model. `Moving.lean` combines copies and handoff for one unit, but leaves out
@@ -240,7 +280,10 @@ timestamps in the opposite order to the log.
 - The timestamp cache is exact. That a bounded cache with a low-water mark, which only answers higher, keeps
   the results is argued in `KnowledgeProofs/Model.lean`, not proved.
 - Expiry of idempotency keys is by lookup only; the model never forgets an entry.
-- Nothing checks the Java against the model yet.
+- `References.lean` takes each commit's well-formedness as a hypothesis: the transaction layer (slice-2 T4) is
+  what makes commits well-formed, and the proof says that is then enough. Reverse-index consistency is part of it.
+- `Backfill.lean` does not model validating a unique index, garbage collection under a running build, or a crash
+  during the build (the `$build` row). Its sequencer applies commits one at a time.
 
 
 ## Files
@@ -248,7 +291,7 @@ timestamps in the opposite order to the log.
 | file | contents |
 |---|---|
 | `KnowledgeProofs/Model.lean` | the single-node commit protocol as computable definitions: sequencer, timestamp cache, reads, log force |
-| `KnowledgeProofs/Safety.lean` | log order is timestamp order; read stability and snapshot consistency; no lost updates; committed always wins |
+| `KnowledgeProofs/Safety.lean` | log order is timestamp order; read stability and snapshot consistency; no lost updates; committed always wins; guards hold |
 | `KnowledgeProofs/Batch.lean` | a batch's outcome is independent of arrival order; resending a decided commit changes nothing |
 | `KnowledgeProofs/Liveness.lean` | a retrying client can lose every round; an uncontended commit goes through |
 | `KnowledgeProofs/Counterexamples.lean` | reads that wait only for the clock; trusted timestamps honoured below the clock |
@@ -257,8 +300,10 @@ timestamps in the opposite order to the log.
 | `KnowledgeProofs/Handoff.lean` | moving a unit between owners: log order and reads survive any number of handoffs, no commit is decided twice; the handoff timestamp must not fall, and idempotency keys must move |
 | `KnowledgeProofs/Moving.lean` | copies and handoff together: copies' reads survive any number of handoffs; the handoff timestamp must cover the owner's closed timestamp |
 | `KnowledgeProofs/Partial.lean` | one shard of several units with copies of some of them and a lead per unit: partial copies' reads are exact and compose into snapshots; per-unit timestamp order; mixed leads break whole-log order; the HLC refuses leading stamps |
+| `KnowledgeProofs/References.lean` | rows and references over the log: with slice 2's guards, references never dangle at any timestamp; a delete without its range guard leaves one dangling |
+| `KnowledgeProofs/Backfill.lean` | an index built while writers run, backfilled below the watermark: exact from publication on, reads stable; publishing before the backfill misses rows |
 | `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
-| `Differential.lean` | not a proof: the model as an oracle. Reads histories of model actions on stdin and prints what `Model.lean` does with them, for the Java sequencer's differential test (`knowledge-txn`'s `DifferentialTest`). Run with `lake env lean --run Differential.lean < histories.txt` after a build |
+| `Differential.lean` | not a proof: the model as an oracle. Reads histories of model actions on stdin and prints what `Model.lean` does with them, for the Java sequencer's differential test (`knowledge-txn`'s `DifferentialTest`). Commit lines may carry guards (slice 2). Run with `lake env lean --run Differential.lean < histories.txt` after a build |
 
 ## Building
 

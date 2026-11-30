@@ -494,13 +494,13 @@ abbrev tiny : Repl := ⟨1, 1, 2⟩
 /-- A commit stamped `2`; the owner's clock reaches `2` with the copy's still at `0`; the owner closes at
 `3` and the copy receives everything; the copy then reads key `5` at its present time, `0`. -/
 def missActs : List (Act tiny) :=
-  [.commit ⟨0, 0, 0, 0, [5]⟩, .tickOwner 2, .close 3, .deliver 0, .deliver 0, .read 0 (.key 5) 0]
+  [.commit ⟨0, 0, 0, 0, [5], []⟩, .tickOwner 2, .close 3, .deliver 0, .deliver 0, .read 0 (.key 5) 0]
 
 /-- Where `missActs` leads. -/
 def missEnd : Net tiny := run (Net.init tiny) missActs
 
 theorem miss_facts :
-    missEnd.owner.stream = [.entry ⟨0, 0, 0, 2, [5]⟩, .close 3] ∧ missEnd.owner.clock = 2 ∧
+    missEnd.owner.stream = [.entry ⟨0, 0, 0, 2, [5], []⟩, .close 3] ∧ missEnd.owner.clock = 2 ∧
       (missEnd.copy 0).clock = 0 ∧ (missEnd.copy 0).served = [⟨.key 5, 0, []⟩] := by
   decide +kernel
 
@@ -512,7 +512,7 @@ theorem no_wait_misses :
       ∃ sv ∈ (s.copy 0).served, sv.ts = (s.copy 0).clock ∧ 5 ∈ e.writes ∧ sv.item.covers 5 = true ∧
         (5, e.ts) ∉ sv.result := by
   obtain ⟨hs, ho, hc, hv⟩ := miss_facts
-  refine ⟨missEnd, reach_run .init missActs, ⟨0, 0, 0, 2, [5]⟩, ?_, ?_, ⟨.key 5, 0, []⟩, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨missEnd, reach_run .init missActs, ⟨0, 0, 0, 2, [5], []⟩, ?_, ?_, ⟨.key 5, 0, []⟩, ?_, ?_, ?_, ?_, ?_⟩
   · rw [hs]; simp [entries, Msg.entry?]
   · simp [ho]
   · simp [hv]

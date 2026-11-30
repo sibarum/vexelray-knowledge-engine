@@ -46,7 +46,7 @@ open Knowledge
 def noWait : Config := { X := 10, W := 600, readsWait := false }
 
 /-- A blind write of key `0` at snapshot `0`. -/
-def w : Commit := ⟨0, 0, 0, 0, false, false, [], [0]⟩
+def w : Commit := ⟨0, 0, 0, 0, false, false, [], [0], []⟩
 
 /-- Decide `w`; serve a read of key `0` at `1`; publish. -/
 def torn : State :=
@@ -71,10 +71,10 @@ theorem clock_wait_not_enough :
 def past : Config := { X := 10, W := 600, honourPast := true }
 
 /-- An untrusted blind write of key `0`, arriving at `10`. -/
-def u : Commit := ⟨1, 1, 10, 10, false, false, [], [0]⟩
+def u : Commit := ⟨1, 1, 10, 10, false, false, [], [0], []⟩
 
 /-- A trusted blind write of key `0` at snapshot `11`, stamping `5`. -/
-def t : Commit := ⟨2, 2, 11, 5, true, false, [], [0]⟩
+def t : Commit := ⟨2, 2, 11, 5, true, false, [], [0], []⟩
 
 /-- `u` decided and published at clock `10`. -/
 def before : State := exec past .publish (exec past (.prepare [u]) (exec past (.tick 10) State.init))

@@ -99,7 +99,13 @@ theorem judge_of_conflicts {base : List Entry} {served : List Served} {now : Ts}
 theorem not_conflicts {vs : List Entry} {c : Commit} (h : conflicts vs c = false) {e : Entry} (he : e ∈ vs)
     (ho : overlaps e.writes c.writes = true) : e.ts ≤ c.snapshot := by
   simp only [conflicts, List.any_eq_false, Bool.and_eq_true, decide_eq_true_eq, not_and] at h
-  exact Nat.le_of_not_lt fun hlt => h e he hlt ho
+  exact Nat.le_of_not_lt fun hlt => h e he hlt (by simp [ho])
+
+/-- A commit that does not conflict is at or above every version, after its snapshot, on a key it guards. -/
+theorem not_conflicts_guarded {vs : List Entry} {c : Commit} (h : conflicts vs c = false) {e : Entry}
+    (he : e ∈ vs) (hg : guarded c.guards e.writes = true) : e.ts ≤ c.snapshot := by
+  simp only [conflicts, List.any_eq_false, Bool.and_eq_true, decide_eq_true_eq, not_and] at h
+  exact Nat.le_of_not_lt fun hlt => h e he hlt (by simp [hg])
 
 theorem conflicts_mono {vs vs' : List Entry} {c : Commit} (h : conflicts vs c = true) (hs : vs ⊆ vs') :
     conflicts vs' c = true := by
@@ -454,6 +460,58 @@ theorem no_lost_update (h : Reach cfg s) :
     (s.log ++ s.inflight).Pairwise (fun a b => overlaps a.writes b.writes = true →
       ¬ (a.snapshot < b.ts ∧ b.snapshot < a.ts)) :=
   (writeInv h).imp fun hab ho ⟨_, h2⟩ => absurd (hab ho) (Nat.not_le.2 h2)
+
+/-! ## 4. Guards -/
+
+/-- Of two accepted commits, if the later one guards a key the earlier one writes, the later one's snapshot
+covers the earlier one. -/
+def GuardInv (s : State) : Prop :=
+  (s.log ++ s.inflight).Pairwise (fun a b => guarded b.guards a.writes = true → a.ts ≤ b.snapshot)
+
+theorem guardInv_prepare (h : GuardInv s) (b : List Commit) : GuardInv (prepare cfg s b).1 := by
+  have key : ((s.log ++ s.inflight) ++ (decideBatch cfg s b).accepted).Pairwise
+      (fun a b => guarded b.guards a.writes = true → a.ts ≤ b.snapshot) := by
+    apply decideBatch_inv (fun a => ((s.log ++ s.inflight) ++ a.accepted).Pairwise
+      (fun a b => guarded b.guards a.writes = true → a.ts ≤ b.snapshot))
+    · simpa [GuardInv] using h
+    · intro a x _ ha
+      unfold process
+      split
+      · exact ha
+      · cases hj : judge cfg (s.log ++ s.inflight) s.served s.clock a x with
+        | committed ts =>
+          have hc := (judge_committed hj).2
+          simp only [record, ← List.append_assoc]
+          refine List.pairwise_append.2 ⟨ha, List.pairwise_singleton _ _, ?_⟩
+          intro e he e' he' hg
+          simp only [List.mem_singleton] at he'
+          subst he'
+          exact not_conflicts_guarded hc he hg
+        | conflict => exact ha
+        | expired => exact ha
+  simpa [prepare, GuardInv] using key
+
+theorem guardInv (h : Reach cfg s) : GuardInv s := by
+  induction h with
+  | init => simp [GuardInv, State.init]
+  | step a _ ih =>
+    rename_i s _
+    cases a with
+    | tick d => exact ih
+    | read r T =>
+      simp only [exec, serve]
+      split
+      · exact ih
+      · exact ih
+    | prepare b => exact guardInv_prepare ih b
+    | publish => simpa [exec, publish, GuardInv] using ih
+
+/-- **Guards hold (slice-2 §7.4).** Of two accepted commits, appended or in flight, where the later one
+guards a key the earlier one writes, the earlier one committed at or below the later one's snapshot: nothing a
+commit relied on without writing it changed between its snapshot and its commit. -/
+theorem guards_hold (h : Reach cfg s) :
+    (s.log ++ s.inflight).Pairwise (fun a b => guarded b.guards a.writes = true → a.ts ≤ b.snapshot) :=
+  guardInv h
 
 /-! ## 5. Committed always wins -/
 

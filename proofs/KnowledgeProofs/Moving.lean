@@ -299,13 +299,13 @@ theorem copies_agree {o : Opts} (hk : o.keepClosed = true) {u : UState} (h : Rea
 serves a read of key `1` at `7`. Node `0` hands the unit to node `1`, whose clock is still `0`, at `0`; node `1`
 commits a write to key `1`, stamped `0 + 5 + 1 = 6`. -/
 def closedSteps : List Step :=
-  [.tick 0 2, .close 100, .deliver 2, .read 2 (.key 1) 7, .handoff 1 0, .commit ⟨0, 0, 0, 0, [1]⟩]
+  [.tick 0 2, .close 100, .deliver 2, .read 2 (.key 1) 7, .handoff 1 0, .commit ⟨0, 0, 0, 0, [1], []⟩]
 
 def closedEnd : UState := run { lead := 5, keepClosed := false } UState.init closedSteps
 
 theorem closed_facts :
     (closedEnd.node 2).served = [⟨.key 1, 7, []⟩] ∧
-      closedEnd.stream = [.close 7, .entry ⟨0, 0, 0, 6, [1]⟩] := by
+      closedEnd.stream = [.close 7, .entry ⟨0, 0, 0, 6, [1], []⟩] := by
   decide +kernel
 
 /-- **A handoff must not fall below the closed timestamp.** Without `keepClosed`, the new owner's first commit

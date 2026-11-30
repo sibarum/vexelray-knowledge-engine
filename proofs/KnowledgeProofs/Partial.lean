@@ -416,11 +416,11 @@ theorem unit_ordered {o : Opts} {s : Shard} (h : Reach o s) (u : ℕ) :
 def mixed : Opts := ⟨id, fun u => if u = 0 then 10 else 0, fun _ => []⟩
 
 /-- A commit to unit `0`, then one to unit `1`, both at clock `0`. -/
-def mixedSteps : List Step := [.commit ⟨0, 0, 0, 0, [0]⟩, .commit ⟨1, 1, 0, 0, [1]⟩]
+def mixedSteps : List Step := [.commit ⟨0, 0, 0, 0, [0], []⟩, .commit ⟨1, 1, 0, 0, [1], []⟩]
 
 def mixedEnd : Shard := run mixed Shard.init mixedSteps
 
-theorem mixed_facts : entries mixedEnd.stream = [⟨0, 0, 0, 11, [0]⟩, ⟨1, 1, 0, 1, [1]⟩] := by
+theorem mixed_facts : entries mixedEnd.stream = [⟨0, 0, 0, 11, [0], []⟩, ⟨1, 1, 0, 1, [1], []⟩] := by
   decide +kernel
 
 /-- **With mixed leads, the shard's log is not in timestamp order.** The leading unit's commit is stamped `11`,

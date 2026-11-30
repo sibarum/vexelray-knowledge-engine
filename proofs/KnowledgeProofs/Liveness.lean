@@ -50,11 +50,11 @@ theorem lookupSeen_none_of_lt {seen : List Seen} {now : Ts} {k : ℕ} (h : ∀ e
 
 /-- The client that keeps losing: a fresh snapshot (the clock itself) and a write to `k`. -/
 def loser (s : State) (k : Key) : Commit :=
-  ⟨0, freshIdem s, s.clock, s.clock, false, false, [.key k], [k]⟩
+  ⟨0, freshIdem s, s.clock, s.clock, false, false, [.key k], [k], []⟩
 
 /-- Its rival: begins one tick later, also writes `k`. -/
 def rival (s : State) (k : Key) : Commit :=
-  ⟨1, freshIdem s + 1, s.clock + 1, s.clock + 1, false, false, [], [k]⟩
+  ⟨1, freshIdem s + 1, s.clock + 1, s.clock + 1, false, false, [], [k], []⟩
 
 /-- One round: a tick, then both commits in one batch, decided and published. -/
 def round (cfg : Config) (k : Key) (s : State) : State × List (Commit × Outcome) :=
