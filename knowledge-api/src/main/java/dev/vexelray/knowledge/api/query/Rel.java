@@ -170,6 +170,103 @@ public sealed interface Rel {
     }
 
     /**
+     * Which way a traversal follows edges: from source to target ({@code OUT}), from target to source ({@code IN}), or
+     * both, out-edges then in-edges, an edge that is both (a self-loop) counted once (slice 3 plan §4).
+     */
+    enum Direction { OUT, IN, BOTH }
+
+    /** The deepest a {@link Reach} may go (slice 3 plan §4). */
+    int MAX_REACH = 64;
+
+    /**
+     * One hop (slice 3 plan §7.5): for each row of {@code input}, each edge with one of {@code labels} of
+     * {@code graph} at its {@code source} entity in {@code direction}, binding the far node as {@code nodeAs} and, for
+     * an edge table's label, the edge's row as {@code edgeAs}. A left hop keeps a row with no edge, binding nulls.
+     *
+     * @param edgeAs the edge's binding, or {@code null} to bind none; a reference label has no row to bind
+     */
+    record Expand(Rel input, String source, String graph, List<String> labels, Direction direction, String edgeAs,
+                  String nodeAs, JoinKind kind) implements Rel {
+        public Expand {
+            nonNull(input, direction, kind);
+            checkName("source", source);
+            checkName("graph", graph);
+            labels = checkLabels(labels);
+            if (edgeAs != null) {
+                checkName("source", edgeAs);
+            }
+            checkName("source", nodeAs);
+            if (nodeAs.equals(edgeAs)) {
+                throw new IllegalArgumentException("a hop binds its edge and its node as one name: " + nodeAs);
+            }
+        }
+    }
+
+    /**
+     * Variable-length reach (slice 3 plan §7.6): for each row of {@code input}, breadth first from its {@code source}
+     * entity along {@code labels} of {@code graph} in {@code direction}, each node once at its shortest depth; a row per
+     * node first reached at a depth in {@code [min, max]}, binding it as {@code nodeAs} and its depth, an {@code int4},
+     * as the one column {@code depth} of {@code depthAs}. Depth 0 is the start itself.
+     *
+     * @param depthAs the depth's binding, or {@code null} to bind none
+     */
+    record Reach(Rel input, String source, String graph, List<String> labels, Direction direction, int min, int max,
+                 String nodeAs, String depthAs) implements Rel {
+        public Reach {
+            nonNull(input, direction);
+            checkName("source", source);
+            checkName("graph", graph);
+            labels = checkLabels(labels);
+            if (min < 0 || max < min || max > MAX_REACH) {
+                throw new IllegalArgumentException("a reach from depth " + min + " to " + max + ": need 0 <= min <= "
+                        + "max <= " + MAX_REACH);
+            }
+            checkName("source", nodeAs);
+            if (depthAs != null) {
+                checkName("source", depthAs);
+            }
+            if (nodeAs.equals(depthAs)) {
+                throw new IllegalArgumentException("a reach binds its node and its depth as one name: " + nodeAs);
+            }
+        }
+    }
+
+    /**
+     * The first row of {@code input} of each distinct tuple of {@code keys}, in input order; keys compare as
+     * {@code =} does, except that nulls are equal (slice 3 plan §4).
+     */
+    record Distinct(Rel input, List<Expr> keys) implements Rel {
+        public Distinct {
+            nonNull(input);
+            keys = List.copyOf(keys);
+            if (keys.isEmpty()) {
+                throw new IllegalArgumentException("a distinct with no keys");
+            }
+        }
+    }
+
+    /** A traversal's labels: at least one, distinct, each a name or {@code <table>.<column>}. */
+    private static List<String> checkLabels(List<String> labels) {
+        labels = List.copyOf(labels);
+        if (labels.isEmpty()) {
+            throw new IllegalArgumentException("a traversal along no label");
+        }
+        if (new java.util.HashSet<>(labels).size() != labels.size()) {
+            throw new IllegalArgumentException("a traversal names a label twice: " + labels);
+        }
+        for (String l : labels) {
+            int dot = l.indexOf('.');
+            if (dot < 0) {
+                checkName("label", l);
+            } else {
+                checkName("label", l.substring(0, dot));
+                checkName("label", l.substring(dot + 1));
+            }
+        }
+        return labels;
+    }
+
+    /**
      * Checks a name as the catalog does: an ASCII letter or underscore, then ASCII letters, digits and underscores, at
      * most 128 characters.
      */

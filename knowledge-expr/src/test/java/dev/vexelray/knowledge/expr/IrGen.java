@@ -128,7 +128,7 @@ final class IrGen {
     }
 
     static Rel rel(Random r, int depth) {
-        int kind = r.nextInt(depth > 0 ? 13 : 2);
+        int kind = r.nextInt(depth > 0 ? 16 : 2);
         return switch (kind) {
             case 0 -> new Rel.Scan(name(r), name(r));
             case 1 -> new Rel.Under(name(r), name(r), expr(r, 1));
@@ -157,6 +157,21 @@ final class IrGen {
                 yield new Rel.Sort(rel(r, depth - 1), keys);
             }
             case 10 -> new Rel.Limit(rel(r, depth - 1), pick(r, 0L, 10L, Long.MAX_VALUE), pick(r, 0L, 3L));
+            case 11 -> {
+                String node = name(r);
+                String edge = r.nextBoolean() ? null : name(r);
+                yield new Rel.Expand(rel(r, depth - 1), name(r), name(r), labels(r), pick(r, Rel.Direction.values()),
+                        node.equals(edge) ? null : edge, node, pick(r, Rel.JoinKind.INNER, Rel.JoinKind.LEFT));
+            }
+            case 12 -> {
+                String node = name(r);
+                String d = r.nextBoolean() ? null : name(r);
+                int min = pick(r, 0, 1, 2, Rel.MAX_REACH);
+                yield new Rel.Reach(rel(r, depth - 1), name(r), name(r), labels(r), pick(r, Rel.Direction.values()),
+                        min, pick(r, min, Math.min(min + 3, Rel.MAX_REACH), Rel.MAX_REACH), node,
+                        node.equals(d) ? null : d);
+            }
+            case 13 -> new Rel.Distinct(rel(r, depth - 1), exprs(r, 1, 1));
             default -> {
                 List<Rel.FetchPath> paths = new ArrayList<>();
                 for (int i = 1 + r.nextInt(2); i > 0; i--) {
@@ -165,6 +180,15 @@ final class IrGen {
                 yield new Rel.Fetch(rel(r, depth - 1), paths);
             }
         };
+    }
+
+    /** One to three distinct labels: names, or table.column. */
+    static List<String> labels(Random r) {
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        for (int i = 1 + r.nextInt(3); i > 0; i--) {
+            out.add(r.nextBoolean() ? name(r) : name(r) + "." + name(r));
+        }
+        return List.copyOf(out);
     }
 
     private static List<Rel.Named> named(Random r, int min) {

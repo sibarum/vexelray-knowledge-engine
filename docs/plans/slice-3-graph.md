@@ -1,6 +1,6 @@
 # Slice 3: the graph
 
-Status: **in progress**: G1 and G2 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
+Status: **in progress**: G1 to G3 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
 [slice 2](slice-2-objects-and-queries.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -238,6 +238,19 @@ As built in G2 (§7.2, §7.3):
 
 `Expand`, `Reach` and `Distinct` join the relational nodes, with explicit, permanent tags in the binary form and
 their S-expression text forms. Round trips and refusals as for slice 2's nodes (§8.1).
+
+As built in G3:
+
+- **Tags 44, 45 and 46** are `Expand`, `Reach` and `Distinct`; a direction is a byte (out, in, both), an optional
+  binding a flag then its name. The text forms are
+  `(expand rel source graph (label ...) out|in|both edge-as|- node-as inner|left)`,
+  `(reach rel source graph (label ...) out|in|both min max node-as depth-as|-)` and `(distinct rel expr ...)`; `-`,
+  which is not a name, leaves a binding out.
+- **What the nodes refuse themselves**, so in both forms: no label, a label twice, a label that is neither a name nor
+  `<table>.<column>`; a hop binding its edge and node as one name, a reach its node and depth; a reach outside
+  `0 <= min <= max <= 64` (`Rel.MAX_REACH`); a distinct with no keys. A reach's depth binding is optional, as an
+  expand's edge binding is. Whether a graph, label or direction fits the source is the analyser's (G4).
+- Until G4 and G5 the planner refuses the three nodes with an `EngineException` naming the step that plans them.
 
 ### 7.5 Analysis and adjacency paths (`knowledge-query`)
 

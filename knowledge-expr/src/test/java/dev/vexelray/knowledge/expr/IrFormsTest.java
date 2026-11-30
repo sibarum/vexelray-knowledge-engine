@@ -63,6 +63,72 @@ final class IrFormsTest {
     }
 
     @Test
+    void traversalsReadAsWritten() {
+        Rel scan = new Rel.Filter(new Rel.Scan("person", "p"),
+                new Expr.Cmp(Expr.CmpOp.EQ, new Expr.Col("p", "name"), new Expr.Lit(ColumnType.TEXT, "Ada")));
+        Rel reach = IrText.parseRel("(reach (filter (scan person p) (= p.name \"Ada\")) p org (knows) both 1 3 q d)");
+        assertEquals(new Rel.Reach(scan, "p", "org", List.of("knows"), Rel.Direction.BOTH, 1, 3, "q", "d"), reach);
+        Rel expand = IrText.parseRel("(expand (scan person p) p org (authored person.team) out a r left)");
+        assertEquals(new Rel.Expand(new Rel.Scan("person", "p"), "p", "org", List.of("authored", "person.team"),
+                Rel.Direction.OUT, "a", "r", Rel.JoinKind.LEFT), expand);
+        Rel bare = IrText.parseRel("(expand (scan person p) p org (knows) in - q inner)");
+        assertEquals(null, ((Rel.Expand) bare).edgeAs(), "- leaves the edge unbound");
+        assertEquals("(expand (scan person p) p org (knows) in - q inner)", IrText.print(bare));
+        Rel distinct = IrText.parseRel("(distinct (reach (scan person p) p org (knows) out 0 64 q -) q.name)");
+        assertEquals(new Rel.Distinct(new Rel.Reach(new Rel.Scan("person", "p"), "p", "org", List.of("knows"),
+                Rel.Direction.OUT, 0, 64, "q", null), List.of(new Expr.Col("q", "name"))), distinct);
+        for (Rel rel : List.of(reach, expand, bare, distinct)) {
+            assertEquals(rel, IrCodec.decodeRel(IrCodec.encode(rel)));
+        }
+    }
+
+    @Test
+    void traversalsRefuseWhatIsNotIr() {
+        String in = "(scan person p) p org ";
+        for (String bad : new String[] {
+                "(reach " + in + "(knows) both 1 65 q d)",              // beyond the deepest reach
+                "(reach " + in + "(knows) both 2 1 q d)",               // min above max
+                "(reach " + in + "(knows) both -1 3 q d)",              // below zero
+                "(reach " + in + "(knows) both 1 q d)",                 // no max
+                "(reach " + in + "(knows) sideways 1 3 q d)",           // no such direction
+                "(reach " + in + "() both 1 3 q d)",                    // no label
+                "(reach " + in + "(knows knows) both 1 3 q d)",         // a label twice
+                "(reach " + in + "(a.b.c) both 1 3 q d)",               // not a label
+                "(reach " + in + "(knows) both 1 3 q q)",               // node and depth as one name
+                "(reach " + in + "(knows) both 1 3 - d)",               // the node must be bound
+                "(reach " + in + "knows both 1 3 q d)",                 // labels are a list
+                "(expand " + in + "(knows) out e e inner)",             // edge and node as one name
+                "(expand " + in + "(knows) out e q outer)",
+                "(expand " + in + "(knows) out e q)",
+                "(expand (scan person p) p - (knows) out e q inner)",   // no graph
+                "(distinct (scan person p))"}) {
+            assertThrows(ExprException.class, () -> IrText.parseRel(bad), bad);
+        }
+        // The binary form refuses the same: a reach beyond the deepest, and an optional name's bad flag.
+        byte[] good = IrCodec.encode(new Rel.Reach(new Rel.Scan("person", "p"), "p", "org", List.of("knows"),
+                Rel.Direction.OUT, 1, 64, "q", null));
+        byte[] deep = good.clone();
+        int max = indexOfRun(deep, new byte[] {1, 64});
+        deep[max + 1] = 65;
+        assertThrows(MalformedException.class, () -> IrCodec.decodeRel(deep), "depth 65");
+        byte[] flag = good.clone();
+        flag[flag.length - 1] = 2;
+        assertThrows(MalformedException.class, () -> IrCodec.decodeRel(flag), "flag 2");
+        byte[] direction = good.clone();
+        direction[max - 1] = 3;
+        assertThrows(MalformedException.class, () -> IrCodec.decodeRel(direction), "direction 3");
+    }
+
+    private static int indexOfRun(byte[] b, byte[] run) {
+        for (int i = 0; i + run.length <= b.length; i++) {
+            if (Arrays.equals(Arrays.copyOfRange(b, i, i + run.length), run)) {
+                return i;
+            }
+        }
+        throw new AssertionError("not found");
+    }
+
+    @Test
     void theTextFormRefusesWhatIsNotIr() {
         for (String bad : new String[] {"", "(", ")", "(>= age)", "(frob a b)", "null", "(null nosuch)",
                 "(int4 5000000000)", "(and a)", "(bool maybe)", "(uuid \"x\")", "(get a int4)", "a b",

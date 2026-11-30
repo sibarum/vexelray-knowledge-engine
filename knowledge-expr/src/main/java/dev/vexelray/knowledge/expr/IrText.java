@@ -39,6 +39,10 @@ import java.util.UUID;
  *   (follow rel source reference as inner|left)
  *   (group rel as (keys (name expr) ...) (aggs (name count|sum|min|max|avg [expr]) ...))
  *   (sort rel (asc expr) (desc expr) ...) (limit rel count offset) (fetch rel (source reference ...) ...)
+ * traversals (slice 3 plan §7.4); - for a binding left out
+ *   (expand rel source graph (label ...) out|in|both edge-as|- node-as inner|left)
+ *   (reach rel source graph (label ...) out|in|both min max node-as depth-as|-)
+ *   (distinct rel expr ...)
  * </pre>
  */
 public final class IrText {
@@ -259,6 +263,33 @@ public final class IrText {
                 rel(out, l.input());
                 out.append(' ').append(l.count()).append(' ').append(l.offset()).append(')');
             }
+            case Rel.Expand x -> {
+                out.append("(expand ");
+                rel(out, x.input());
+                out.append(' ').append(x.source()).append(' ').append(x.graph()).append(' ');
+                labels(out, x.labels());
+                out.append(' ').append(x.direction().name().toLowerCase(Locale.ROOT)).append(' ')
+                        .append(x.edgeAs() == null ? ABSENT : x.edgeAs()).append(' ').append(x.nodeAs()).append(' ')
+                        .append(x.kind().name().toLowerCase(Locale.ROOT)).append(')');
+            }
+            case Rel.Reach x -> {
+                out.append("(reach ");
+                rel(out, x.input());
+                out.append(' ').append(x.source()).append(' ').append(x.graph()).append(' ');
+                labels(out, x.labels());
+                out.append(' ').append(x.direction().name().toLowerCase(Locale.ROOT)).append(' ').append(x.min())
+                        .append(' ').append(x.max()).append(' ').append(x.nodeAs()).append(' ')
+                        .append(x.depthAs() == null ? ABSENT : x.depthAs()).append(')');
+            }
+            case Rel.Distinct x -> {
+                out.append("(distinct ");
+                rel(out, x.input());
+                for (Expr k : x.keys()) {
+                    out.append(' ');
+                    expr(out, k);
+                }
+                out.append(')');
+            }
             case Rel.Fetch f -> {
                 out.append("(fetch ");
                 rel(out, f.input());
@@ -272,6 +303,13 @@ public final class IrText {
                 out.append(')');
             }
         }
+    }
+
+    /** What the text form writes for a binding a traversal leaves out: not a name, so never one. */
+    private static final String ABSENT = "-";
+
+    private static void labels(StringBuilder out, List<String> labels) {
+        out.append('(').append(String.join(" ", labels)).append(')');
     }
 
     private static void named(StringBuilder out, List<Rel.Named> outputs) {
@@ -739,8 +777,41 @@ public final class IrText {
                 }
                 yield new Rel.Fetch(rel(it.get(1)), paths);
             }
+            case "expand" -> {
+                arity(l, 9);
+                yield new Rel.Expand(rel(it.get(1)), word(it.get(2), "a source"), word(it.get(3), "a graph"),
+                        labels(it.get(4)), enumOf(Rel.Direction.values(), it.get(5)), optional(it.get(6)),
+                        word(it.get(7), "a name"), kind(it.get(8)));
+            }
+            case "reach" -> {
+                arity(l, 10);
+                yield new Rel.Reach(rel(it.get(1)), word(it.get(2), "a source"), word(it.get(3), "a graph"),
+                        labels(it.get(4)), enumOf(Rel.Direction.values(), it.get(5)), integer(it.get(6)),
+                        integer(it.get(7)), word(it.get(8), "a name"), optional(it.get(9)));
+            }
+            case "distinct" -> {
+                if (it.size() < 3) {
+                    throw bad(l, "distinct needs keys");
+                }
+                yield new Rel.Distinct(rel(it.get(1)), exprs(it.subList(2, it.size())));
+            }
             default -> throw bad(it.getFirst(), "unknown relation " + op);
         };
+    }
+
+    private static List<String> labels(Sx sx) {
+        Lst ll = list(sx, "(label ...)");
+        List<String> out = new ArrayList<>();
+        for (Sx label : ll.items()) {
+            out.add(word(label, "a label"));
+        }
+        return out;
+    }
+
+    /** A binding a traversal may leave out: a name, or {@code -} for none. */
+    private static String optional(Sx sx) {
+        String w = word(sx, "a name or -");
+        return w.equals(ABSENT) ? null : w;
     }
 
     private static List<Rel.Named> named(List<Sx> items) {

@@ -109,6 +109,9 @@ public final class Planner {
                     extension(build(input), source, extension, null, false);
             case Rel.GroupBy(Rel input, List<Rel.Named> keys, List<Rel.Agg> aggregates, String as) ->
                     group(build(input), keys, aggregates, as);
+            case Rel.Expand x -> throw new EngineException("traversals are not planned yet (slice 3, G4)");
+            case Rel.Reach x -> throw new EngineException("traversals are not planned yet (slice 3, G5)");
+            case Rel.Distinct x -> throw new EngineException("distinct is not planned yet (slice 3, G4)");
         };
     }
 

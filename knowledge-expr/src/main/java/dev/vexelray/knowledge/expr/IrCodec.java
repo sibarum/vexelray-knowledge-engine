@@ -67,12 +67,16 @@ public final class IrCodec {
     private static final int SORT = 41;
     private static final int LIMIT = 42;
     private static final int FETCH = 43;
+    private static final int EXPAND = 44;
+    private static final int REACH = 45;
+    private static final int DISTINCT = 46;
 
     private static final Expr.CmpOp[] CMP_OPS = {Expr.CmpOp.EQ, Expr.CmpOp.NE, Expr.CmpOp.LT, Expr.CmpOp.LE,
             Expr.CmpOp.GT, Expr.CmpOp.GE};
     private static final Expr.ArithOp[] ARITH_OPS = {Expr.ArithOp.ADD, Expr.ArithOp.SUB, Expr.ArithOp.MUL,
             Expr.ArithOp.DIV, Expr.ArithOp.MOD};
     private static final Rel.JoinKind[] JOIN_KINDS = {Rel.JoinKind.INNER, Rel.JoinKind.LEFT};
+    private static final Rel.Direction[] DIRECTIONS = {Rel.Direction.OUT, Rel.Direction.IN, Rel.Direction.BOTH};
     private static final Rel.AggFn[] AGG_FNS = {Rel.AggFn.COUNT, Rel.AggFn.SUM, Rel.AggFn.MIN, Rel.AggFn.MAX,
             Rel.AggFn.AVG};
 
@@ -282,6 +286,31 @@ public final class IrCodec {
                 Varint.write(out, l.count());
                 Varint.write(out, l.offset());
             }
+            case Rel.Expand x -> {
+                rel(out.writeByte(EXPAND), x.input());
+                text(out, x.source());
+                text(out, x.graph());
+                labels(out, x.labels());
+                out.writeByte(code(DIRECTIONS, x.direction()));
+                optional(out, x.edgeAs());
+                text(out, x.nodeAs());
+                out.writeByte(code(JOIN_KINDS, x.kind()));
+            }
+            case Rel.Reach x -> {
+                rel(out.writeByte(REACH), x.input());
+                text(out, x.source());
+                text(out, x.graph());
+                labels(out, x.labels());
+                out.writeByte(code(DIRECTIONS, x.direction()));
+                Varint.write(out, x.min());
+                Varint.write(out, x.max());
+                text(out, x.nodeAs());
+                optional(out, x.depthAs());
+            }
+            case Rel.Distinct x -> {
+                rel(out.writeByte(DISTINCT), x.input());
+                exprs(out, x.keys());
+            }
             case Rel.Fetch f -> {
                 rel(out.writeByte(FETCH), f.input());
                 Varint.write(out, f.paths().size());
@@ -293,6 +322,21 @@ public final class IrCodec {
                     }
                 }
             }
+        }
+    }
+
+    private static void labels(ByteWriter out, List<String> labels) {
+        Varint.write(out, labels.size());
+        for (String l : labels) {
+            text(out, l);
+        }
+    }
+
+    /** A name a node may leave out: a flag, then the name if present. */
+    private static void optional(ByteWriter out, String name) {
+        out.writeByte(name == null ? 0 : 1);
+        if (name != null) {
+            text(out, name);
         }
     }
 
@@ -438,8 +482,39 @@ public final class IrCodec {
                 }
                 yield new Rel.Fetch(input, paths);
             }
+            case EXPAND -> new Rel.Expand(rel(in, d), text(in), text(in), labels(in), of(DIRECTIONS, in),
+                    optional(in), text(in), of(JOIN_KINDS, in));
+            case REACH -> new Rel.Reach(rel(in, d), text(in), text(in), labels(in), of(DIRECTIONS, in), depth(in),
+                    depth(in), text(in), optional(in));
+            case DISTINCT -> new Rel.Distinct(rel(in, d), exprs(in, d));
             default -> throw new MalformedException("relation tag " + tag);
         };
+    }
+
+    private static List<String> labels(ByteReader in) {
+        int n = Varint.readLength(in, in.remaining());
+        List<String> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            out.add(text(in));
+        }
+        return out;
+    }
+
+    private static String optional(ByteReader in) {
+        int has = in.readByte();
+        if (has > 1) {
+            throw new MalformedException("optional name flag " + has);
+        }
+        return has == 1 ? text(in) : null;
+    }
+
+    /** A reach's depth bound; the node checks the range, this only that it is an int. */
+    private static int depth(ByteReader in) {
+        long v = Varint.read(in);
+        if (v < 0 || v > Integer.MAX_VALUE) {
+            throw new MalformedException("a reach depth of " + v);
+        }
+        return (int) v;
     }
 
     private static List<Rel.Named> named(ByteReader in, int depth) {
