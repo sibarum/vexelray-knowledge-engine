@@ -1,6 +1,8 @@
 package dev.vexelray.knowledge.api;
 
 import dev.vexelray.knowledge.api.entity.EntityType;
+import dev.vexelray.knowledge.api.entity.Extension;
+import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Ref;
 
 import java.util.Optional;
@@ -69,6 +71,39 @@ public interface Txn extends AutoCloseable {
 
     /** Deletes the entity a reference names, following the delete rules of the references to it. */
     void delete(Ref<?> ref);
+
+    // ---- hierarchies and extensions (slice 2 plan §7.6) ----
+
+    /**
+     * Moves an entity of a hierarchical type, and its whole subtree, under {@code newParent}: every row is deleted and
+     * written again under its new storage key. IDs do not change, and neither do references into the subtree.
+     *
+     * @throws EngineException if the type has no parent, either entity does not exist, or the new parent is not of
+     *                         the parent's type
+     */
+    void reparent(Ref<?> ref, Ref<?> newParent);
+
+    /**
+     * The entities of {@code type} in the subtree under {@code ancestor}, in storage-key order: one range scan.
+     *
+     * @throws EngineException if {@code type} does not descend from the ancestor's type
+     */
+    <T> java.util.List<T> under(Ref<?> ancestor, EntityType<T> type);
+
+    /** The rows of {@code table} in the subtree under the entity {@code ancestor}, in storage-key order. */
+    RowCursor scanUnder(String table, Id ancestor);
+
+    /**
+     * Gives the entity {@code base} the extension, replacing one of the same type it has. The base must exist when
+     * the transaction commits.
+     */
+    <B, X extends Extension<B>> void promote(Ref<B> base, X extension);
+
+    /** The entity's extension of {@code type}, if it has been promoted to it. */
+    <B, X extends Extension<B>> Optional<X> extension(Ref<B> base, ExtensionType<X, B> type);
+
+    /** Takes the extension of {@code type} away from the entity, whether or not it has it. */
+    <B, X extends Extension<B>> void demote(Ref<B> base, ExtensionType<X, B> type);
 
     /** Commits, waiting until the outcome is durable. A transaction commits at most once. */
     Outcome commit(CommitOptions options);

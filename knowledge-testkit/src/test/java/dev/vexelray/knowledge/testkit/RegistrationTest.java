@@ -21,6 +21,7 @@ import dev.vexelray.knowledge.testkit.evolve.MemberIndexAdded_;
 import dev.vexelray.knowledge.testkit.evolve.MemberIndexChanged_;
 import dev.vexelray.knowledge.testkit.evolve.MemberIndexRemoved_;
 import dev.vexelray.knowledge.testkit.evolve.MemberNullable_;
+import dev.vexelray.knowledge.testkit.evolve.MemberParented_;
 import dev.vexelray.knowledge.testkit.evolve.MemberRefAdded;
 import dev.vexelray.knowledge.testkit.evolve.MemberRefAdded_;
 import dev.vexelray.knowledge.testkit.evolve.MemberRemoved_;
@@ -198,6 +199,7 @@ final class RegistrationTest {
         refused(e, MemberNullable_.TYPE, "member.name: not null → nullable");
         refused(e, MemberIndexRemoved_.TYPE, "index member_name: removed");
         refused(e, MemberIndexChanged_.TYPE, "index member_name: on [name] → unique on [name]");
+        refused(e, MemberParented_.TYPE, "member: parent null → club");
         assertEquals(MemberV1_.TYPE.table(), e.table("member").orElseThrow(), "nothing was applied");
         // Two types of one table in one schema.
         assertThrows(EngineException.class, () -> e.register(of(MemberV1_.TYPE, MemberV2_.TYPE)));

@@ -45,14 +45,23 @@ public final class Catalog {
      *
      * @param indexIds the object id of each of {@link TableDef#allIndexes}: the declared indexes, then the reverse
      *                 indexes of its references
+     * @param idIndexId the object id of its ID index (ID to storage key, slice 2 plan §7.6) if it is hierarchical,
+     *                  else 0
      */
-    public record Table(int id, TableDef def, List<Integer> indexIds) {
+    public record Table(int id, TableDef def, List<Integer> indexIds, int idIndexId) {
 
         public Table {
             indexIds = List.copyOf(indexIds);
             if (indexIds.size() != def.allIndexes().size()) {
                 throw new IllegalArgumentException("one object id per index");
             }
+            if ((idIndexId != 0) != def.hierarchical()) {
+                throw new IllegalArgumentException("an ID index if and only if hierarchical");
+            }
+        }
+
+        public Table(int id, TableDef def, List<Integer> indexIds) {
+            this(id, def, indexIds, 0);
         }
 
         /** The object id of the index named {@code index}, or -1. */
@@ -95,6 +104,31 @@ public final class Catalog {
             return Optional.empty();
         }
 
+        /** The extension tables of the table named {@code base}, by id. */
+        public List<Table> extensionsOf(String base) {
+            List<Table> out = new ArrayList<>();
+            for (Table t : byName.values()) {
+                if (base.equals(t.def().extensionOf())) {
+                    out.add(t);
+                }
+            }
+            out.sort(java.util.Comparator.comparingInt(Table::id));
+            return out;
+        }
+
+        /** Whether {@code descendant} is {@code ancestor} or below it, following parents. */
+        public boolean descends(String descendant, String ancestor) {
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (String t = descendant; t != null && seen.add(t); ) {
+                if (t.equals(ancestor)) {
+                    return true;
+                }
+                Table table = byName.get(t);
+                t = table == null || !table.def().hierarchical() ? null : table.def().parentRef().target();
+            }
+            return false;
+        }
+
         /** Every reference to the table named {@code target}: each referring table with its reference. */
         public List<Map.Entry<Table, RefDef>> referencesTo(String target) {
             List<Map.Entry<Table, RefDef>> out = new ArrayList<>();
@@ -112,8 +146,11 @@ public final class Catalog {
     }
 
     static final byte[] SEQUENCE_ROW = Keys.encode(List.of(ColumnType.INT4), List.of(0));
-    /** Format 2 adds each index's object id; format 3 references, their reverse indexes' ids, and checks as IR. */
-    private static final int FORMAT = 3;
+    /**
+     * Format 2 adds each index's object id; format 3 references, their reverse indexes' ids, and checks as IR; format
+     * 4 the parent, the extension's base and the ID index's object id.
+     */
+    private static final int FORMAT = 4;
 
     /** Decoded schemas by their version: the commit timestamp of every visible $table row, in key order. */
     private final Map<List<Timestamp>, Schema> cache = new LinkedHashMap<>(16, 0.75f, true) {
@@ -210,8 +247,13 @@ public final class Catalog {
             Varint.write(out, ir.length);
             out.writeBytes(ir);
         }
+        text(out, d.parent() == null ? "" : d.parent());
+        text(out, d.extensionOf() == null ? "" : d.extensionOf());
         for (int indexId : t.indexIds) {
             Varint.write(out, indexId);
+        }
+        if (d.hierarchical()) {
+            Varint.write(out, t.idIndexId);
         }
         return out.toByteArray();
     }
@@ -238,7 +280,7 @@ public final class Catalog {
         try {
             ByteReader in = new ByteReader(row);
             long format = Varint.read(in);
-            if (format != FORMAT && format != 2) {
+            if (format < 2 || format > FORMAT) {
                 throw new StoreCorruptedException("a $table row has format " + format);
             }
             int id = Varint.readLength(in, Integer.MAX_VALUE);
@@ -269,15 +311,24 @@ public final class Catalog {
                     checks.add(new CheckDef(check, IrText.print(expr)));
                 }
             }
-            TableDef def = new TableDef(name, columns, indexes, references, checks);
+            String parent = null;
+            String extensionOf = null;
+            if (format >= 4) {
+                parent = text(in);
+                extensionOf = text(in);
+                parent = parent.isEmpty() ? null : parent;
+                extensionOf = extensionOf.isEmpty() ? null : extensionOf;
+            }
+            TableDef def = new TableDef(name, columns, indexes, references, checks, parent, extensionOf);
             List<Integer> indexIds = new ArrayList<>();
             for (int k = 0; k < def.allIndexes().size(); k++) {
                 indexIds.add(Varint.readLength(in, Integer.MAX_VALUE));
             }
+            int idIndexId = def.hierarchical() ? Varint.readLength(in, Integer.MAX_VALUE) : 0;
             if (in.hasRemaining()) {
                 throw new StoreCorruptedException("bytes after a $table row");
             }
-            return new Table(id, def, indexIds);
+            return new Table(id, def, indexIds, idIndexId);
         } catch (MalformedException | IllegalArgumentException e) {
             throw new StoreCorruptedException("a $table row: " + e.getMessage());
         }

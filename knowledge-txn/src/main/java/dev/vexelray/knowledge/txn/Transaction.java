@@ -15,7 +15,10 @@ import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.EntityType;
+import dev.vexelray.knowledge.api.entity.Extension;
+import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.encoding.ByteWriter;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.encoding.MalformedException;
 import dev.vexelray.knowledge.encoding.RowCodec;
@@ -56,6 +59,12 @@ import java.util.concurrent.CompletableFuture;
  * under a guard after the snapshot. This is the well-formedness {@code proofs/KnowledgeProofs/References.lean}
  * assumes of each commit, from which no committed state has a dangling reference. Check constraints are evaluated
  * at commit on the final rows too.
+ *
+ * <p><b>Storage keys</b> (slice 2 plan §7.6). A row's storage key is its ID, except in two kinds of table. A row of a
+ * hierarchical table is keyed by its parent's storage key followed by its own ID, so a subtree is one range per table,
+ * and the table's ID index maps each ID to that key; a row is found by ID through it. A row of an extension table is
+ * keyed by its base entity's storage key. A row is identified by table and ID everywhere else: in indexes, in
+ * references, in the rows this transaction has written.
  */
 final class Transaction implements Txn {
 
@@ -123,6 +132,68 @@ final class Transaction implements Txn {
         return t;
     }
 
+    // ---- storage keys ----
+
+    /**
+     * The storage key of row {@code id} of {@code t} in this transaction's view: its ID; for a hierarchical table what
+     * its ID index says; for an extension, its base's key. {@code null} if a hierarchical row (or the base of an
+     * extension row) does not exist.
+     */
+    private byte[] rowKey(Catalog.Table t, Id id, Timestamp at) {
+        if (t.def().extensionOf() != null) {
+            return rowKey(table(t.def().extensionOf(), at), id, at);
+        }
+        if (!t.def().hierarchical()) {
+            return idKey(id);
+        }
+        return read(t.idIndexId(), idKey(id), at, t.def().name() + "'s ID index");
+    }
+
+    /** The storage key a row of {@code t} with ID {@code id} gets when it is first written as {@code row}. */
+    private byte[] newKey(Catalog.Table t, Id id, Row row, Timestamp at) {
+        if (t.def().extensionOf() != null) {
+            byte[] key = rowKey(t, id, at);
+            if (key == null) {
+                throw new EngineException(t.def().extensionOf() + " " + id + ", which " + t.def().name()
+                        + " extends, does not exist");
+            }
+            return key;
+        }
+        if (!t.def().hierarchical()) {
+            return idKey(id);
+        }
+        RefDef p = t.def().parentRef();
+        Id parent = (Id) row.get(t.def().columnIndex(p.column()));
+        byte[] parentKey = rowKey(table(p.target(), at), parent, at);
+        if (parentKey == null) {
+            throw new EngineException("the parent of " + t.def().name() + " " + id + ", " + p.target() + " " + parent
+                    + ", does not exist; write it first");
+        }
+        return concat(parentKey, idKey(id));
+    }
+
+    /** The value of {@code key} of object {@code objectId} in this transaction's view; {@code null} if none. */
+    private byte[] read(int objectId, byte[] key, Timestamp at, String what) {
+        CommitRecord.Write own = writes.get(new CommitRequest.ObjectKey(objectId, key));
+        if (own != null) {
+            return own.isTombstone() ? null : own.value();
+        }
+        CommitRequest.KeyRead read = new CommitRequest.KeyRead(objectId, key);
+        shard.serve(read, at);
+        reads.add(read);
+        try {
+            return shard.store.get(objectId, key, at);
+        } catch (IOException e) {
+            throw new EngineException("reading " + what, e);
+        }
+    }
+
+    /** The row of {@code t} stored under {@code key}, in this transaction's view; {@code null} if none. */
+    private Row rowAt(Catalog.Table t, byte[] key, Timestamp at) {
+        byte[] value = read(t.id(), key, at, t.def().name());
+        return value == null ? null : decode(t, value);
+    }
+
     // ---- writes ----
 
     @Override
@@ -130,8 +201,11 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         Catalog.Table t = table(table, at);
         check(t, row, at);
+        if (t.def().extensionOf() != null) {
+            throw new EngineException(table + " is an extension: promote its base, or update it by the base's ID");
+        }
         Id id = shard.generator.next(t.id());
-        write(t, id, null, row, at);                    // a fresh ID: there is no row before it
+        writeRow(t, id, null, newKey(t, id, row, at), null, row, at);   // a fresh ID: no row before it
         return id;
     }
 
@@ -140,7 +214,24 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         Catalog.Table t = table(table, at);
         check(t, row, at);
-        write(t, id, current(t, id, at), row, at);
+        upsert(t, id, row, at);
+    }
+
+    /** Writes row {@code id} of {@code t}, whether or not it exists. A hierarchical row keeps its parent. */
+    private void upsert(Catalog.Table t, Id id, Row row, Timestamp at) {
+        byte[] key = rowKey(t, id, at);
+        Row before = key == null ? null : rowAt(t, key, at);
+        if (before == null) {
+            writeRow(t, id, key, newKey(t, id, row, at), null, row, at);
+            return;
+        }
+        if (t.def().hierarchical()) {
+            int p = t.def().columnIndex(t.def().parent());
+            if (!before.get(p).equals(row.get(p))) {
+                throw new EngineException(t.def().name() + " " + id + " would change its parent; use reparent");
+            }
+        }
+        writeRow(t, id, key, key, before, row, at);
     }
 
     @Override
@@ -168,16 +259,31 @@ final class Transaction implements Txn {
         }
     }
 
-    /** Writes row {@code id} of {@code t} from {@code before} to {@code after} ({@code null} for none), with its index entries. */
-    private void write(Catalog.Table t, Id id, Row before, Row after, Timestamp at) {
-        byte[] key = key(id);
-        buffer(new CommitRecord.Write(t.id(), key, after == null ? null : RowCodec.encode(t.def().types(), after)));
+    /**
+     * Writes row {@code id} of {@code t} from {@code before}, stored under {@code oldKey}, to {@code after}, stored under
+     * {@code newKey}; either side may be {@code null} for none. Writes the index entries that change, and the ID index
+     * entry of a hierarchical row whose key changes.
+     */
+    private void writeRow(Catalog.Table t, Id id, byte[] oldKey, byte[] newKey, Row before, Row after, Timestamp at) {
+        if (oldKey != null && (newKey == null || !Arrays.equals(oldKey, newKey))) {
+            buffer(CommitRecord.Write.delete(t.id(), oldKey));
+        }
+        if (newKey != null && after != null) {
+            buffer(new CommitRecord.Write(t.id(), newKey, RowCodec.encode(t.def().types(), after)));
+        }
         for (SecondaryIndex index : shard.indexes(t)) {
             for (CommitRecord.Write w : index.changes(id, before, after)) {
                 buffer(w);
             }
         }
-        rows.put(new CommitRequest.ObjectKey(t.id(), key), new Written(t, id, after));
+        if (t.def().hierarchical()) {
+            if (after == null) {
+                buffer(CommitRecord.Write.delete(t.idIndexId(), idKey(id)));
+            } else if (oldKey == null || !Arrays.equals(oldKey, newKey)) {
+                buffer(new CommitRecord.Write(t.idIndexId(), idKey(id), newKey));
+            }
+        }
+        rows.put(new CommitRequest.ObjectKey(t.id(), idKey(id)), new Written(t, id, after));
         guards.putIfAbsent(t.id(), t.catalogKey());
         if (firstWrite == null) {
             firstWrite = at;
@@ -185,12 +291,24 @@ final class Transaction implements Txn {
     }
 
     /**
-     * Deletes row {@code id} of {@code t} and applies the {@code CASCADE} and {@code SET_NULL} rules of the references
-     * to it, recursively. {@code RESTRICT} is checked at commit, against the final writes.
+     * Deletes row {@code id} of {@code t}, its extensions, and applies the {@code CASCADE} and {@code SET_NULL} rules of
+     * the references to it, recursively; a child in a hierarchy is a referrer through its parent reference.
+     * {@code RESTRICT} is checked at commit, against the final writes.
      */
     private void deleteRow(Catalog.Table t, Id id, Timestamp at) {
-        Row before = current(t, id, at);
-        write(t, id, before, null, at);
+        byte[] key = rowKey(t, id, at);
+        if (key != null) {
+            deleteAt(t, id, key, at);
+        }
+    }
+
+    private void deleteAt(Catalog.Table t, Id id, byte[] key, Timestamp at) {
+        Row before = rowAt(t, key, at);
+        writeRow(t, id, key, null, before, null, at);
+        // Every extension row goes, written even when there is none, so a concurrent promote conflicts.
+        for (Catalog.Table x : schema(at).extensionsOf(t.def().name())) {
+            deleteAt(x, id, key, at);
+        }
         if (before == null) {
             return;                                     // nothing was there, so nothing refers to it
         }
@@ -204,14 +322,15 @@ final class Transaction implements Txn {
                 if (r.onDelete() == DeleteRule.CASCADE) {
                     deleteRow(referrer, rid, at);
                 } else {
-                    Row row = current(referrer, rid, at);
+                    byte[] rk = rowKey(referrer, rid, at);
+                    Row row = rk == null ? null : rowAt(referrer, rk, at);
                     if (row != null) {
                         List<Object> values = new ArrayList<>(row.size());
                         for (int i = 0; i < row.size(); i++) {
                             values.add(row.get(i));
                         }
                         values.set(referrer.def().columnIndex(r.column()), null);
-                        write(referrer, rid, row, Row.of(values), at);
+                        writeRow(referrer, rid, rk, rk, row, Row.of(values), at);
                     }
                 }
             }
@@ -243,12 +362,152 @@ final class Transaction implements Txn {
         writes.put(new CommitRequest.ObjectKey(w.objectId(), w.key()), w);
     }
 
+    // ---- hierarchies ----
+
+    @Override
+    public void reparent(Ref<?> ref, Ref<?> newParent) {
+        Timestamp at = statement();
+        Catalog.Table t = tableOf(ref.id(), at);
+        if (!t.def().hierarchical()) {
+            throw new EngineException(t.def().name() + " has no parent");
+        }
+        RefDef p = t.def().parentRef();
+        Catalog.Table parentTable = table(p.target(), at);
+        if (newParent.id().classifier() != parentTable.id()) {
+            throw new EngineException(newParent.id() + " is not a " + p.target() + ", the parent of " + t.def().name());
+        }
+        byte[] oldKey = rowKey(t, ref.id(), at);
+        Row before = oldKey == null ? null : rowAt(t, oldKey, at);
+        if (before == null) {
+            throw new EngineException(t.def().name() + " " + ref.id() + " does not exist");
+        }
+        byte[] parentKey = rowKey(parentTable, newParent.id(), at);
+        if (parentKey == null || rowAt(parentTable, parentKey, at) == null) {
+            throw new EngineException(p.target() + " " + newParent.id() + " does not exist");
+        }
+        List<Object> values = new ArrayList<>(before.size());
+        for (int i = 0; i < before.size(); i++) {
+            values.add(before.get(i));
+        }
+        values.set(t.def().columnIndex(p.column()), newParent.id());
+        move(t, ref.id(), oldKey, concat(parentKey, idKey(ref.id())), before, Row.of(values), at);
+    }
+
+    /** Moves row {@code id} of {@code t}, its extensions and its subtree from {@code oldKey} to {@code newKey}. */
+    private void move(Catalog.Table t, Id id, byte[] oldKey, byte[] newKey, Row before, Row after, Timestamp at) {
+        // Children first: they are found through the reverse index of their parent reference, by ID, and their
+        // keys through their own ID index, so the order matters only for reading the old keys.
+        for (Map.Entry<Catalog.Table, RefDef> e : schema(at).referencesTo(t.def().name())) {
+            Catalog.Table child = e.getKey();
+            if (!e.getValue().column().equals(child.def().parent())) {
+                continue;
+            }
+            for (Id cid : referrers(child, e.getValue(), id, at)) {
+                byte[] childKey = rowKey(child, cid, at);
+                Row row = rowAt(child, childKey, at);
+                move(child, cid, childKey, concat(newKey, idKey(cid)), row, row, at);
+            }
+        }
+        for (Catalog.Table x : schema(at).extensionsOf(t.def().name())) {
+            Row row = rowAt(x, oldKey, at);
+            if (row != null) {
+                writeRow(x, id, oldKey, newKey, row, row, at);
+            }
+        }
+        writeRow(t, id, oldKey, newKey, before, after, at);
+    }
+
+    @Override
+    public <T> List<T> under(Ref<?> ancestor, EntityType<T> type) {
+        Timestamp at = statement();
+        shard.registry.require(type.javaType(), type);
+        Catalog.Table t = table(type.table().name(), at);
+        Registry.Mapping mapping = shard.registry.mapping(t, type);
+        List<T> out = new ArrayList<>();
+        for (Map.Entry<Id, Row> e : subtree(t, ancestor.id(), at)) {
+            out.add(type.fromRow(e.getKey(), mapping.fromStored(e.getValue())));
+        }
+        return out;
+    }
+
+    @Override
+    public RowCursor scanUnder(String table, Id ancestor) {
+        Timestamp at = statement();
+        return cursor(subtree(table(table, at), ancestor, at).iterator());
+    }
+
+    /** The rows of {@code t} whose storage keys begin with the entity {@code ancestor}'s, in key order. */
+    private List<Map.Entry<Id, Row>> subtree(Catalog.Table t, Id ancestor, Timestamp at) {
+        Catalog.Table a = tableOf(ancestor, at);
+        if (a.id() == t.id() || !schema(at).descends(t.def().name(), a.def().name())) {
+            throw new EngineException(t.def().name() + " is not below " + a.def().name() + " in a hierarchy");
+        }
+        byte[] prefix = rowKey(a, ancestor, at);
+        List<Map.Entry<Id, Row>> out = new ArrayList<>();
+        if (prefix == null) {
+            return out;
+        }
+        for (Map.Entry<byte[], byte[]> e : range(t.id(), prefix, Keys.prefixEnd(prefix), at).entrySet()) {
+            out.add(Map.entry((Id) Keys.decode(e.getKey()).getLast(), decode(t, e.getValue())));
+        }
+        return out;
+    }
+
+    // ---- extensions ----
+
+    @Override
+    public <B, X extends Extension<B>> void promote(Ref<B> base, X extension) {
+        if (extension == null) {
+            throw new EngineException("promote to null");
+        }
+        Timestamp at = statement();
+        ExtensionType<?, ?> type = shard.registry.extensionTypeOf(extension);
+        Catalog.Table x = table(type.table().name(), at);
+        Catalog.Table b = table(x.def().extensionOf(), at);
+        if (base.id().classifier() != b.id()) {
+            throw new EngineException(base.id() + " is not a " + b.def().name() + ", which " + x.def().name()
+                    + " extends");
+        }
+        Row row;
+        try {
+            row = shard.registry.mapping(x, type.table(), type.javaType().getSimpleName())
+                    .toStored(rowOf(type, extension));
+        } catch (IllegalArgumentException e) {
+            throw new EngineException(type.javaType().getSimpleName() + ": " + e.getMessage(), e);
+        }
+        check(x, row, at);
+        upsert(x, base.id(), row, at);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <X extends Extension<B>, B> Row rowOf(ExtensionType<X, B> type, Object extension) {
+        return type.toRow((X) extension);
+    }
+
+    @Override
+    public <B, X extends Extension<B>> Optional<X> extension(Ref<B> base, ExtensionType<X, B> type) {
+        Timestamp at = statement();
+        shard.registry.require(type.javaType(), type);
+        Catalog.Table x = table(type.table().name(), at);
+        byte[] key = rowKey(x, base.id(), at);
+        Row row = key == null ? null : rowAt(x, key, at);
+        return row == null ? Optional.empty() : Optional.of(type.fromRow(
+                shard.registry.mapping(x, type.table(), type.javaType().getSimpleName()).fromStored(row)));
+    }
+
+    @Override
+    public <B, X extends Extension<B>> void demote(Ref<B> base, ExtensionType<X, B> type) {
+        Timestamp at = statement();
+        shard.registry.require(type.javaType(), type);
+        deleteRow(table(type.table().name(), at), base.id(), at);
+    }
+
     // ---- entities ----
 
     @Override
     public <T> Ref<T> newRef(EntityType<T> type) {
         Timestamp at = statement();
-        shard.registry.require(type);
+        shard.registry.require(type.javaType(), type);
         return Ref.of(shard.generator.next(table(type.table().name(), at).id()));
     }
 
@@ -276,7 +535,7 @@ final class Transaction implements Txn {
             throw new EngineException(type.javaType().getSimpleName() + ": " + e.getMessage(), e);
         }
         check(t, row, at);
-        write(t, id, current(t, id, at), row, at);
+        upsert(t, id, row, at);
     }
 
     @Override
@@ -299,20 +558,8 @@ final class Transaction implements Txn {
 
     /** Row {@code id} of {@code t} as this transaction sees it at {@code at}; {@code null} if none. */
     private Row current(Catalog.Table t, Id id, Timestamp at) {
-        byte[] key = key(id);
-        CommitRecord.Write own = writes.get(new CommitRequest.ObjectKey(t.id(), key));
-        if (own != null) {
-            return own.isTombstone() ? null : decode(t, own.value());
-        }
-        CommitRequest.KeyRead read = new CommitRequest.KeyRead(t.id(), key);
-        shard.serve(read, at);
-        reads.add(read);
-        try {
-            byte[] value = shard.store.get(t.id(), key, at);
-            return value == null ? null : decode(t, value);
-        } catch (IOException e) {
-            throw new EngineException("reading " + t.def().name() + " " + id, e);
-        }
+        byte[] key = rowKey(t, id, at);
+        return key == null ? null : rowAt(t, key, at);
     }
 
     @Override
@@ -328,7 +575,7 @@ final class Transaction implements Txn {
         TreeMap<byte[], byte[]> found = range(t.id(), new byte[0], null, at);
         List<Map.Entry<Id, Row>> out = new ArrayList<>();
         for (Map.Entry<byte[], byte[]> e : found.entrySet()) {
-            out.add(Map.entry((Id) Keys.decode(e.getKey()).getFirst(), decode(t, e.getValue())));
+            out.add(Map.entry((Id) Keys.decode(e.getKey()).getLast(), decode(t, e.getValue())));
         }
         return cursor(out.iterator());
     }
@@ -477,7 +724,7 @@ final class Transaction implements Txn {
 
     /**
      * Checks the final writes against the checks and references of their tables, adding the guards references need
-     * (slice 2 plan §7.4, §7.5).
+     * (slice 2 plan §7.4, §7.5). An extension row's base is checked and guarded like a reference's target.
      *
      * @return the first constraint violated, described; {@code null} if none
      */
@@ -495,23 +742,33 @@ final class Transaction implements Txn {
                         violated = "check " + name + "." + k.name() + " fails for " + w.id();
                     }
                 }
+                List<Target> targets = new ArrayList<>();
                 for (RefDef r : t.def().references()) {
-                    if (!(w.row().get(t.def().columnIndex(r.column())) instanceof Id v)) {
-                        continue;
+                    if (w.row().get(t.def().columnIndex(r.column())) instanceof Id v) {
+                        targets.add(new Target(r.target(), v, "reference " + name + "." + r.column() + " of " + w.id()
+                                + " names"));
                     }
-                    Catalog.Table target = s.table(r.target()).orElse(null);
+                }
+                if (t.def().extensionOf() != null) {
+                    targets.add(new Target(t.def().extensionOf(), w.id(), "extension " + name + " of"));
+                }
+                for (Target target0 : targets) {
+                    String targetName = target0.table();
+                    Id v = target0.id();
+                    String what = target0.what();
+                    Catalog.Table target = s.table(targetName).orElse(null);
                     if (target == null) {
-                        violated = violated != null ? violated : name + "." + r.column() + " references " + r.target()
-                                + ", which does not exist";
+                        violated = violated != null ? violated : what + " " + targetName + ", which does not exist";
                         continue;
                     }
-                    byte[] key = key(v);
-                    if (violated == null && current(target, v, at) == null) {
-                        violated = "reference " + name + "." + r.column() + " of " + w.id() + " names " + r.target()
-                                + " " + v + ", which does not exist";
+                    byte[] key = rowKey(target, v, at);
+                    if (violated == null && (key == null || rowAt(target, key, at) == null)) {
+                        violated = what + " " + targetName + " " + v + ", which does not exist";
                     }
-                    guardItems.putIfAbsent(new CommitRequest.ObjectKey(target.id(), key),
-                            new CommitRequest.KeyRead(target.id(), key));
+                    if (key != null) {
+                        guardItems.putIfAbsent(new CommitRequest.ObjectKey(target.id(), key),
+                                new CommitRequest.KeyRead(target.id(), key));
+                    }
                 }
             } else {
                 for (Map.Entry<Catalog.Table, RefDef> e : s.referencesTo(name)) {
@@ -533,6 +790,10 @@ final class Transaction implements Txn {
         return violated;
     }
 
+    /** A row a written row needs to exist: a reference's target or an extension's base, described. */
+    private record Target(String table, Id id, String what) {
+    }
+
     @Override
     public void close() {
         if (!finished) {
@@ -547,12 +808,19 @@ final class Transaction implements Txn {
         }
     }
 
-    private static byte[] key(Id id) {
+    private static byte[] idKey(Id id) {
         try {
             return Keys.encode(ID, List.of(id));
         } catch (IllegalArgumentException e) {
             throw new EngineException(e.getMessage(), e);
         }
+    }
+
+    private static byte[] concat(byte[] a, byte[] b) {
+        ByteWriter out = new ByteWriter();
+        out.writeBytes(a);
+        out.writeBytes(b);
+        return out.toByteArray();
     }
 
     private static Row decode(Catalog.Table t, byte[] value) {

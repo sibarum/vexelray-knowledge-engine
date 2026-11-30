@@ -12,4 +12,9 @@ public interface Schema {
 
     /** The types, in no particular order. */
     List<EntityType<?>> types();
+
+    /** The extension types, in no particular order. */
+    default List<ExtensionType<?, ?>> extensions() {
+        return List.of();
+    }
 }

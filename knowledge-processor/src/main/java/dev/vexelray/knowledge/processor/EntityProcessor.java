@@ -9,6 +9,7 @@ import dev.vexelray.knowledge.api.entity.Id;
 import dev.vexelray.knowledge.api.entity.Index;
 import dev.vexelray.knowledge.api.entity.Nullable;
 import dev.vexelray.knowledge.api.entity.OnDelete;
+import dev.vexelray.knowledge.api.entity.Parent;
 import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.expr.ExprException;
 import dev.vexelray.knowledge.expr.IrText;
@@ -48,7 +49,8 @@ import java.util.Set;
  *
  * <p>Everything §7.2 refuses is a compile error at the offending element. The emitter is plain string building.
  */
-@SupportedAnnotationTypes("dev.vexelray.knowledge.api.entity.Entity")
+// Every type: extensions are records implementing Extension<B>, found without an annotation.
+@SupportedAnnotationTypes("*")
 public final class EntityProcessor extends AbstractProcessor {
 
     private static final String API = "dev.vexelray.knowledge.api.";
@@ -91,13 +93,20 @@ public final class EntityProcessor extends AbstractProcessor {
     private record Embedded(String component, String javaType, List<Part> parts) implements Part {
     }
 
-    /** What is known of one entity once it has been read. */
+    /**
+     * What is known of one entity, or extension, once it has been read.
+     *
+     * @param idComponent the @Id component; null for an extension
+     * @param parent      the @Parent component's column, or null
+     * @param base        an extension's base entity, its qualified name and table; null for an entity
+     */
     private record Model(TypeElement element, String pkg, String metaName, String javaType, String table,
                          String idComponent, List<Part> parts, List<Leaf> leaves, List<Index> indexes,
-                         List<Check> checks) {
+                         List<Check> checks, String parent, String[] base) {
     }
 
     private final Map<String, List<String>> schemas = new LinkedHashMap<>();
+    private final Map<String, List<String>> extensionSchemas = new LinkedHashMap<>();
     private final Set<String> schemasWritten = new HashSet<>();
 
     @Override
@@ -108,11 +117,24 @@ public final class EntityProcessor extends AbstractProcessor {
     @Override
     public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment round) {
         Map<String, List<String>> found = new LinkedHashMap<>();
+        Map<String, List<String>> foundExtensions = new LinkedHashMap<>();
         for (Element e : round.getElementsAnnotatedWith(Entity.class)) {
-            Model m = read(e);
+            Model m = read(e, null);
             if (m != null) {
                 write(m);
                 found.computeIfAbsent(m.pkg(), k -> new ArrayList<>()).add(m.metaName());
+            }
+        }
+        List<TypeElement> extensions = new ArrayList<>();
+        for (Element e : round.getRootElements()) {
+            extensions(e, extensions);
+        }
+        for (TypeElement x : extensions) {
+            Model m = read(x, extensionBase(x));
+            if (m != null) {
+                write(m);
+                found.computeIfAbsent(m.pkg(), k -> new ArrayList<>());
+                foundExtensions.computeIfAbsent(m.pkg(), k -> new ArrayList<>()).add(m.metaName());
             }
         }
         for (Map.Entry<String, List<String>> p : found.entrySet()) {
@@ -121,7 +143,9 @@ public final class EntityProcessor extends AbstractProcessor {
                 continue;
             }
             schemas.computeIfAbsent(p.getKey(), k -> new ArrayList<>()).addAll(p.getValue());
-            writeSchema(p.getKey(), schemas.get(p.getKey()));
+            extensionSchemas.computeIfAbsent(p.getKey(), k -> new ArrayList<>())
+                    .addAll(foundExtensions.getOrDefault(p.getKey(), List.of()));
+            writeSchema(p.getKey(), schemas.get(p.getKey()), extensionSchemas.get(p.getKey()));
             schemasWritten.add(p.getKey());
         }
         return true;
@@ -129,9 +153,45 @@ public final class EntityProcessor extends AbstractProcessor {
 
     // ---- reading ----
 
-    private Model read(Element e) {
+    /** Every type in {@code e}, and nested in it, that implements {@code Extension}. */
+    private void extensions(Element e, List<TypeElement> out) {
+        if (e instanceof TypeElement t) {
+            if (implementsExtension(t)) {
+                out.add(t);
+            }
+            for (Element inner : t.getEnclosedElements()) {
+                extensions(inner, out);
+            }
+        }
+    }
+
+    private static boolean implementsExtension(TypeElement t) {
+        return t.getInterfaces().stream().anyMatch(i -> isNamed(i, ENTITY + "Extension"));
+    }
+
+    /** The base type an extension names in {@code Extension<B>}, or null if it names none. */
+    private static TypeElement extensionBase(TypeElement t) {
+        for (TypeMirror i : t.getInterfaces()) {
+            if (isNamed(i, ENTITY + "Extension")) {
+                return refTarget((DeclaredType) i);
+            }
+        }
+        return null;
+    }
+
+    /** An entity ({@code base} null) or an extension of {@code base}; null after reporting why it cannot be one. */
+    private Model read(Element e, TypeElement base) {
+        boolean extension = e instanceof TypeElement t0 && implementsExtension(t0);
+        if (extension && e.getAnnotation(Entity.class) != null) {
+            error(e, "an extension is not an @Entity: it has no ID of its own");
+            return null;
+        }
+        if (extension && (base == null || base.getAnnotation(Entity.class) == null)) {
+            error(e, "an Extension<B> must name an @Entity type as B");
+            return null;
+        }
         if (e.getKind() != ElementKind.RECORD) {
-            error(e, "@Entity is for records");
+            error(e, extension ? "an extension must be a record" : "@Entity is for records");
             return null;
         }
         TypeElement type = (TypeElement) e;
@@ -143,15 +203,38 @@ public final class EntityProcessor extends AbstractProcessor {
             error(e, "an entity may not be private");
             return null;
         }
-        String table = tableName(type);
+        String table = extension ? snake(type.getSimpleName().toString()) : tableName(type);
         if (!validName(table)) {
             error(e, "the table name " + table + " is not a name: letters, digits and underscores, from a letter");
             return null;
         }
         boolean ok = true;
         String idComponent = null;
+        String parent = null;
         List<Part> parts = new ArrayList<>();
         for (RecordComponentElement c : type.getRecordComponents()) {
+            if (extension && (c.getAnnotation(Id.class) != null || c.getAnnotation(Parent.class) != null)) {
+                error(c, "an extension has no @Id or @Parent: it is keyed by its base");
+                ok = false;
+                continue;
+            }
+            if (c.getAnnotation(Parent.class) != null) {
+                if (parent != null) {
+                    error(c, "an entity has one @Parent; " + parent + " is already");
+                    ok = false;
+                } else if (!isRef(c.asType())) {
+                    error(c, "a @Parent must be a Ref to an @Entity type");
+                    ok = false;
+                } else if (c.getAnnotation(Nullable.class) != null) {
+                    error(c, "the @Parent may not be @Nullable");
+                    ok = false;
+                } else if (parentCycle(type)) {
+                    error(c, "the @Parent types of " + type.getSimpleName() + " come back to it");
+                    ok = false;
+                } else {
+                    parent = c.getSimpleName().toString();
+                }
+            }
             if (c.getAnnotation(Id.class) != null) {
                 if (idComponent != null) {
                     error(c, "an entity has one @Id; " + idComponent + " is already");
@@ -174,7 +257,7 @@ public final class EntityProcessor extends AbstractProcessor {
                 parts.add(p);
             }
         }
-        if (idComponent == null) {
+        if (idComponent == null && !extension) {
             error(e, "an entity needs an @Id component of type Ref<" + type.getSimpleName() + ">");
             ok = false;
         }
@@ -243,8 +326,9 @@ public final class EntityProcessor extends AbstractProcessor {
             return null;
         }
         String pkg = packageOf(type);
+        String[] baseOf = extension ? new String[] {base.getQualifiedName().toString(), tableName(base)} : null;
         return new Model(type, pkg, metaName(type), type.getQualifiedName().toString(), table, idComponent, parts,
-                leaves, indexes, checks);
+                leaves, indexes, checks, parent, baseOf);
     }
 
     /** The part a component is stored as, or null after reporting why it cannot be. */
@@ -384,6 +468,24 @@ public final class EntityProcessor extends AbstractProcessor {
         return null;
     }
 
+    /** Whether following @Parent references from {@code type} comes back to it. */
+    private static boolean parentCycle(TypeElement type) {
+        Set<String> seen = new HashSet<>();
+        for (TypeElement t = type; t != null; ) {
+            if (!seen.add(t.getQualifiedName().toString())) {
+                return t.getQualifiedName().contentEquals(type.getQualifiedName());
+            }
+            TypeElement next = null;
+            for (RecordComponentElement c : t.getRecordComponents()) {
+                if (c.getAnnotation(Parent.class) != null && c.asType().getKind() == TypeKind.DECLARED) {
+                    next = refTarget((DeclaredType) c.asType());
+                }
+            }
+            t = next == null || next.getKind() != ElementKind.RECORD ? null : next;
+        }
+        return false;
+    }
+
     private static void flatten(Part p, List<Leaf> out) {
         switch (p) {
             case Leaf l -> out.add(l);
@@ -483,26 +585,28 @@ public final class EntityProcessor extends AbstractProcessor {
         s.append("@javax.annotation.processing.Generated(\"").append(EntityProcessor.class.getName()).append("\")\n");
         s.append("public final class ").append(m.metaName()).append(" {\n\n");
         s.append("    private ").append(m.metaName()).append("() {\n    }\n\n");
-        s.append("    /** The entity type: its table and its codec. */\n");
-        s.append("    public static final ").append(ENTITY).append("EntityType<").append(self).append("> TYPE = new Type();\n");
+        String typeIface = m.base() == null ? ENTITY + "EntityType<" + self + ">"
+                : ENTITY + "ExtensionType<" + self + ", " + m.base()[0] + ">";
+        s.append("    /** The ").append(m.base() == null ? "entity" : "extension")
+                .append(" type: its table and its codec. */\n");
+        s.append("    public static final ").append(typeIface).append(" TYPE = new Type();\n");
         for (Leaf l : m.leaves()) {
             s.append('\n');
             if (l.conv() == Conv.REF) {
                 String target = l.javaType().substring((ENTITY + "Ref<").length(), l.javaType().length() - 1);
                 s.append("    public static final ").append(ENTITY).append("RefColumn<").append(self).append(", ")
                         .append(target).append("> ").append(l.column()).append(" =\n            new ")
-                        .append(ENTITY).append("RefColumn<>(TYPE, ").append(literal(l.column())).append(", ")
+                        .append(ENTITY).append("RefColumn<>(").append(literal(m.table())).append(", ").append(literal(l.column())).append(", ")
                         .append(literal(l.refTarget())).append(");\n");
             } else {
                 String v = l.conv() == Conv.ENUM ? l.javaType() : l.conv() == Conv.LIST ? l.javaType() : l.boxed();
                 s.append("    public static final ").append(ENTITY).append("Column<").append(self).append(", ")
                         .append(v).append("> ").append(l.column()).append(" =\n            new ").append(ENTITY)
-                        .append("Column<>(TYPE, ").append(literal(l.column())).append(", ").append(API)
+                        .append("Column<>(").append(literal(m.table())).append(", ").append(literal(l.column())).append(", ").append(API)
                         .append("ColumnType.").append(l.type().name()).append(");\n");
             }
         }
-        s.append("\n    private static final class Type implements ").append(ENTITY).append("EntityType<")
-                .append(self).append("> {\n\n");
+        s.append("\n    private static final class Type implements ").append(typeIface).append(" {\n\n");
         s.append("        private static final ").append(API).append("TableDef TABLE = new ").append(API)
                 .append("TableDef(").append(literal(m.table())).append(",\n");
         s.append("                java.util.List.of(");
@@ -538,13 +642,17 @@ public final class EntityProcessor extends AbstractProcessor {
             s.append(i == 0 ? "\n" : ",\n").append("                        new ").append(API).append("CheckDef(")
                     .append(literal(k.name())).append(", ").append(literal(k.expr())).append(')');
         }
-        s.append("));\n\n");
+        s.append("),\n                ").append(m.parent() == null ? "null" : literal(m.parent())).append(", ")
+                .append(m.base() == null ? "null" : literal(m.base()[1])).append(");\n\n");
         s.append("        @Override\n        public ").append(API).append("TableDef table() {\n")
                 .append("            return TABLE;\n        }\n\n");
         s.append("        @Override\n        public Class<").append(self).append("> javaType() {\n")
                 .append("            return ").append(self).append(".class;\n        }\n\n");
-        s.append("        @Override\n        public ").append(ENTITY).append("Ref<").append(self).append("> id(")
-                .append(self).append(" e) {\n            return e.").append(m.idComponent()).append("();\n        }\n\n");
+        if (m.base() == null) {
+            s.append("        @Override\n        public ").append(ENTITY).append("Ref<").append(self).append("> id(")
+                    .append(self).append(" e) {\n            return e.").append(m.idComponent())
+                    .append("();\n        }\n\n");
+        }
         s.append("        @Override\n        public ").append(API).append("Row toRow(").append(self).append(" e) {\n");
         s.append("            Object[] v = new Object[").append(m.leaves().size()).append("];\n");
         int[] next = {0};
@@ -552,15 +660,15 @@ public final class EntityProcessor extends AbstractProcessor {
             toRow(s, p, "e", next);
         }
         s.append("            return ").append(API).append("Row.of(v);\n        }\n\n");
-        s.append("        @Override\n        public ").append(self).append(" fromRow(").append(API)
-                .append("Id id, ").append(API).append("Row r) {\n");
+        s.append("        @Override\n        public ").append(self).append(" fromRow(")
+                .append(m.base() == null ? API + "Id id, " : "").append(API).append("Row r) {\n");
         s.append("            return new ").append(self).append('(');
         next[0] = 0;
         boolean firstArg = true;
         for (RecordComponentElement c : m.element().getRecordComponents()) {
             s.append(firstArg ? "" : ", ");
             firstArg = false;
-            if (c.getSimpleName().contentEquals(m.idComponent())) {
+            if (m.idComponent() != null && c.getSimpleName().contentEquals(m.idComponent())) {
                 s.append(ENTITY).append("Ref.of(id)");
             } else {
                 Part p = m.parts().stream().filter(q -> component(q).contentEquals(c.getSimpleName())).findFirst()
@@ -631,7 +739,7 @@ public final class EntityProcessor extends AbstractProcessor {
         }
     }
 
-    private void writeSchema(String pkg, List<String> metas) {
+    private void writeSchema(String pkg, List<String> metas, List<String> extensions) {
         String last = pkg.isEmpty() ? "Default" : pkg.substring(pkg.lastIndexOf('.') + 1);
         String name = Character.toUpperCase(last.charAt(0)) + last.substring(1) + "Schema";
         StringBuilder s = new StringBuilder();
@@ -648,7 +756,16 @@ public final class EntityProcessor extends AbstractProcessor {
         for (int i = 0; i < metas.size(); i++) {
             s.append(i == 0 ? "" : ", ").append(metas.get(i)).append(".TYPE");
         }
-        s.append(");\n    }\n}\n");
+        s.append(");\n    }\n");
+        if (!extensions.isEmpty()) {
+            s.append("\n    @Override\n    public java.util.List<").append(ENTITY)
+                    .append("ExtensionType<?, ?>> extensions() {\n        return java.util.List.of(");
+            for (int i = 0; i < extensions.size(); i++) {
+                s.append(i == 0 ? "" : ", ").append(extensions.get(i)).append(".TYPE");
+            }
+            s.append(");\n    }\n");
+        }
+        s.append("}\n");
         writeFile(pkg.isEmpty() ? name : pkg + "." + name, s.toString(), null);
     }
 

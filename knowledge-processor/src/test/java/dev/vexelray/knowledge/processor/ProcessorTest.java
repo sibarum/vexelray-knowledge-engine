@@ -203,6 +203,49 @@ final class ProcessorTest {
     }
 
     @Test
+    void parentsAndExtensionsCompile() {
+        Result r = entity("""
+                @Entity record Customer(@Id Ref<Customer> id, String name) {}
+                @Entity record Order(@Id Ref<Order> id, @Parent @OnDelete(DeleteRule.CASCADE) Ref<Customer> customer,
+                                     int n) {}
+                @Entity record Line(@Id Ref<Line> id, @Parent Ref<Order> order, int qty) {}
+                record Flagged(String reason, @Nullable Instant at) implements Extension<Order> {}
+                @Entity record Holder(@Id Ref<Holder> id, int x) {
+                    record Tag(String label) implements Extension<Holder> {}
+                }
+                """);
+        assertEquals(List.of(), r.errors(), () -> String.join("\n\n", r.generated().values()));
+        String order = r.generated().get("p.Order_");
+        assertTrue(order.contains("\"customer\", null);"), order);
+        String flagged = r.generated().get("p.Flagged_");
+        assertTrue(flagged.contains("ExtensionType<p.Flagged, p.Order> TYPE"), flagged);
+        assertTrue(flagged.contains("null, \"order\");"), flagged);
+        assertTrue(r.generated().containsKey("p.Holder_Tag_"), r.generated().keySet().toString());
+        String schema = r.generated().get("p.PSchema");
+        assertTrue(schema.contains("extensions()") && schema.contains("Flagged_.TYPE")
+                && schema.contains("Holder_Tag_.TYPE"), schema);
+    }
+
+    @Test
+    void parentAndExtensionRefusalsAreCompileErrors() {
+        refused("@Entity record A(@Id Ref<A> id, @Parent @Nullable Ref<A> up) {}", "may not be @Nullable");
+        refused("@Entity record Self(@Id Ref<Self> id, @Parent Ref<Self> up) {}", "come back to it");
+        refused("@Entity record X(@Id Ref<X> id, @Parent Ref<Y> y) {} @Entity record Y(@Id Ref<Y> id, @Parent Ref<X> x) {}",
+                "come back to it");
+        refused("@Entity record T(@Id Ref<T> id, int a) {} @Entity record Two(@Id Ref<Two> id, @Parent Ref<T> a, "
+                + "@Parent Ref<T> b) {}", "one @Parent");
+        refused("@Entity record P(@Id Ref<P> id, @Parent int up) {}", "a @Parent must be a Ref");
+        refused("record Plain(int x) {} record Ext(int y) implements Extension<Plain> {}",
+                "must name an @Entity type");
+        refused("@Entity record B(@Id Ref<B> id, int x) {} record WithId(@Id Ref<B> id, int y) implements Extension<B> {}",
+                "has no @Id or @Parent");
+        refused("@Entity record B2(@Id Ref<B2> id, int x) {} @Entity record Both(@Id Ref<Both> id, int y) "
+                + "implements Extension<B2> {}", "an extension is not an @Entity");
+        refused("@Entity record B3(@Id Ref<B3> id, int x) {} final class NotRecord implements Extension<B3> {}",
+                "an extension must be a record");
+    }
+
+    @Test
     void namesAreSnakeCase() {
         assertEquals("order_line", EntityProcessor.snake("OrderLine"));
         assertEquals("person", EntityProcessor.snake("Person"));

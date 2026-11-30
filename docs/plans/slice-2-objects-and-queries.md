@@ -1,6 +1,6 @@
 # Slice 2: objects and queries
 
-Status: **in progress**: T0 to T4 done (2026-11-29). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
+Status: **in progress**: T0 to T6 done (2026-11-29). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
 [slice 1](slice-1-single-node-core.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -350,6 +350,31 @@ As built in T4 (§7.4 and §7.5):
   it sits beside its base in the same shard. `promote` inserts (or replaces) it, `demote` deletes it, deleting the
   base deletes all its extension rows. Extensions may have indexes and checks; they hold no references to their base
   (the key is the link) and may not be parents.
+
+As built in T5 and T6:
+
+- **A parent is an ordinary reference** that `TableDef.parent` names: `NOT NULL`, its delete rule its own (`RESTRICT`
+  unless `@OnDelete`). Children are found, cascaded and restricted through its reverse index, by ID, exactly as for
+  any reference, so cascade and `RESTRICT` needed nothing new; the range guard of §7.4 is the child-range guard.
+- **The ID index is its own object** (ID → storage key), one per hierarchical table, numbered after the table's
+  indexes; `$table` format 4 records it with the parent and the extension's base. Every read of a hierarchical row by
+  ID goes through it, in the transaction's view; entries in secondary and reverse indexes stay keyed by ID.
+- **A child's key needs its parent's**, so writing a child whose parent is itself hierarchical needs that parent in
+  the transaction's view first; a root parent's key is its ID, so its child may come first. Existence is checked at
+  commit as for any reference. A `put` that changes the parent is refused; `reparent` moves the subtree, its
+  extensions and its ID-index entries, children found through the reverse index.
+- **`@Parent` types may not cycle, a type may not be its own parent,** and so a tree of one type (folders in folders)
+  is not a hierarchy here: it is a self-reference. A subtree is therefore spread over tables of distinct types.
+- **`under` is on `Txn` for now** (`under(ref, type)` and the untyped `scanUnder`), one table at a time; merging a
+  subtree of several types in key order is the query executor's (T8, T9), as are `with` and `without`. T6 gives
+  `promote`, `extension(ref, type)` and `demote`.
+- **An extension type is a record implementing `Extension<B>`**, with no annotation; the processor finds it among all
+  types and generates `<Record>_` holding an `ExtensionType<X, B>`, listed in the schema's `extensions()`. Its table
+  is its simple name in snake case. Its rows are identified by their base's ID, in indexes as elsewhere.
+- **An extension row checks its base like a reference**: the base must exist at commit, and its key is guarded.
+  Deleting a base writes a tombstone for each extension table whether or not the row exists, so a concurrent
+  `promote` conflicts rather than leaving an orphan.
+- `Column` and `RefColumn` name their table rather than holding the type, so extension metamodels have them too.
 
 ### 7.7 Online index and check builds (`knowledge-txn`)
 

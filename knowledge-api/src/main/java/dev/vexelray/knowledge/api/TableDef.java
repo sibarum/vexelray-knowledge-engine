@@ -27,10 +27,14 @@ import java.util.Set;
  * @param columns    its columns in order; at least one, names unique
  * @param indexes    its declared secondary indexes; each names only its table's columns
  * @param references its references, at most one per column, each on an {@code id} column
- * @param checks     its check constraints, names unique
+ * @param checks      its check constraints, names unique
+ * @param parent      the reference column naming each row's parent, making the table hierarchical (slice 2 plan
+ *                    §7.6), or {@code null}: a {@code NOT NULL} reference, whose target is not the table itself
+ * @param extensionOf the base table, if this is an extension table (slice 2 plan §7.6), or {@code null}: its rows
+ *                    are keyed by their base entity, and it has no parent
  */
 public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> indexes, List<RefDef> references,
-                       List<CheckDef> checks) {
+                       List<CheckDef> checks, String parent, String extensionOf) {
 
     public TableDef {
         Names.check("table", name);
@@ -88,11 +92,54 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
                 throw new IllegalArgumentException("table " + name + " has two checks named " + k.name());
             }
         }
+        if (parent != null) {
+            String p = parent;
+            RefDef r = references.stream().filter(x -> x.column().equals(p)).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("parent " + p + " of " + name + " is not a reference"));
+            if (!columns.get(columnIndexIn(columns, p)).notNull()) {
+                throw new IllegalArgumentException("parent " + name + "." + p + " may not be null");
+            }
+            if (r.target().equals(name)) {
+                throw new IllegalArgumentException("table " + name + " may not be its own parent");
+            }
+        }
+        if (extensionOf != null) {
+            Names.check("table", extensionOf);
+            if (extensionOf.equals(name) || parent != null) {
+                throw new IllegalArgumentException("extension " + name + " of " + extensionOf
+                        + " may not extend itself or have a parent");
+            }
+        }
+    }
+
+    /** A table that is neither in a hierarchy nor an extension. */
+    public TableDef(String name, List<ColumnDef> columns, List<IndexDef> indexes, List<RefDef> references,
+                    List<CheckDef> checks) {
+        this(name, columns, indexes, references, checks, null, null);
     }
 
     /** A table with no references or checks, as slice 1 has them. */
     public TableDef(String name, List<ColumnDef> columns, List<IndexDef> indexes) {
         this(name, columns, indexes, List.of(), List.of());
+    }
+
+    private static int columnIndexIn(List<ColumnDef> columns, String column) {
+        for (int i = 0; i < columns.size(); i++) {
+            if (columns.get(i).name().equals(column)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** Whether rows are keyed by their parent's key, then their own ID. */
+    public boolean hierarchical() {
+        return parent != null;
+    }
+
+    /** The parent reference, if the table is hierarchical. */
+    public RefDef parentRef() {
+        return references.stream().filter(r -> r.column().equals(parent)).findFirst().orElse(null);
     }
 
     /** A table definition built column by column. */
@@ -163,7 +210,7 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
     public TableDef withColumn(String column, ColumnType type) {
         List<ColumnDef> more = new ArrayList<>(columns);
         more.add(new ColumnDef(column, type, false));
-        return new TableDef(name, more, indexes, references, checks);
+        return new TableDef(name, more, indexes, references, checks, parent, extensionOf);
     }
 
     /** Builds a {@link TableDef}. */
@@ -174,6 +221,8 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
         private final List<IndexDef> indexes = new ArrayList<>();
         private final List<RefDef> references = new ArrayList<>();
         private final List<CheckDef> checks = new ArrayList<>();
+        private String parent;
+        private String extensionOf;
 
         private Builder(String name) {
             Names.check("table", name);
@@ -207,6 +256,18 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
             return columns.getLast();
         }
 
+        /** Makes the column added last, a reference, the row's parent: the table becomes hierarchical. */
+        public Builder parent() {
+            parent = last("parent()").name();
+            return this;
+        }
+
+        /** Makes the table an extension of {@code base}: one row per promoted base entity, keyed by it. */
+        public Builder extensionOf(String base) {
+            extensionOf = base;
+            return this;
+        }
+
         /** Adds a unique index over {@code columns}. */
         public Builder uniqueIndex(String index, String... columns) {
             indexes.add(new IndexDef(index, List.of(columns), true));
@@ -226,7 +287,7 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
         }
 
         public TableDef build() {
-            return new TableDef(name, columns, indexes, references, checks);
+            return new TableDef(name, columns, indexes, references, checks, parent, extensionOf);
         }
     }
 }

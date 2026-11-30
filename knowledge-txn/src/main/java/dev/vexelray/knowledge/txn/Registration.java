@@ -14,7 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.function.Predicate;
+import java.util.function.Function;
 
 /**
  * Schema compatibility (slice 2 plan §4, §7.3): what registering a generated table definition over a stored one
@@ -90,6 +90,12 @@ final class Registration {
                 indexes.add(g);
             }
         }
+        if (!java.util.Objects.equals(stored.parent(), generated.parent())) {
+            problems.add(t + ": parent " + stored.parent() + " → " + generated.parent());
+        }
+        if (!java.util.Objects.equals(stored.extensionOf(), generated.extensionOf())) {
+            problems.add(t + ": extension of " + stored.extensionOf() + " → " + generated.extensionOf());
+        }
         List<CheckDef> checks = new ArrayList<>(stored.checks());
         for (CheckDef k : stored.checks()) {
             Optional<CheckDef> g = generated.checks().stream().filter(x -> x.name().equals(k.name())).findFirst();
@@ -105,7 +111,7 @@ final class Registration {
             }
         }
         try {
-            return new TableDef(t, columns, indexes, references, checks);
+            return new TableDef(t, columns, indexes, references, checks, stored.parent(), stored.extensionOf());
         } catch (IllegalArgumentException e) {
             problems.add(e.getMessage());
             return stored;
@@ -116,13 +122,35 @@ final class Registration {
      * What is wrong with a table's references and checks: a reference to a table that does not exist, a check that
      * does not parse, type or yield {@code bool}.
      *
-     * @param exists whether a table of that name exists, or is being created with this one
+     * Also: a reference to an extension table, a parent chain that loops, an extension of a table that does not
+     * exist or is itself an extension.
+     *
+     * @param lookup the table of that name as it will be, or null if there is none
      */
-    static List<String> validate(TableDef def, Predicate<String> exists) {
+    static List<String> validate(TableDef def, Function<String, TableDef> lookup) {
         List<String> problems = new ArrayList<>();
+        Function<String, TableDef> find = n -> n.equals(def.name()) ? def : lookup.apply(n);
         for (RefDef r : def.references()) {
-            if (!r.target().equals(def.name()) && !exists.test(r.target())) {
+            TableDef target = find.apply(r.target());
+            if (target == null) {
                 problems.add(def.name() + "." + r.column() + " references " + r.target() + ", which does not exist");
+            } else if (target.extensionOf() != null) {
+                problems.add(def.name() + "." + r.column() + " references " + r.target() + ", an extension");
+            }
+        }
+        if (def.hierarchical()) {
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (TableDef t = def; t != null && t.hierarchical(); t = find.apply(t.parentRef().target())) {
+                if (!seen.add(t.name())) {
+                    problems.add("the parents of " + def.name() + " loop through " + t.name());
+                    break;
+                }
+            }
+        }
+        if (def.extensionOf() != null) {
+            TableDef base = find.apply(def.extensionOf());
+            if (base == null || base.extensionOf() != null) {
+                problems.add(def.name() + " extends " + def.extensionOf() + ", which is not an entity table");
             }
         }
         for (CheckDef k : def.checks()) {

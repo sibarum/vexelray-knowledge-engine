@@ -14,6 +14,7 @@ import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.EntityType;
+import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Schema;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.encoding.RowCodec;
@@ -160,7 +161,8 @@ public final class Shard implements AutoCloseable {
                         throw new EngineException("an index named " + i.name() + " exists");
                     }
                 }
-                List<String> problems = Registration.validate(def, n -> schema.table(n).isPresent());
+                List<String> problems = Registration.validate(def, n -> schema.table(n).map(Catalog.Table::def)
+                        .orElse(null));
                 if (!problems.isEmpty()) {
                     throw new EngineException(String.join("; ", problems));
                 }
@@ -168,7 +170,7 @@ public final class Shard implements AutoCloseable {
                 Catalog.Table t = created(id, def);
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, Catalog.tableKey(id), Catalog.encode(t)));
                 writes.add(new CommitRecord.Write(SystemObjects.SEQUENCE, Catalog.SEQUENCE_ROW,
-                        Catalog.sequenceValue(id + 1 + t.indexIds().size())));
+                        Catalog.sequenceValue(id + objects(def))));
             }
             case Ddl.DropTable(String name) -> {
                 Catalog.Table t = table(schema, name);
@@ -178,12 +180,16 @@ public final class Shard implements AutoCloseable {
                                 + "." + e.getValue().column());
                     }
                 }
+                for (Catalog.Table x : schema.extensionsOf(name)) {
+                    throw new EngineException("table " + name + " has extension " + x.def().name());
+                }
                 writes.add(CommitRecord.Write.delete(SystemObjects.TABLE, t.catalogKey()));
             }
             case Ddl.AddColumn(String name, String column, ColumnType type) -> {
                 Catalog.Table t = table(schema, name);
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
-                        Catalog.encode(new Catalog.Table(t.id(), t.def().withColumn(column, type), t.indexIds()))));
+                        Catalog.encode(new Catalog.Table(t.id(), t.def().withColumn(column, type), t.indexIds(),
+                                t.idIndexId()))));
             }
         }
         return await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
@@ -212,7 +218,12 @@ public final class Shard implements AutoCloseable {
         for (int k = 1; k <= def.allIndexes().size(); k++) {
             indexIds.add(id + k);
         }
-        return new Catalog.Table(id, def, indexIds);
+        return new Catalog.Table(id, def, indexIds, def.hierarchical() ? id + 1 + indexIds.size() : 0);
+    }
+
+    /** How many catalog ids a new table takes: its own, one per index, and its ID index if it is hierarchical. */
+    private static int objects(TableDef def) {
+        return 1 + def.allIndexes().size() + (def.hierarchical() ? 1 : 0);
     }
 
     /**
@@ -224,13 +235,16 @@ public final class Shard implements AutoCloseable {
      */
     public Outcome register(Schema schema) {
         List<EntityType<?>> types = List.copyOf(schema.types());
+        List<ExtensionType<?, ?>> extensions = List.copyOf(schema.extensions());
+        List<TableDef> defs = new ArrayList<>();
+        types.forEach(x -> defs.add(x.table()));
+        extensions.forEach(x -> defs.add(x.table()));
         Timestamp at = hlc.now();
         Catalog.Schema s = schema(at);
         List<String> problems = new ArrayList<>();
         Map<String, TableDef> changed = new LinkedHashMap<>();
         java.util.Set<String> tables = new java.util.HashSet<>();
-        for (EntityType<?> type : types) {
-            TableDef generated = type.table();
+        for (TableDef generated : defs) {
             if (!tables.add(generated.name())) {
                 problems.add("two types have table " + generated.name());
                 continue;
@@ -246,7 +260,8 @@ public final class Shard implements AutoCloseable {
             }
         }
         for (TableDef def : changed.values()) {
-            problems.addAll(Registration.validate(def, n -> changed.containsKey(n) || s.table(n).isPresent()));
+            problems.addAll(Registration.validate(def, n -> changed.containsKey(n) ? changed.get(n)
+                    : s.table(n).map(Catalog.Table::def).orElse(null)));
             for (IndexDef i : def.allIndexes()) {
                 s.index(i.name()).filter(e -> !e.getKey().def().name().equals(def.name())).ifPresent(e ->
                         problems.add("index " + i.name() + " of " + def.name() + ": " + e.getKey().def().name()
@@ -265,7 +280,7 @@ public final class Shard implements AutoCloseable {
             Catalog.Table t;
             if (existing.isEmpty()) {
                 t = created(next, def);
-                next += 1 + t.indexIds().size();
+                next += objects(def);
             } else {
                 Catalog.Table old = existing.get();
                 List<Integer> ids = new ArrayList<>();
@@ -273,7 +288,7 @@ public final class Shard implements AutoCloseable {
                     int id = old.indexId(i.name());
                     ids.add(id >= 0 ? id : next++);
                 }
-                t = new Catalog.Table(old.id(), def, ids);
+                t = new Catalog.Table(old.id(), def, ids, old.idIndexId());
                 Optional<String> violated = fill(old, t, at, writes);
                 if (violated.isPresent()) {
                     return new Outcome.ConstraintViolated(violated.get());
@@ -293,7 +308,7 @@ public final class Shard implements AutoCloseable {
                 : await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
                         guards, List.of(), List.of())));
         if (outcome.committed()) {
-            registry.add(types);
+            registry.add(types, extensions);
         }
         return outcome;
     }
@@ -315,7 +330,7 @@ public final class Shard implements AutoCloseable {
         List<Map.Entry<Id, Row>> rows = new ArrayList<>();
         try (VersionStore.Cursor c = store.scan(old.id(), new byte[0], null, at)) {
             while (c.next()) {
-                rows.add(Map.entry((Id) Keys.decode(c.key()).getFirst(),
+                rows.add(Map.entry((Id) Keys.decode(c.key()).getLast(),
                         RowCodec.decode(now.def().types(), c.value())));
             }
         } catch (IOException e) {
@@ -439,9 +454,12 @@ public final class Shard implements AutoCloseable {
             Catalog.Schema s = catalog.at(store, Timestamp.MAX);
             Catalog.Table t = s.byId().get(objectId);
             if (t != null) {
-                return t.def().name() + " " + Keys.decode(key).getFirst();
+                return t.def().name() + " " + Keys.decode(key).getLast();
             }
             for (Catalog.Table table : s.byName().values()) {
+                if (table.idIndexId() == objectId) {
+                    return "the ID index of " + table.def().name() + " " + Keys.decode(key);
+                }
                 int i = table.indexIds().indexOf(objectId);
                 if (i >= 0) {
                     return "index " + table.def().allIndexes().get(i).name() + " " + Keys.decode(key);
