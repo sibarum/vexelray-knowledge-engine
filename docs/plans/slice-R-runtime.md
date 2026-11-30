@@ -227,7 +227,7 @@ Each step ends with `mvn verify` green and a commit on `develop`. Slice R starts
 
 | Step | What | Shown by |
 |---|---|---|
-| **W0** | `mvn install` atchung and the runtime; the new modules, empty, depending on the runtime; guards 1–3 | The bar; each guard red on a planted violation |
+| **W0** | `mvn install` atchung and the runtime; the new modules, empty, depending on the runtime; guards 1–3; `vexelray-build-maven-plugin`'s `identify` and `isolate` in the root pom, as every sibling (the runtime's Q6, ruled 2026-11-30: optional, and adopted here) | The bar; each guard red on a planted violation; the shard-replica runtime's `--version` names its source |
 | **W1** | The wake signal (§6.1); `ShardEngine` over an open `Shard`; the index plugins as a list | Every queueing path wakes; the slice 1–3 suites unchanged |
 | **W2** | The step daemons and `ShardStarter`; the shard-replica runtime on its own | Idle calls nothing; the latency numbers, which set R-6's frame |
 | **W3** | The suites through `Runtimes` | §1, item 3 |
