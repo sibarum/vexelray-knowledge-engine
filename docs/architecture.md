@@ -1005,8 +1005,9 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
    *Provisional: hand-written formats in slice 1.*
 10. ~~Runtime spawning.~~ **Decided** (`vexelray-runtime`'s Q12–Q14, 2026-11-29; slice R, 2026-11-30): both in-VM
     and child process, chosen per spawn and overridable by a setting; one binary holding every runtime kind, chosen by
-    `--runtime`; a child process's failure reported to its parent as link states, with restarts. *Open:* several
-    replicas per machine needs a spawn count chosen at launch, the runtime's Q22.
+    `--runtime`; a child process's failure reported to its parent as link states, with restarts. Several replicas
+    per machine: a count on the spawn, chosen at launch, each instance with its own settings (the runtime's Q22,
+    ruled 2026-11-30, not built yet).
 11. **The query language and the protocol DSL (§3.1, §16.1).** *Decided:* the interface is a typed object model,
     like JPA rather than JDBC, and SQL is at most a compatibility layer. *Decided (2026-11-29, slice 2):* the
     **plan IR is the contract.** Queries are IR values, plain data with a versioned codec, built first by a typed
