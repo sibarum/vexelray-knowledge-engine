@@ -63,6 +63,9 @@ final class BTreeIndexTest {
             }
             case KeyRange.Between(List<?> from, List<?> to) -> compare(v, from) >= 0 && compare(v, to) < 0;
             case KeyRange.TextPrefix(String p) -> v.get(0) != null && ((String) v.get(0)).startsWith(p);
+            case KeyRange.Range(List<?> from, boolean fi, List<?> to, boolean ti) ->
+                    (from == null || (fi ? compare(v, from) >= 0 : compare(v, from) > 0))
+                            && (to == null || (ti ? compare(v, to) <= 0 : compare(v, to) < 0));
         };
     }
 
@@ -87,6 +90,11 @@ final class BTreeIndexTest {
     }
 
     static KeyRange randomRange(Random r) {
+        if (r.nextInt(3) == 0) {
+            List<Object> from = r.nextInt(4) == 0 ? null : bound(r);
+            List<Object> to = r.nextInt(4) == 0 ? null : bound(r);
+            return KeyRange.range(from, r.nextBoolean(), to, r.nextBoolean());
+        }
         return switch (r.nextInt(5)) {
             case 0 -> KeyRange.all();
             case 1 -> KeyRange.equal(NAMES[r.nextInt(NAMES.length)]);
@@ -95,6 +103,12 @@ final class BTreeIndexTest {
                     Arrays.asList(NAMES[r.nextInt(NAMES.length - 1)]));
             default -> KeyRange.prefix(NAMES[r.nextInt(NAMES.length - 1)]);
         };
+    }
+
+    /** A bound of one or both columns. */
+    static List<Object> bound(Random r) {
+        return r.nextBoolean() ? Arrays.asList(NAMES[r.nextInt(NAMES.length)])
+                : Arrays.asList(NAMES[r.nextInt(NAMES.length)], r.nextInt(4) == 0 ? null : r.nextInt(5) - 2);
     }
 
     @Test

@@ -147,6 +147,19 @@ public final class Shard implements AutoCloseable {
         return new Transaction(this, options, snapshot);
     }
 
+    /**
+     * A statement's reads of a transaction this shard began, for the query executor: its next statement, at one
+     * snapshot.
+     *
+     * @throws EngineException if the transaction is not one of a shard's, or has finished
+     */
+    public static QueryReads reads(Txn txn) {
+        if (!(txn instanceof Transaction t)) {
+            throw new EngineException("not a shard's transaction: " + txn);
+        }
+        return t.reads();
+    }
+
     /** Applies a schema change in a transaction of its own. */
     public Outcome ddl(Ddl ddl) {
         Timestamp at = hlc.now();

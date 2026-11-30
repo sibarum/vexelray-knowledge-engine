@@ -571,13 +571,16 @@ final class Transaction implements Txn {
     @Override
     public RowCursor scan(String table) {
         Timestamp at = statement();
-        Catalog.Table t = table(table, at);
+        return cursor(scanRows(table(table, at), at).iterator());
+    }
+
+    private List<Map.Entry<Id, Row>> scanRows(Catalog.Table t, Timestamp at) {
         TreeMap<byte[], byte[]> found = range(t.id(), new byte[0], null, at);
         List<Map.Entry<Id, Row>> out = new ArrayList<>();
         for (Map.Entry<byte[], byte[]> e : found.entrySet()) {
             out.add(Map.entry((Id) Keys.decode(e.getKey()).getLast(), decode(t, e.getValue())));
         }
-        return cursor(out.iterator());
+        return out;
     }
 
     @Override
@@ -585,11 +588,15 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         Map.Entry<Catalog.Table, Integer> where = schema(at).index(index)
                 .orElseThrow(() -> new EngineException("no index " + index));
-        Catalog.Table t = where.getKey();
+        return cursor(indexRows(where.getKey(), index, range, at).iterator());
+    }
+
+    private List<Map.Entry<Id, Row>> indexRows(Catalog.Table t, String index, KeyRange range, Timestamp at) {
         if (t.isBuilding(index)) {
             throw new EngineException("index " + index + " is being built, and is not read until it is public");
         }
-        SecondaryIndex idx = shard.indexes(t).get(where.getValue());
+        SecondaryIndex idx = shard.indexes(t).stream().filter(i -> i.def().name().equals(index)).findFirst()
+                .orElseThrow(() -> new EngineException(t.def().name() + " has no index " + index));
         SecondaryIndex.Bounds bounds;
         try {
             bounds = idx.bounds(range);
@@ -606,7 +613,54 @@ final class Transaction implements Txn {
             }
             out.add(Map.entry(id, row));
         }
-        return cursor(out.iterator());
+        return out;
+    }
+
+    /** One statement's reads, for the query executor: all at one snapshot. */
+    QueryReads reads() {
+        Timestamp at = statement();
+        return new QueryReads() {
+            @Override
+            public Timestamp at() {
+                return at;
+            }
+
+            @Override
+            public Catalog.Schema schema() {
+                return Transaction.this.schema(at);
+            }
+
+            @Override
+            public List<SecondaryIndex> indexes(Catalog.Table t) {
+                return shard.indexes(t);
+            }
+
+            @Override
+            public List<Map.Entry<Id, Row>> scan(Catalog.Table t) {
+                return scanRows(t, at);
+            }
+
+            @Override
+            public List<Map.Entry<Id, Row>> scanIndex(Catalog.Table t, String index, KeyRange range) {
+                return indexRows(t, index, range, at);
+            }
+
+            @Override
+            public Row get(Catalog.Table t, Id id) {
+                return current(t, id, at);
+            }
+
+            @Override
+            public List<Map.Entry<Id, Row>> under(Catalog.Table t, Id ancestor) {
+                return subtree(t, ancestor, at);
+            }
+
+            @Override
+            public Object entity(Catalog.Table t, Id id, Row stored) {
+                EntityType<Object> type = shard.registry.typeOf(t);
+                return type.fromRow(id, shard.registry.mapping(t, type).fromStored(stored));
+            }
+        };
     }
 
     /** The live keys of {@code objectId} in {@code [from, to)} at {@code at} with their values, own writes applied. */

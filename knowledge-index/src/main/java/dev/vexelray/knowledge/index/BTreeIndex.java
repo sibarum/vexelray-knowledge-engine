@@ -125,6 +125,15 @@ public final class BTreeIndex implements SecondaryIndex {
             case KeyRange.Equal(List<Object> values) -> prefix(Keys.encode(leading(values.size()), values));
             case KeyRange.Between(List<?> from, List<?> to) ->
                     new Bounds(Keys.encode(leading(from.size()), from), Keys.encode(leading(to.size()), to));
+            case KeyRange.Range(List<?> from, boolean fromIn, List<?> to, boolean toIn) -> {
+                byte[] lo = from == null ? new byte[0] : Keys.encode(leading(from.size()), from);
+                if (from != null && !fromIn) {
+                    byte[] after = Keys.prefixEnd(lo);
+                    lo = after == null ? lo : after;
+                }
+                byte[] hi = to == null ? null : Keys.encode(leading(to.size()), to);
+                yield new Bounds(lo, hi == null || !toIn ? hi : Keys.prefixEnd(hi));
+            }
             case KeyRange.TextPrefix(String p) -> {
                 if (types.getFirst() != ColumnType.TEXT) {
                     throw new IllegalArgumentException("index " + def.name() + " does not begin with a text column");
@@ -160,6 +169,8 @@ public final class BTreeIndex implements SecondaryIndex {
             case KeyRange.Equal(List<Object> values) when def.unique() && values.size() == types.size() -> 1;
             case KeyRange.Equal e -> 10;
             case KeyRange.TextPrefix p -> 20;
+            case KeyRange.Range r when r.from() != null && r.to() != null -> 50;
+            case KeyRange.Range r -> 200;
             case KeyRange.Between b -> 100;
             case KeyRange.All a -> 1_000;
         };

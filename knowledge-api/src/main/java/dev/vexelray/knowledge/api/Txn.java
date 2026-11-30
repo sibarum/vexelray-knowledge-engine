@@ -4,6 +4,11 @@ import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.Extension;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.api.query.Plan;
+import dev.vexelray.knowledge.api.query.Query;
+import dev.vexelray.knowledge.api.query.QueryResult;
+import dev.vexelray.knowledge.api.query.Rel;
+import dev.vexelray.knowledge.api.query.Result;
 
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -104,6 +109,28 @@ public interface Txn extends AutoCloseable {
 
     /** Takes the extension of {@code type} away from the entity, whether or not it has it. */
     <B, X extends Extension<B>> void demote(Ref<B> base, ExtensionType<X, B> type);
+
+    // ---- queries (slice 2 plan §6, §7.9) ----
+
+    /**
+     * Runs a query given as plan IR, at this transaction's snapshot with its own writes, as one statement. The engine
+     * analyses it against the catalog at that snapshot and trusts nothing in it.
+     *
+     * @throws EngineException if it does not analyse: a name that does not exist, an expression that does not type
+     */
+    default QueryResult query(Rel query) {
+        throw new EngineException("this transaction cannot run queries");
+    }
+
+    /** Runs a typed query, giving its entities and those it fetched. */
+    default <T> Result<T> query(Query<T> query) {
+        throw new EngineException("this transaction cannot run queries");
+    }
+
+    /** The physical plan the engine would run for {@code query}, as data, without running it. */
+    default Plan explain(Rel query) {
+        throw new EngineException("this transaction cannot plan queries");
+    }
 
     /** Commits, waiting until the outcome is durable. A transaction commits at most once. */
     Outcome commit(CommitOptions options);

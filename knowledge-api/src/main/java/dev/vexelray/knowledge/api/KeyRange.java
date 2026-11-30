@@ -27,6 +27,14 @@ public sealed interface KeyRange {
         return new Between(from, to);
     }
 
+    /**
+     * Entries between two tuples of the first columns' values, each bound inclusive or not, or open ({@code null}).
+     * A tuple compares by its own columns: {@code from = [3]} inclusive starts at every entry whose first column is 3.
+     */
+    static KeyRange range(List<?> from, boolean fromInclusive, List<?> to, boolean toInclusive) {
+        return new Range(from, fromInclusive, to, toInclusive);
+    }
+
     /** Entries whose first column, a {@code text} column, starts with {@code prefix}. */
     static KeyRange prefix(String prefix) {
         return new TextPrefix(prefix);
@@ -49,5 +57,12 @@ public sealed interface KeyRange {
     }
 
     record TextPrefix(String prefix) implements KeyRange {
+    }
+
+    record Range(List<?> from, boolean fromInclusive, List<?> to, boolean toInclusive) implements KeyRange {
+        public Range {
+            from = from == null ? null : java.util.Collections.unmodifiableList(new java.util.ArrayList<>(from));
+            to = to == null ? null : java.util.Collections.unmodifiableList(new java.util.ArrayList<>(to));
+        }
     }
 }

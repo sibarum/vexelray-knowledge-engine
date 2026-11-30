@@ -1,0 +1,183 @@
+package dev.vexelray.knowledge.shard;
+
+import dev.vexelray.knowledge.api.CommitOptions;
+import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.KeyRange;
+import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.Row;
+import dev.vexelray.knowledge.api.RowCursor;
+import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.api.Txn;
+import dev.vexelray.knowledge.api.entity.EntityType;
+import dev.vexelray.knowledge.api.entity.Extension;
+import dev.vexelray.knowledge.api.entity.ExtensionType;
+import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.api.query.Plan;
+import dev.vexelray.knowledge.api.query.Query;
+import dev.vexelray.knowledge.api.query.QueryResult;
+import dev.vexelray.knowledge.api.query.Rel;
+import dev.vexelray.knowledge.api.query.Result;
+import dev.vexelray.knowledge.exec.Executor;
+import dev.vexelray.knowledge.query.Physical;
+import dev.vexelray.knowledge.query.Planner;
+import dev.vexelray.knowledge.txn.QueryReads;
+import dev.vexelray.knowledge.txn.Shard;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+
+/**
+ * A shard's transaction with queries (slice 2 plan §6, §7.9): everything else is the transaction's own; a query is
+ * planned against the catalog at one statement's snapshot and run through that statement's reads.
+ */
+final class QueryTxn implements Txn {
+
+    private final Txn txn;
+    private final Planner.Chooser chooser;
+
+    QueryTxn(Txn txn, Planner.Chooser chooser) {
+        this.txn = txn;
+        this.chooser = chooser;
+    }
+
+    private Executor.Output run(Rel query) {
+        QueryReads reads = Shard.reads(txn);
+        Physical plan = Planner.plan(query, reads.schema(), reads::indexes, chooser);
+        return Executor.run(plan, reads, Executor.MAX_ROWS);
+    }
+
+    @Override
+    public QueryResult query(Rel query) {
+        return Executor.result(run(query));
+    }
+
+    @Override
+    public <T> Result<T> query(Query<T> query) {
+        QueryReads reads = Shard.reads(txn);
+        Physical plan = Planner.plan(query.toRel(), reads.schema(), reads::indexes, chooser);
+        Executor.Output out = Executor.run(plan, reads, Executor.MAX_ROWS);
+        String source = query.type().table().name();
+        List<T> items = new ArrayList<>();
+        for (Map<String, Executor.Bound> row : out.rows()) {
+            Executor.Bound b = row.get(source);
+            items.add(query.type().javaType().cast(reads.entity(b.shape().table(), b.id(), b.row())));
+        }
+        Map<Id, Object> fetched = new LinkedHashMap<>();
+        for (Map.Entry<Id, Row> e : out.fetched().entrySet()) {
+            fetched.put(e.getKey(), reads.entity(out.fetchedTables().get(e.getKey()), e.getKey(), e.getValue()));
+        }
+        return new Result<>(items, fetched);
+    }
+
+    @Override
+    public Plan explain(Rel query) {
+        QueryReads reads = Shard.reads(txn);
+        return Planner.explain(Planner.plan(query, reads.schema(), reads::indexes, chooser));
+    }
+
+    // ---- the transaction's own ----
+
+    @Override
+    public Timestamp snapshot() {
+        return txn.snapshot();
+    }
+
+    @Override
+    public Id insert(String table, Row row) {
+        return txn.insert(table, row);
+    }
+
+    @Override
+    public void update(String table, Id id, Row row) {
+        txn.update(table, id, row);
+    }
+
+    @Override
+    public void delete(String table, Id id) {
+        txn.delete(table, id);
+    }
+
+    @Override
+    public Optional<Row> get(String table, Id id) {
+        return txn.get(table, id);
+    }
+
+    @Override
+    public RowCursor scan(String table) {
+        return txn.scan(table);
+    }
+
+    @Override
+    public RowCursor scanIndex(String index, KeyRange range) {
+        return txn.scanIndex(index, range);
+    }
+
+    @Override
+    public <T> Ref<T> newRef(EntityType<T> type) {
+        return txn.newRef(type);
+    }
+
+    @Override
+    public <T> void put(T entity) {
+        txn.put(entity);
+    }
+
+    @Override
+    public <T> Optional<T> get(Ref<T> ref) {
+        return txn.get(ref);
+    }
+
+    @Override
+    public void delete(Ref<?> ref) {
+        txn.delete(ref);
+    }
+
+    @Override
+    public void reparent(Ref<?> ref, Ref<?> newParent) {
+        txn.reparent(ref, newParent);
+    }
+
+    @Override
+    public <T> List<T> under(Ref<?> ancestor, EntityType<T> type) {
+        return txn.under(ancestor, type);
+    }
+
+    @Override
+    public RowCursor scanUnder(String table, Id ancestor) {
+        return txn.scanUnder(table, ancestor);
+    }
+
+    @Override
+    public <B, X extends Extension<B>> void promote(Ref<B> base, X extension) {
+        txn.promote(base, extension);
+    }
+
+    @Override
+    public <B, X extends Extension<B>> Optional<X> extension(Ref<B> base, ExtensionType<X, B> type) {
+        return txn.extension(base, type);
+    }
+
+    @Override
+    public <B, X extends Extension<B>> void demote(Ref<B> base, ExtensionType<X, B> type) {
+        txn.demote(base, type);
+    }
+
+    @Override
+    public Outcome commit(CommitOptions options) {
+        return txn.commit(options);
+    }
+
+    @Override
+    public CompletableFuture<Outcome> commitAsync(CommitOptions options) {
+        return txn.commitAsync(options);
+    }
+
+    @Override
+    public void close() {
+        txn.close();
+    }
+}

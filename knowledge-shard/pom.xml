@@ -20,7 +20,7 @@
     <dependencies>
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>
-            <artifactId>knowledge-txn</artifactId>
+            <artifactId>knowledge-exec</artifactId>
         </dependency>
     </dependencies>
 </project>

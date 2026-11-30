@@ -4,8 +4,10 @@ import dev.vexelray.knowledge.acceptance.Workload;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.expr.Compiler;
+import dev.vexelray.knowledge.exec.Executor;
 import dev.vexelray.knowledge.index.BTreeIndex;
 import dev.vexelray.knowledge.processor.EntityProcessor;
+import dev.vexelray.knowledge.query.Planner;
 import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.testkit.LocalDriver;
@@ -66,12 +68,18 @@ final class GuardsTest {
                     Set.of("index", "storage", "encoding", "time", "api")),
             new Module("knowledge-txn", Sequencer.class,
                     Set.of("txn", "index", "expr", "storage", "encoding", "time", "api")),
+            new Module("knowledge-query", Planner.class,
+                    Set.of("query", "txn", "index", "expr", "storage", "encoding", "time", "api")),
+            new Module("knowledge-exec", Executor.class,
+                    Set.of("exec", "query", "txn", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-shard", ShardEngine.class,
-                    Set.of("shard", "txn", "index", "expr", "storage", "encoding", "time", "api")),
+                    Set.of("shard", "exec", "query", "txn", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-testkit", LocalDriver.class,
-                    Set.of("testkit", "shard", "txn", "index", "expr", "storage", "encoding", "time", "api")),
+                    Set.of("testkit", "shard", "exec", "query", "txn", "index", "expr", "storage", "encoding", "time",
+                            "api")),
             new Module("knowledge-acceptance", Workload.class,
-                    Set.of("acceptance", "testkit", "shard", "txn", "index", "expr", "storage", "encoding", "time",
+                    Set.of("acceptance", "testkit", "shard", "exec", "query", "txn", "index", "expr", "storage", "encoding",
+                            "time",
                             "api")));
 
     static final String ENGINE = "dev/vexelray/knowledge/";

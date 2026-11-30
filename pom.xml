@@ -39,6 +39,10 @@
         <module>knowledge-index</module>
         <!-- Catalog, ID generator, transactions, read path, the commit sequencer, idempotency, deadline. -->
         <module>knowledge-txn</module>
+        <!-- The analyser and planner: plan IR to physical plans, EXPLAIN. -->
+        <module>knowledge-query</module>
+        <!-- The executor: operators over a physical plan, fetch plans. -->
+        <module>knowledge-exec</module>
         <!-- One shard assembled: ShardEngine. What a shard-replica runtime's daemons will host later. -->
         <module>knowledge-shard</module>
         <!-- LocalDriver, FaultyFileIO, ManualClock, history checkers. The one module allowed to own threads. -->
@@ -112,6 +116,16 @@
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-txn</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-query</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-exec</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

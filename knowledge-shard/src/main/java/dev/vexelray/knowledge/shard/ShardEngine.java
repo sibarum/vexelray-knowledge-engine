@@ -8,6 +8,7 @@ import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.Schema;
+import dev.vexelray.knowledge.query.Planner;
 import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.txn.Shard;
@@ -55,7 +56,15 @@ public final class ShardEngine implements Engine {
 
     @Override
     public Txn begin(TxnOptions options) {
-        return shard.begin(options);
+        return begin(options, Planner.Chooser.CHEAPEST);
+    }
+
+    /**
+     * Begins a transaction whose queries read each scan by the path {@code chooser} picks rather than the cheapest:
+     * for tests that check every path gives the same rows (slice 2 plan §8.4).
+     */
+    public Txn begin(TxnOptions options, Planner.Chooser chooser) {
+        return new QueryTxn(shard.begin(options), chooser);
     }
 
     @Override

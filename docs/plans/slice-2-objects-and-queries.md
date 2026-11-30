@@ -1,6 +1,6 @@
 # Slice 2: objects and queries
 
-Status: **in progress**: T0 to T7 done (2026-11-30). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
+Status: **in progress**: T0 to T8 done (2026-11-30). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
 [slice 1](slice-1-single-node-core.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -466,6 +466,35 @@ As built in T2 (`dev.vexelray.knowledge.api.query`, `knowledge-expr`):
   main result.
 - **`EXPLAIN`** returns the physical plan as data, with each choice's estimated cost. **Audit records**
   (architecture.md §11.5): the plan as run, indexes used, snapshot, watermark waits, rows per operator and timings.
+
+As built in T8 (single-type queries):
+
+- **One pass analyses and plans** (`knowledge-query`'s `Planner`): names resolved against the catalog at the
+  statement's snapshot, expressions typed with `knowledge-expr`, a physical plan out (`Physical`). Single-type nodes
+  only: `Scan`, `Under`, `Filter`, `Project`, `Sort`, `Limit`, `Fetch`; joins, `Follow`, `With`, `Without` and
+  grouping are refused until T9. A scan of an extension table is refused (its base is queried `with` it, T9).
+- **The entity ID is the column `id`** of an entity source, unless the table has a column of that name.
+- **Access paths:** a filter directly over a scan is pushed into it; the candidates are an ID lookup (`id =
+  constant`), each public index whose leading columns the conjuncts pin by equality and then bound by one range or a
+  text prefix (`KeyRange.range`, new, with inclusive, exclusive or open bounds), and the table scan; `under` has its
+  subtree range only. Costs are each index's `cost()`, 1,000 for a table scan, 1 for an ID. A constant used for a
+  path must be of exactly the column's type and not null; otherwise the conjunct is only filtered. **The pushed
+  predicate is applied whole to every path's rows**, so a path need only cover them: every path gives the same rows.
+  Disjunctions use no index yet.
+- **Execution** (`knowledge-exec`'s `Executor`) is pull-based iterators over one statement's reads of the transaction
+  (`QueryReads`, new in `knowledge-txn`: every read at one snapshot, in the read set, own writes applied, even under
+  `READ_COMMITTED`). A sort keeps arrival order among equal keys; under a limit it is a top-k holding k rows; either
+  fails with `QueryTooLarge` past 1,000,000 rows held. A fetch loads what its paths reach from the final rows, a level
+  at a time, each entity once; a fetch under a projection is refused, as it could not be resolved.
+- **The API:** `Txn.query(Rel)` gives a `QueryResult` (columns, rows, entity IDs, fetched rows), `Txn.query(Query)` a
+  typed `Result<T>` whose `resolve(ref)` reads nothing, `Txn.explain(Rel)` a `Plan` with costs. `Query.from(type)`
+  builds IR from the metamodels, whose `Column` and `RefColumn` now have `eq`, `lt`, `in`, `isNull`, `asc` and the
+  rest. `ShardEngine.begin` returns a transaction that can run queries (a wrapper over the shard's), and
+  `begin(options, chooser)` forces access paths, for the fuzzer.
+- Tested: golden `EXPLAIN` for each path and the analyser's refusals (`PlannerTest`); typed queries with fetch paths,
+  `under`, enums and own writes (`QueryTest`); and §8.4's fuzzer on single-type queries (`QueryFuzzTest`), 2,000
+  random queries over a root and a hierarchical table, each run with every candidate path forced and compared with a
+  naive evaluator, which catches a planted off-by-one in a range bound at once. Audit records are T9's.
 
 ---
 
