@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnDef;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.DeleteRule;
+import dev.vexelray.knowledge.api.EdgeDef;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.TableDef;
@@ -160,9 +161,10 @@ public final class Catalog {
     static final byte[] SEQUENCE_ROW = Keys.encode(List.of(ColumnType.INT4), List.of(0));
     /**
      * Format 2 adds each index's object id; format 3 references, their reverse indexes' ids, and checks as IR; format
-     * 4 the parent, the extension's base and the ID index's object id; format 5 the indexes and checks being built.
+     * 4 the parent, the extension's base and the ID index's object id; format 5 the indexes and checks being built;
+     * format 6 an edge's source and target.
      */
-    private static final int FORMAT = 5;
+    private static final int FORMAT = 6;
 
     /** Decoded schemas by their version: the commit timestamp of every visible $table row, in key order. */
     private final Map<List<Timestamp>, Schema> cache = new LinkedHashMap<>(16, 0.75f, true) {
@@ -261,6 +263,8 @@ public final class Catalog {
         }
         text(out, d.parent() == null ? "" : d.parent());
         text(out, d.extensionOf() == null ? "" : d.extensionOf());
+        text(out, d.isEdge() ? d.edge().source() : "");
+        text(out, d.isEdge() ? d.edge().target() : "");
         for (int indexId : t.indexIds) {
             Varint.write(out, indexId);
         }
@@ -335,7 +339,13 @@ public final class Catalog {
                 parent = parent.isEmpty() ? null : parent;
                 extensionOf = extensionOf.isEmpty() ? null : extensionOf;
             }
-            TableDef def = new TableDef(name, columns, indexes, references, checks, parent, extensionOf);
+            EdgeDef edge = null;
+            if (format >= 6) {
+                String source = text(in);
+                String target = text(in);
+                edge = source.isEmpty() ? null : new EdgeDef(source, target);
+            }
+            TableDef def = new TableDef(name, columns, indexes, references, checks, parent, extensionOf, edge);
             List<Integer> indexIds = new ArrayList<>();
             for (int k = 0; k < def.allIndexes().size(); k++) {
                 indexIds.add(Varint.readLength(in, Integer.MAX_VALUE));

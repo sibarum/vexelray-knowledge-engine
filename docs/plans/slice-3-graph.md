@@ -1,6 +1,6 @@
 # Slice 3: the graph
 
-Status: **planned** (2026-11-30). This is the third slice of [architecture.md](../architecture.md), after
+Status: **in progress**: G1 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
 [slice 2](slice-2-objects-and-queries.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -178,6 +178,19 @@ try (Txn t = engine.begin(TxnOptions.snapshot())) {
   rule. A `@Source` that is also `@Parent` co-locates the edge (§4.3): its key begins with its source's.
 - An edge's target may be another edge entity ("Bob disputes *Ada authored report 7*"), since an edge entity is a
   node.
+
+As built in G1:
+
+- **An edge's ends are ordinary references** that `TableDef.edge` (an `EdgeDef`) names, so existence at commit, the
+  reverse indexes, `RESTRICT` and `CASCADE` needed nothing new; a co-located edge is a hierarchical table whose parent
+  is its source (`TableDef.coLocated()`), deleted with its source as a subtree. The untyped builder marks the ends with
+  `source()` and `target()`. An edge may join a node to itself.
+- **`$table` format 6** writes the source and target columns after the extension's base, empty for a table that is not
+  an edge; rows of format 5 and before read as tables that are not edges.
+- **Registration refuses any change to an edge's ends**, a table becoming or ceasing to be an edge among them, as it
+  refuses a change of parent: an edge type's ends are its identity in every graph that names it.
+- `@Edge` and `@Entity` together are refused, as are `@Source` and `@Target` outside an `@Edge` record or on one
+  component. An `@Edge` type may have extensions, and a `Ref` may name it.
 
 ### 7.2 Graph declarations (`knowledge-processor`)
 

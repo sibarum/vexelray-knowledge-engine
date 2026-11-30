@@ -4,12 +4,15 @@ import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.DeleteRule;
 import dev.vexelray.knowledge.api.entity.Check;
 import dev.vexelray.knowledge.api.entity.Decimal;
+import dev.vexelray.knowledge.api.entity.Edge;
 import dev.vexelray.knowledge.api.entity.Entity;
 import dev.vexelray.knowledge.api.entity.Id;
 import dev.vexelray.knowledge.api.entity.Index;
 import dev.vexelray.knowledge.api.entity.Nullable;
 import dev.vexelray.knowledge.api.entity.OnDelete;
 import dev.vexelray.knowledge.api.entity.Parent;
+import dev.vexelray.knowledge.api.entity.Source;
+import dev.vexelray.knowledge.api.entity.Target;
 import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.expr.ExprException;
 import dev.vexelray.knowledge.expr.IrText;
@@ -45,7 +48,8 @@ import java.util.Set;
  * {@code <Record>_}, holding the type's {@code EntityType} as {@code TYPE} (its {@code TableDef} and a codec as
  * straight-line code calling the record's accessors and canonical constructor) and a field per column. For each
  * package with entities it writes a {@code Schema}, named after the package's last segment. Generated code
- * references only {@code knowledge-api} and the JDK.
+ * references only {@code knowledge-api} and the JDK. An {@link Edge @Edge} record is an entity whose table also names
+ * its source and target (slice 3 plan §7.1).
  *
  * <p>Everything §7.2 refuses is a compile error at the offending element. The emitter is plain string building.
  */
@@ -99,10 +103,11 @@ public final class EntityProcessor extends AbstractProcessor {
      * @param idComponent the @Id component; null for an extension
      * @param parent      the @Parent component's column, or null
      * @param base        an extension's base entity, its qualified name and table; null for an entity
+     * @param edge        an edge's source and target columns; null for any other entity
      */
     private record Model(TypeElement element, String pkg, String metaName, String javaType, String table,
                          String idComponent, List<Part> parts, List<Leaf> leaves, List<Index> indexes,
-                         List<Check> checks, String parent, String[] base) {
+                         List<Check> checks, String parent, String[] base, String[] edge) {
     }
 
     private final Map<String, List<String>> schemas = new LinkedHashMap<>();
@@ -118,7 +123,13 @@ public final class EntityProcessor extends AbstractProcessor {
     public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment round) {
         Map<String, List<String>> found = new LinkedHashMap<>();
         Map<String, List<String>> foundExtensions = new LinkedHashMap<>();
-        for (Element e : round.getElementsAnnotatedWith(Entity.class)) {
+        Set<Element> entities = new java.util.LinkedHashSet<>(round.getElementsAnnotatedWith(Entity.class));
+        entities.addAll(round.getElementsAnnotatedWith(Edge.class));
+        for (Element e : entities) {
+            if (e.getAnnotation(Entity.class) != null && e.getAnnotation(Edge.class) != null) {
+                error(e, "@Edge implies @Entity: use one");
+                continue;
+            }
             Model m = read(e, null);
             if (m != null) {
                 write(m);
@@ -182,16 +193,17 @@ public final class EntityProcessor extends AbstractProcessor {
     /** An entity ({@code base} null) or an extension of {@code base}; null after reporting why it cannot be one. */
     private Model read(Element e, TypeElement base) {
         boolean extension = e instanceof TypeElement t0 && implementsExtension(t0);
-        if (extension && e.getAnnotation(Entity.class) != null) {
+        if (extension && isEntity(e)) {
             error(e, "an extension is not an @Entity: it has no ID of its own");
             return null;
         }
-        if (extension && (base == null || base.getAnnotation(Entity.class) == null)) {
+        if (extension && (base == null || !isEntity(base))) {
             error(e, "an Extension<B> must name an @Entity type as B");
             return null;
         }
         if (e.getKind() != ElementKind.RECORD) {
-            error(e, extension ? "an extension must be a record" : "@Entity is for records");
+            error(e, extension ? "an extension must be a record"
+                    : e.getAnnotation(Edge.class) != null ? "@Edge is for records" : "@Entity is for records");
             return null;
         }
         TypeElement type = (TypeElement) e;
@@ -211,8 +223,40 @@ public final class EntityProcessor extends AbstractProcessor {
         boolean ok = true;
         String idComponent = null;
         String parent = null;
+        boolean edge = type.getAnnotation(Edge.class) != null;
+        String sourceEnd = null;
+        String targetEnd = null;
         List<Part> parts = new ArrayList<>();
         for (RecordComponentElement c : type.getRecordComponents()) {
+            boolean isSource = c.getAnnotation(Source.class) != null;
+            boolean isTarget = c.getAnnotation(Target.class) != null;
+            if ((isSource || isTarget) && !edge) {
+                error(c, "@Source and @Target are for the components of an @Edge record");
+                ok = false;
+                continue;
+            }
+            if (isSource && isTarget) {
+                error(c, "an edge's source and target are two components");
+                ok = false;
+                continue;
+            }
+            if (isSource || isTarget) {
+                String end = isSource ? "@Source" : "@Target";
+                if (isSource ? sourceEnd != null : targetEnd != null) {
+                    error(c, "an edge has one " + end + "; " + (isSource ? sourceEnd : targetEnd) + " is already");
+                    ok = false;
+                } else if (!isRef(c.asType())) {
+                    error(c, "the " + end + " must be a Ref to an entity type");
+                    ok = false;
+                } else if (c.getAnnotation(Nullable.class) != null) {
+                    error(c, "the " + end + " may not be @Nullable");
+                    ok = false;
+                } else if (isSource) {
+                    sourceEnd = c.getSimpleName().toString();
+                } else {
+                    targetEnd = c.getSimpleName().toString();
+                }
+            }
             if (extension && (c.getAnnotation(Id.class) != null || c.getAnnotation(Parent.class) != null)) {
                 error(c, "an extension has no @Id or @Parent: it is keyed by its base");
                 ok = false;
@@ -256,6 +300,10 @@ public final class EntityProcessor extends AbstractProcessor {
             } else {
                 parts.add(p);
             }
+        }
+        if (edge && (sourceEnd == null || targetEnd == null)) {
+            error(e, "an @Edge needs one @Source and one @Target component, each a Ref");
+            ok = false;
         }
         if (idComponent == null && !extension) {
             error(e, "an entity needs an @Id component of type Ref<" + type.getSimpleName() + ">");
@@ -328,7 +376,7 @@ public final class EntityProcessor extends AbstractProcessor {
         String pkg = packageOf(type);
         String[] baseOf = extension ? new String[] {base.getQualifiedName().toString(), tableName(base)} : null;
         return new Model(type, pkg, metaName(type), type.getQualifiedName().toString(), table, idComponent, parts,
-                leaves, indexes, checks, parent, baseOf);
+                leaves, indexes, checks, parent, baseOf, edge ? new String[] {sourceEnd, targetEnd} : null);
     }
 
     /** The part a component is stored as, or null after reporting why it cannot be. */
@@ -400,8 +448,8 @@ public final class EntityProcessor extends AbstractProcessor {
         }
         if (isRef(t)) {
             TypeElement target = refTarget(d);
-            if (target == null || target.getAnnotation(Entity.class) == null) {
-                error(c, "a Ref must name an @Entity type: " + t);
+            if (target == null || !isEntity(target)) {
+                error(c, "a Ref must name an @Entity or @Edge type: " + t);
                 return null;
             }
             DeleteRule rule = onDelete == null ? DeleteRule.RESTRICT : onDelete.value();
@@ -435,7 +483,7 @@ public final class EntityProcessor extends AbstractProcessor {
             return new Leaf(component, column, ColumnType.TEXT, !nullable, Conv.ENUM, name, name, null, null, null);
         }
         if (te.getKind() == ElementKind.RECORD) {
-            if (te.getAnnotation(Entity.class) != null) {
+            if (isEntity(te)) {
                 error(c, te.getSimpleName() + " is an entity: refer to it with a Ref<" + te.getSimpleName() + ">");
                 return null;
             }
@@ -493,6 +541,11 @@ public final class EntityProcessor extends AbstractProcessor {
         }
     }
 
+    /** Whether {@code e} is an entity type: {@code @Entity}, or {@code @Edge}, which implies it. */
+    private static boolean isEntity(Element e) {
+        return e.getAnnotation(Entity.class) != null || e.getAnnotation(Edge.class) != null;
+    }
+
     private boolean isRef(TypeMirror t) {
         return isNamed(t, ENTITY + "Ref");
     }
@@ -521,11 +574,15 @@ public final class EntityProcessor extends AbstractProcessor {
         return t.getKind() == TypeKind.ARRAY && ((ArrayType) t).getComponentType().getKind() == TypeKind.BYTE;
     }
 
-    /** The table of an entity type: {@code @Entity(table)}, or its simple name in snake case. */
+    /** The table of an entity type: {@code @Entity(table)} or {@code @Edge(table)}, or its simple name in snake case. */
     static String tableName(TypeElement type) {
         Entity e = type.getAnnotation(Entity.class);
         if (e != null && !e.table().isEmpty()) {
             return e.table();
+        }
+        Edge g = type.getAnnotation(Edge.class);
+        if (g != null && !g.table().isEmpty()) {
+            return g.table();
         }
         return snake(type.getSimpleName().toString());
     }
@@ -643,7 +700,9 @@ public final class EntityProcessor extends AbstractProcessor {
                     .append(literal(k.name())).append(", ").append(literal(k.expr())).append(')');
         }
         s.append("),\n                ").append(m.parent() == null ? "null" : literal(m.parent())).append(", ")
-                .append(m.base() == null ? "null" : literal(m.base()[1])).append(");\n\n");
+                .append(m.base() == null ? "null" : literal(m.base()[1])).append(",\n                ")
+                .append(m.edge() == null ? "null" : "new " + API + "EdgeDef(" + literal(m.edge()[0]) + ", "
+                        + literal(m.edge()[1]) + ")").append(");\n\n");
         s.append("        @Override\n        public ").append(API).append("TableDef table() {\n")
                 .append("            return TABLE;\n        }\n\n");
         s.append("        @Override\n        public Class<").append(self).append("> javaType() {\n")

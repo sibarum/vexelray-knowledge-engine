@@ -32,9 +32,11 @@ import java.util.Set;
  *                    §7.6), or {@code null}: a {@code NOT NULL} reference, whose target is not the table itself
  * @param extensionOf the base table, if this is an extension table (slice 2 plan §7.6), or {@code null}: its rows
  *                    are keyed by their base entity, and it has no parent
+ * @param edge        the source and target references, if this is an edge type (slice 3 plan §7.1), or {@code null}:
+ *                    each a {@code NOT NULL} reference; not for an extension
  */
 public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> indexes, List<RefDef> references,
-                       List<CheckDef> checks, String parent, String extensionOf) {
+                       List<CheckDef> checks, String parent, String extensionOf, EdgeDef edge) {
 
     public TableDef {
         Names.check("table", name);
@@ -110,6 +112,25 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
                         + " may not extend itself or have a parent");
             }
         }
+        if (edge != null) {
+            if (extensionOf != null) {
+                throw new IllegalArgumentException("extension " + name + " may not be an edge");
+            }
+            for (String end : List.of(edge.source(), edge.target())) {
+                if (references.stream().noneMatch(x -> x.column().equals(end))) {
+                    throw new IllegalArgumentException("edge end " + name + "." + end + " is not a reference");
+                }
+                if (!columns.get(columnIndexIn(columns, end)).notNull()) {
+                    throw new IllegalArgumentException("edge end " + name + "." + end + " may not be null");
+                }
+            }
+        }
+    }
+
+    /** A table that is not an edge type. */
+    public TableDef(String name, List<ColumnDef> columns, List<IndexDef> indexes, List<RefDef> references,
+                    List<CheckDef> checks, String parent, String extensionOf) {
+        this(name, columns, indexes, references, checks, parent, extensionOf, null);
     }
 
     /** A table that is neither in a hierarchy nor an extension. */
@@ -135,6 +156,19 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
     /** Whether rows are keyed by their parent's key, then their own ID. */
     public boolean hierarchical() {
         return parent != null;
+    }
+
+    /** Whether rows are edges, with a source and a target. */
+    public boolean isEdge() {
+        return edge != null;
+    }
+
+    /**
+     * Whether rows are edges keyed under their source, so a node's out-edges of this type are one range under it
+     * (architecture.md §4.3).
+     */
+    public boolean coLocated() {
+        return edge != null && edge.source().equals(parent);
     }
 
     /** The parent reference, if the table is hierarchical. */
@@ -210,27 +244,27 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
     public TableDef withColumn(String column, ColumnType type) {
         List<ColumnDef> more = new ArrayList<>(columns);
         more.add(new ColumnDef(column, type, false));
-        return new TableDef(name, more, indexes, references, checks, parent, extensionOf);
+        return new TableDef(name, more, indexes, references, checks, parent, extensionOf, edge);
     }
 
     /** The same table with {@code index} added to its declared indexes. */
     public TableDef withIndex(IndexDef index) {
         List<IndexDef> more = new ArrayList<>(indexes);
         more.add(index);
-        return new TableDef(name, columns, more, references, checks, parent, extensionOf);
+        return new TableDef(name, columns, more, references, checks, parent, extensionOf, edge);
     }
 
     /** The same table with {@code check} added. */
     public TableDef withCheck(CheckDef check) {
         List<CheckDef> more = new ArrayList<>(checks);
         more.add(check);
-        return new TableDef(name, columns, indexes, references, more, parent, extensionOf);
+        return new TableDef(name, columns, indexes, references, more, parent, extensionOf, edge);
     }
 
     /** The same table without the declared index or check named {@code name}. */
     public TableDef without(String name) {
         return new TableDef(this.name, columns, indexes.stream().filter(i -> !i.name().equals(name)).toList(),
-                references, checks.stream().filter(k -> !k.name().equals(name)).toList(), parent, extensionOf);
+                references, checks.stream().filter(k -> !k.name().equals(name)).toList(), parent, extensionOf, edge);
     }
 
     /** Builds a {@link TableDef}. */
@@ -243,6 +277,8 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
         private final List<CheckDef> checks = new ArrayList<>();
         private String parent;
         private String extensionOf;
+        private String source;
+        private String target;
 
         private Builder(String name) {
             Names.check("table", name);
@@ -282,6 +318,18 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
             return this;
         }
 
+        /** Makes the column added last, a {@code NOT NULL} reference, each row's source: the table is an edge type. */
+        public Builder source() {
+            source = last("source()").name();
+            return this;
+        }
+
+        /** Makes the column added last, a {@code NOT NULL} reference, each row's target: the table is an edge type. */
+        public Builder target() {
+            target = last("target()").name();
+            return this;
+        }
+
         /** Makes the table an extension of {@code base}: one row per promoted base entity, keyed by it. */
         public Builder extensionOf(String base) {
             extensionOf = base;
@@ -307,7 +355,11 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
         }
 
         public TableDef build() {
-            return new TableDef(name, columns, indexes, references, checks, parent, extensionOf);
+            if ((source == null) != (target == null)) {
+                throw new IllegalStateException("an edge type needs both source() and target()");
+            }
+            return new TableDef(name, columns, indexes, references, checks, parent, extensionOf,
+                    source == null ? null : new EdgeDef(source, target));
         }
     }
 }

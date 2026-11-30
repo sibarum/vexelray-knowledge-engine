@@ -172,9 +172,9 @@ final class ProcessorTest {
         refused("@Entity record OnlyId(@Id Ref<OnlyId> id) {}", "a column besides its @Id");
         refused("@Entity record Short(@Id Ref<Short> id, short s) {}", "unsupported component type short");
         refused("@Entity record Obj(@Id Ref<Obj> id, Object o) {}", "unsupported component type java.lang.Object");
-        refused("@Entity record Bad(@Id Ref<Bad> id, Ref<String> r) {}", "a Ref must name an @Entity type");
+        refused("@Entity record Bad(@Id Ref<Bad> id, Ref<String> r) {}", "a Ref must name an @Entity or @Edge type");
         refused("record Plain(int x) {} @Entity record ToPlain(@Id Ref<ToPlain> id, Ref<Plain> r) {}",
-                "a Ref must name an @Entity type");
+                "a Ref must name an @Entity or @Edge type");
         refused("record In(int b) {} @Entity record Clash(@Id Ref<Clash> id, int a_b, In a) {}",
                 "two components are stored as column a_b");
         refused("@Entity @Check(name = \"c\", expr = \"(>= age\") record Unparsed(@Id Ref<Unparsed> id, int age) {}",
@@ -216,10 +216,10 @@ final class ProcessorTest {
                 """);
         assertEquals(List.of(), r.errors(), () -> String.join("\n\n", r.generated().values()));
         String order = r.generated().get("p.Order_");
-        assertTrue(order.contains("\"customer\", null);"), order);
+        assertTrue(order.contains("\"customer\", null,"), order);
         String flagged = r.generated().get("p.Flagged_");
         assertTrue(flagged.contains("ExtensionType<p.Flagged, p.Order> TYPE"), flagged);
-        assertTrue(flagged.contains("null, \"order\");"), flagged);
+        assertTrue(flagged.contains("null, \"order\","), flagged);
         assertTrue(r.generated().containsKey("p.Holder_Tag_"), r.generated().keySet().toString());
         String schema = r.generated().get("p.PSchema");
         assertTrue(schema.contains("extensions()") && schema.contains("Flagged_.TYPE")
@@ -243,6 +243,62 @@ final class ProcessorTest {
                 + "implements Extension<B2> {}", "an extension is not an @Entity");
         refused("@Entity record B3(@Id Ref<B3> id, int x) {} final class NotRecord implements Extension<B3> {}",
                 "an extension must be a record");
+    }
+
+    @Test
+    void edgesCompile() {
+        Result r = entity("""
+                @Entity record Person(@Id Ref<Person> id, String name) {}
+                @Entity record Report(@Id Ref<Report> id, String title) {}
+                @Edge record Authored(@Id Ref<Authored> id,
+                                      @Source @Parent @OnDelete(DeleteRule.CASCADE) Ref<Person> author,
+                                      @Target @OnDelete(DeleteRule.CASCADE) Ref<Report> report, Instant at) {}
+                @Edge(table = "knows_of") record Knows(@Id Ref<Knows> id, @Source Ref<Person> from,
+                                                       @Target Ref<Person> to, int since) {}
+                @Edge record Disputes(@Id Ref<Disputes> id, @Source Ref<Person> who, @Target Ref<Authored> what,
+                                      @Nullable String why) {}
+                record Note(String text) implements Extension<Authored> {}
+                """);
+        assertEquals(List.of(), r.errors(), () -> String.join("\n\n", r.generated().values()));
+        String authored = r.generated().get("p.Authored_");
+        assertTrue(authored.contains("\"author\", null,\n                new dev.vexelray.knowledge.api.EdgeDef("
+                + "\"author\", \"report\"));"), authored);
+        assertTrue(authored.contains("EntityType<p.Authored> TYPE"), authored);
+        assertTrue(r.generated().get("p.Knows_").contains("TableDef(\"knows_of\""));
+        String disputes = r.generated().get("p.Disputes_");
+        assertTrue(disputes.contains("RefDef(\"what\", \"authored\", dev.vexelray.knowledge.api.DeleteRule.RESTRICT)"),
+                "an edge is a node: another edge's target");
+        assertTrue(r.generated().get("p.Person_").contains("null, null,\n                null);"), "not an edge");
+        String schema = r.generated().get("p.PSchema");
+        assertTrue(schema.contains("Authored_.TYPE") && schema.contains("Knows_.TYPE") && schema.contains("Note_.TYPE"),
+                schema);
+    }
+
+    @Test
+    void edgeRefusalsAreCompileErrors() {
+        String nodes = "@Entity record N(@Id Ref<N> id, int x) {} ";
+        refused(nodes + "@Edge record NoTarget(@Id Ref<NoTarget> id, @Source Ref<N> a, Ref<N> b) {}",
+                "needs one @Source and one @Target");
+        refused(nodes + "@Edge record NoEnds(@Id Ref<NoEnds> id, int y) {}", "needs one @Source and one @Target");
+        refused(nodes + "@Edge record TwoSources(@Id Ref<TwoSources> id, @Source Ref<N> a, @Source Ref<N> b, "
+                + "@Target Ref<N> c) {}", "an edge has one @Source; a is already");
+        refused(nodes + "@Edge record TwoTargets(@Id Ref<TwoTargets> id, @Source Ref<N> a, @Target Ref<N> b, "
+                + "@Target Ref<N> c) {}", "an edge has one @Target; b is already");
+        refused(nodes + "@Edge record NullSource(@Id Ref<NullSource> id, @Source @Nullable Ref<N> a, "
+                + "@Target Ref<N> b) {}", "the @Source may not be @Nullable");
+        refused(nodes + "@Edge record NullTarget(@Id Ref<NullTarget> id, @Source Ref<N> a, "
+                + "@Target @OnDelete(DeleteRule.SET_NULL) @Nullable Ref<N> b) {}", "the @Target may not be @Nullable");
+        refused(nodes + "@Edge record NotRef(@Id Ref<NotRef> id, @Source Ref<N> a, @Target long b) {}",
+                "the @Target must be a Ref");
+        refused(nodes + "@Edge record Both(@Id Ref<Both> id, @Source @Target Ref<N> a, int y) {}",
+                "source and target are two components");
+        refused(nodes + "@Entity record NotEdge(@Id Ref<NotEdge> id, @Source Ref<N> a, @Target Ref<N> b) {}",
+                "for the components of an @Edge record");
+        refused(nodes + "@Entity @Edge record Twice(@Id Ref<Twice> id, @Source Ref<N> a, @Target Ref<N> b) {}",
+                "@Edge implies @Entity");
+        refused("@Edge class NotARecord {}", "@Edge is for records");
+        refused(nodes + "record Plain(int z) {} @Edge record ToPlain(@Id Ref<ToPlain> id, @Source Ref<N> a, "
+                + "@Target Ref<Plain> b) {}", "a Ref must name an @Entity or @Edge type");
     }
 
     @Test

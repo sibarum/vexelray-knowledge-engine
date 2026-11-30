@@ -2,6 +2,7 @@ package dev.vexelray.knowledge.txn;
 
 import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnDef;
+import dev.vexelray.knowledge.api.EdgeDef;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.TableDef;
@@ -19,7 +20,8 @@ import java.util.function.Function;
 /**
  * Schema compatibility (slice 2 plan §4, §7.3): what registering a generated table definition over a stored one
  * changes, or why it may not. Components are matched by name. Compatible: a new nullable column (a new reference
- * column among them), a new index, a new check. Anything else is refused, each difference described.
+ * column among them), a new index, a new check. Anything else is refused, each difference described: an edge's source
+ * or target among them (slice 3 plan §7.1).
  */
 final class Registration {
 
@@ -96,6 +98,9 @@ final class Registration {
         if (!java.util.Objects.equals(stored.extensionOf(), generated.extensionOf())) {
             problems.add(t + ": extension of " + stored.extensionOf() + " → " + generated.extensionOf());
         }
+        if (!java.util.Objects.equals(stored.edge(), generated.edge())) {
+            problems.add(t + ": edge " + describe(stored.edge()) + " → " + describe(generated.edge()));
+        }
         List<CheckDef> checks = new ArrayList<>(stored.checks());
         for (CheckDef k : stored.checks()) {
             Optional<CheckDef> g = generated.checks().stream().filter(x -> x.name().equals(k.name())).findFirst();
@@ -111,7 +116,8 @@ final class Registration {
             }
         }
         try {
-            return new TableDef(t, columns, indexes, references, checks, stored.parent(), stored.extensionOf());
+            return new TableDef(t, columns, indexes, references, checks, stored.parent(), stored.extensionOf(),
+                    stored.edge());
         } catch (IllegalArgumentException e) {
             problems.add(e.getMessage());
             return stored;
@@ -196,6 +202,10 @@ final class Registration {
 
     private static String describe(RefDef r) {
         return "a reference to " + r.target() + " on delete " + r.onDelete();
+    }
+
+    private static String describe(EdgeDef e) {
+        return e == null ? "none" : "from " + e.source() + " to " + e.target();
     }
 
     private static String describe(IndexDef i) {
