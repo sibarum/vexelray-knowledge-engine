@@ -41,6 +41,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       even as a string, until the runtime is adopted (then this becomes "only daemon and deployable modules").</li>
  * </ol>
  *
+ * And slice 2's (plan §9): guard 5, {@code knowledge-api} JDK-only with the IR in it, is guard 1 over the API's
+ * classes; guard 6, the code {@code knowledge-processor} generates references nothing but {@code knowledge-api}, the
+ * JDK and its own package, and nothing reflective, over {@code knowledge-acceptance}'s generated classes; guard 7,
+ * the processor is no module's runtime dependency, at the class level by guard 1 and at the POM level here.
+ *
  * Each guard is shown red on a planted violation in its own test, and quiet on look-alikes it must not flag.
  */
 final class GuardsTest {
@@ -155,6 +160,41 @@ final class GuardsTest {
         return found;
     }
 
+    /** Whether a class file is one the processor generated: a metamodel {@code <Record>_}, its types, a schema. */
+    static boolean isGenerated(String file) {
+        String name = file.substring(file.lastIndexOf('/') + 1).replace(".class", "");
+        String outer = name.contains("$") ? name.substring(0, name.indexOf('$')) : name;
+        return outer.endsWith("_") || outer.endsWith("Schema");
+    }
+
+    /** Guard 6: what generated code in package {@code pkg} names beyond the API, the JDK and its package. */
+    static List<String> generated(String pkg, ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        for (String c : pool.classes()) {
+            String owner = c.contains("/") ? c.substring(0, c.lastIndexOf('/')) : "";
+            if (!c.startsWith("java/") && !c.startsWith(ENGINE + "api/") && !owner.equals(pkg)) {
+                found.add(c);
+            }
+        }
+        found.addAll(reflection(pool));
+        return found;
+    }
+
+    /** Guard 7: each dependency on the processor in a POM that is not {@code test} or {@code provided} scope. */
+    static List<String> processorAtRuntime(String pom) {
+        List<String> found = new ArrayList<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("<dependency>(.*?)</dependency>",
+                java.util.regex.Pattern.DOTALL).matcher(pom);
+        while (m.find()) {
+            String d = m.group(1);
+            if (d.contains("<artifactId>knowledge-processor</artifactId>")
+                    && !d.contains("<scope>test</scope>") && !d.contains("<scope>provided</scope>")) {
+                found.add(d.strip().replaceAll("\\s+", " "));
+            }
+        }
+        return found;
+    }
+
     /** Every "module: class: finding" for {@code rule} over the main classes of {@code modules}. */
     static List<String> scan(List<Module> modules, Function<Module, Function<ConstantPool, List<String>>> rule) {
         List<String> found = new ArrayList<>();
@@ -192,6 +232,39 @@ final class GuardsTest {
     @Test
     void nothingNamesTheRuntimeTheGuiOrTheFramework() {
         List<String> v = scan(MODULES, m -> GuardsTest::stack);
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
+    void generatedCodeReferencesOnlyTheApiAndTheJdk() {
+        List<String> v = new ArrayList<>();
+        int scanned = 0;
+        for (Map.Entry<String, ConstantPool> e : ConstantPool.module(Workload.class).entrySet()) {
+            if (isGenerated(e.getKey())) {
+                scanned++;
+                String pkg = e.getKey().substring(0, e.getKey().lastIndexOf('/'));
+                generated(pkg, e.getValue()).forEach(f -> v.add(e.getKey() + ": " + f));
+            }
+        }
+        assertTrue(scanned >= 14, "too few generated classes found: " + scanned);
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
+    void theProcessorIsNoModulesRuntimeDependency() throws java.io.IOException {
+        java.nio.file.Path root = java.nio.file.Path.of("..");
+        String parent = java.nio.file.Files.readString(root.resolve("pom.xml"));
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("<module>([a-z-]+)</module>").matcher(parent);
+        List<String> v = new ArrayList<>();
+        int poms = 0;
+        while (m.find()) {
+            if (!m.group(1).equals("knowledge-processor")) {
+                poms++;
+                processorAtRuntime(java.nio.file.Files.readString(root.resolve(m.group(1)).resolve("pom.xml")))
+                        .forEach(d -> v.add(m.group(1) + ": " + d));
+            }
+        }
+        assertTrue(poms >= 13, "too few modules found: " + poms);
         assertTrue(v.isEmpty(), String.join("\n", v));
     }
 
@@ -272,6 +345,46 @@ final class GuardsTest {
         static Object below() {
             return Id.class;
         }
+    }
+
+    /** Generated-looking code with violations of guard 6, planted. Never run. */
+    @SuppressWarnings("unused")
+    static final class Planted_ {
+        static Object engine() {
+            return ShardEngine.class;
+        }
+
+        static Object reflect() {
+            return java.lang.reflect.Method.class;
+        }
+
+        static Object api() {
+            return Id.class;
+        }
+    }
+
+    @Test
+    void guard6SeesGeneratedCodeNamingTheEngineOrReflection() {
+        List<String> v = generated("dev/vexelray/knowledge/architecture", ConstantPool.of(Planted_.class));
+        assertTrue(v.contains("dev/vexelray/knowledge/shard/ShardEngine"), v.toString());
+        assertTrue(v.contains("java/lang/reflect/Method"), v.toString());
+        assertTrue(v.stream().noneMatch(c -> c.startsWith(ENGINE + "api/")), "the API is allowed: " + v);
+        assertTrue(isGenerated("p/Person_.class") && isGenerated("p/Person_$Type.class")
+                && isGenerated("p/ShopSchema.class") && !isGenerated("p/Person.class"));
+    }
+
+    @Test
+    void guard7SeesTheProcessorInACompileScope() {
+        String pom = """
+                <dependencies>
+                    <dependency><groupId>g</groupId><artifactId>knowledge-processor</artifactId></dependency>
+                    <dependency><groupId>g</groupId><artifactId>knowledge-processor</artifactId>
+                        <scope>test</scope></dependency>
+                    <dependency><groupId>g</groupId><artifactId>knowledge-processor</artifactId>
+                        <scope>provided</scope></dependency>
+                    <dependency><groupId>g</groupId><artifactId>knowledge-api</artifactId></dependency>
+                </dependencies>""";
+        assertEquals(1, processorAtRuntime(pom).size(), processorAtRuntime(pom).toString());
     }
 
     static final Module API = MODULES.getFirst();

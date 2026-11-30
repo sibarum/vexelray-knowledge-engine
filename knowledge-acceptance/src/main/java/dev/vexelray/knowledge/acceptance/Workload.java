@@ -24,9 +24,11 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 
 /**
- * The acceptance workload (slice 1 plan §8.4), grown with the slice: create a table, write rows in transactions,
- * restart, read them back and check every one, then scan them by a secondary index. Small segments and memtables, so the run rolls the log, flushes and
- * compacts. Run as a JVM program and as a native binary built with empty reachability config.
+ * The acceptance workload (slice 1 plan §8.4, slice 2 plan §1.2), grown with each slice: create a table, write rows
+ * in transactions, restart, read them back and check every one, then scan them by a secondary index; then the entity
+ * workload ({@link EntityWorkload}): generated entity types with a hierarchy, an extension and references with each
+ * delete rule, queried with joins and aggregates across restarts. Small segments and memtables, so the run rolls the
+ * log, flushes and compacts. Run as a JVM program and as a native binary built with empty reachability config.
  *
  * <p>Usage: {@code knowledge-workload <empty directory>}. Prints {@code ok <rows>} and exits 0, or prints the failure
  * and exits 1. S7 adds the kill test: the binary killed mid-workload and checked on restart.
@@ -95,11 +97,15 @@ public final class Workload {
                 check(engine.ddl(Ddl.createTable(SEQ)));
             }
             long next = count(engine);
+            @SuppressWarnings("unchecked") dev.vexelray.knowledge.api.entity.Ref<dev.vexelray.knowledge.acceptance.model.Product>[]
+                    product = new dev.vexelray.knowledge.api.entity.Ref[1];
+            var customer = EntityWorkload.ensure(engine, product);
             while (true) {
                 try (Txn t = engine.begin(TxnOptions.snapshot())) {
                     for (int k = 0; k < BATCH; k++) {
                         t.insert("seq", Row.of(next + k));
                     }
+                    EntityWorkload.order(t, customer[0], product[0], next, BATCH);    // in the same commit
                     check(t.commit(CommitOptions.none()));
                 }
                 next += BATCH;
@@ -145,6 +151,7 @@ public final class Workload {
             if (indexed != k) {
                 throw new IllegalStateException("the index holds " + indexed + " of " + k + " rows");
             }
+            EntityWorkload.verifyKilled(engine, k / BATCH, BATCH);
             return k;
         }
     }
@@ -204,6 +211,7 @@ public final class Workload {
         if (prefixed != 111) {                     // thing-1, thing-10 to 19, thing-100 to 199
             throw new IllegalStateException("the index found " + prefixed + " names starting thing-1, not 111");
         }
+        EntityWorkload.run(dir.resolve("entities"));
         return read;
     }
 

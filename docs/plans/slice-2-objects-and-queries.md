@@ -1,6 +1,6 @@
 # Slice 2: objects and queries
 
-Status: **in progress**: T0 to T9 done (2026-11-30). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
+Status: **done** (2026-11-30): T0 to T10, and §1 holds in full. What was left for later is in §13. Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
 [slice 1](slice-1-single-node-core.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -600,6 +600,27 @@ choices are also forced to each legal alternative and must agree. Runs in CI on 
 `knowledge-acceptance`'s workload uses the generated code and queries, built native with empty reachability config,
 and survives slice 1's kill test.
 
+As built in T10:
+
+- **§8.2** (`EntityCrashTest`, 30 seeds in CI, `-Dknowledge.crash.entity.runs`): transactions over references with
+  each delete rule, a hierarchy with cascading deletes, an extension, and an index or a check added online alongside,
+  on a `FaultyFileIO` that crashes at a random write or force; power returns with a random part of what was not
+  forced. After recovery every acknowledged commit is there, no reference, parent or extension base is missing, every
+  hierarchical row is found by its ID, every index (the built one once public) holds exactly its table's rows, and a
+  public check holds. Crashes during `register` itself are not in it: a registration is one schema commit, as an
+  `addIndex` is, and its builds are the same builder's. Online builds' own crash test is T7's (`BuildTest`).
+- **§8.3** (`IntegrityTest`): four writers insert, re-point and delete references to six hot targets under each rule,
+  and delete and recreate the targets, while a checker reads snapshot after snapshot: none holds a dangling
+  reference, every conflict names a version after its snapshot, every violation is a restrict or a missing target.
+  Without the delete's range guard it finds dangling references within a second. Online and unique builds under load
+  are T7's.
+- **§8.5:** the workload's entity half (`EntityWorkload`, the model in `knowledge-acceptance`'s main code, compiled by
+  the processor in `provided` scope): regions, customers, orders and lines in a hierarchy, products, reps and a VIP
+  extension, with every delete rule and a check; queries with a follow, a hash join, grouping with each aggregate,
+  `with` and `under`; deletes under each rule; checked after each of two restarts. The kill test's writer commits an
+  order and its lines with each batch, and the verifier checks every order is whole and every reference resolves.
+  `mvn -Pnative verify` builds it with empty reachability config (the image in about 30 s) and both native tests pass.
+
 ---
 
 ## 9. Architecture guards (`knowledge-architecture`)
@@ -614,10 +635,12 @@ Slice 1's four guards hold, with the new modules placed in the dependency order 
 
 Each is shown red on a planted violation.
 
-So far (T3): `knowledge-processor` is in the guards' module list, so guards 1–4 cover it and no other module may name
-it, which is guard 7 at the class level. Guard 6 and the POM-level check of guard 7 come with T10, when
-`knowledge-acceptance` has generated code to scan. Until then it holds by construction: the emitter writes only
-`knowledge-api` and JDK names.
+As built: guard 5 is guard 1 over `knowledge-api`'s classes, IR included. Guard 6 scans `knowledge-acceptance`'s
+generated classes (every `<Record>_`, its nested type, and the schema) and allows `knowledge-api`, the JDK and their
+own package, nothing reflective. Guard 7 is guard 1 at the class level (no module may name the processor) and, at the
+POM level, refuses a dependency on `knowledge-processor` in any module's POM that is not `test` or `provided` scope
+(`knowledge-acceptance` compiles its entities with it `provided`). Each is shown red on a planted violation:
+generated-looking code naming the engine and reflection, a POM with the processor in compile scope.
 
 ---
 
@@ -671,4 +694,21 @@ the IR can start any time after T9.
 
 ## 13. Left for later
 
-Filled in while building the slice, as slice 1's §13 was.
+What the slice built differently or left, beyond §2's "out" table (each is in the "as built" notes above):
+
+- **The typed grouping and tuple results of §6** (`groupBy(...).select(..., Agg.count())`, `Tuple2`): grouping and
+  joins run as IR through `Txn.query(Rel)`. Typed queries cover one type, `with`, `without`, `under` and fetch paths.
+- **A tree of one type** (folders in folders): a type may not be its own parent, since a parent is never null. It
+  needs a nullable parent meaning a root, or a root type.
+- **Equal decimals of different scales in a grouping** (1.5, 1.50): which one a group key or a min or max keeps
+  depends on the order rows arrive in. A rule (the smallest scale, say) would make it deterministic.
+- **Planning without statistics:** costs are each index's `cost()`; a hash join's build side is guessed from them.
+  Disjunctions and constants of another type than the column use no index.
+- **`With` and `Without` look up by key per row**, not as the merge of two ranges §7.9 had.
+- **Online builds:** the caller waits up to the shard's wait limit, after which the build carries on unseen; there is
+  no way to ask a build's progress. A failed build's entries stay under its object id, as a dropped table's rows do.
+- **Audit records** have no watermark waits, and are not stored (the server slice).
+- **The processor** refuses a `@Nullable` embedded record (its null and a record of nulls would store alike); the
+  `@Decimal` bound is checked by generated code only, not the catalog.
+- **A child whose parent is itself hierarchical** must be written after its parent in a transaction.
+- **The crash suite** does not crash inside `register`; its schema commit and builds are those `addIndex` exercises.

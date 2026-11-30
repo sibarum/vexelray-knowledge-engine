@@ -6,6 +6,7 @@ built from it change in one atomic commit. Built as a network of portable daemon
 
 - [docs/architecture.md](docs/architecture.md): the design and the decision record.
 - [docs/plans/slice-1-single-node-core.md](docs/plans/slice-1-single-node-core.md): the first slice, done.
+- [docs/plans/slice-2-objects-and-queries.md](docs/plans/slice-2-objects-and-queries.md): the second slice, done.
 - [proofs/](proofs/README.md): Lean proofs of the commit protocol and clock bounds, and an executable model of it.
 
 ## Status
@@ -15,7 +16,14 @@ compaction with GC; hybrid-timestamp transactions with the full conflict model (
 trusted timestamps, the timestamp cache); secondary indexes and unique constraints; a programmatic Java API. The
 sequencer is checked line for line against the Lean model, and crash, anomaly and kill tests cover the rest, also as
 a native binary. See the [slice plan](docs/plans/slice-1-single-node-core.md) for what was built and what was left.
-Slice 2, the typed object model and queries, is next.
+
+Slice 2, objects and queries, is done: `@Entity` records compiled by an annotation processor into codecs and
+metamodels, with typed references (foreign keys with `RESTRICT`, `CASCADE` and `SET NULL`), check constraints,
+hierarchies and extensions; `decimal`, arrays and `json`; schema registration with compatibility checks; online
+index and check builds; and queries as a plan IR (decided: the IR is the contract), analysed, planned with access
+paths and run with joins, aggregates, fetch plans, `EXPLAIN` and audit records. A query fuzzer checks every plan
+against a naive evaluator, and the workload with entities runs as a native binary. See the
+[slice plan](docs/plans/slice-2-objects-and-queries.md).
 
 ## Build
 

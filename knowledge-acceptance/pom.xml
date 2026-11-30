@@ -31,10 +31,25 @@
             <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-testkit</artifactId>
         </dependency>
+        <!-- Compiles the workload's entities (slice 2 §7.2): provided, so never on the runtime class path, nor in the
+             native image. -->
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-processor</artifactId>
+            <scope>provided</scope>
+        </dependency>
     </dependencies>
 
     <build>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <!-- JDK 23+ runs processors found on the class path only when asked. -->
+                    <proc>full</proc>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
