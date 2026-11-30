@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.api.query.AuditRecord;
 import dev.vexelray.knowledge.api.query.Query;
 import dev.vexelray.knowledge.api.query.Result;
 import dev.vexelray.knowledge.shard.ShardEngine;
@@ -29,6 +30,8 @@ import dev.vexelray.knowledge.testkit.tree.Doc;
 import dev.vexelray.knowledge.testkit.tree.Doc_;
 import dev.vexelray.knowledge.testkit.tree.Folder;
 import dev.vexelray.knowledge.testkit.tree.Folder_;
+import dev.vexelray.knowledge.testkit.tree.Starred;
+import dev.vexelray.knowledge.testkit.tree.Starred_;
 import dev.vexelray.knowledge.testkit.tree.TreeSchema;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -120,6 +123,61 @@ final class QueryTest {
             assertEquals(List.of("p2"), t.query(Query.from(Product_.TYPE)
                     .where(Product_.price_amount.gt(new BigDecimal("1.0")))).list().stream().map(Product::sku).toList());
         }
+    }
+
+    @Test
+    void typedWithAndWithoutFilterByExtension() throws IOException {
+        ShardEngine e = open();
+        Ref<Account>[] acct = new Ref[1];
+        assertTrue(EntityTest.commit(e, t -> {
+            acct[0] = t.newRef(Account_.TYPE);
+            t.put(new Account(acct[0], "a"));
+            Ref<Folder> f = t.newRef(Folder_.TYPE);
+            t.put(new Folder(f, acct[0], "f"));
+            for (String title : List.of("x", "y", "z")) {
+                Ref<Doc> d = t.newRef(Doc_.TYPE);
+                t.put(new Doc(d, f, title, null));
+                if (!title.equals("y")) {
+                    t.promote(d, new Starred(title.equals("x") ? "ada" : "bob", null));
+                }
+            }
+        }).committed());
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            assertEquals(List.of("x", "z"), t.query(Query.from(Doc_.TYPE).with(Starred_.TYPE).orderBy(Doc_.title.asc()))
+                    .list().stream().map(Doc::title).toList());
+            assertEquals(List.of("x"), t.query(Query.from(Doc_.TYPE).with(Starred_.TYPE).where(Starred_.by.eq("ada")))
+                    .list().stream().map(Doc::title).toList(), "the extension's columns can be filtered on");
+            assertEquals(List.of("y"), t.query(Query.from(Doc_.TYPE).without(Starred_.TYPE)).list().stream()
+                    .map(Doc::title).toList());
+        }
+    }
+
+    @Test
+    void everyQueryIsAuditedToTheSink() throws IOException {
+        List<AuditRecord> records = new java.util.concurrent.CopyOnWriteArrayList<>();
+        LocalDriver d = new LocalDriver();
+        ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS.with(records::add), d);
+        open.add(e);
+        assertTrue(e.register(ShopSchema.INSTANCE).committed());
+        assertTrue(EntityTest.commit(e, t -> {
+            for (int i = 0; i < 5; i++) {
+                t.put(new Person(t.newRef(Person_.TYPE), "p" + i, "p" + i + "@x", 20 + i, null));
+            }
+        }).committed());
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            Result<Person> r = t.query(Query.from(Person_.TYPE).where(Person_.email.eq("p3@x")));
+            assertEquals(1, r.size());
+            AuditRecord a = r.audit();
+            assertSame(a, records.getLast(), "the same record went to the sink");
+            assertEquals(t.snapshot(), a.snapshot());
+            assertEquals(List.of("person_email"), a.indexes());
+            assertEquals(1, a.rows());
+            assertTrue(a.query().startsWith("(filter (scan person person)"), a.query());
+            assertEquals("access person as person", a.operators().getFirst().operator());
+            assertEquals(1, a.operators().getFirst().rows());
+            assertTrue(a.nanos() > 0 && a.plan().toString().contains("by index person_email"), a.plan().toString());
+        }
+        d.close();
     }
 
     @Test

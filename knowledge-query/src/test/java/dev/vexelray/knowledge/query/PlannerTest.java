@@ -155,8 +155,16 @@ final class PlannerTest {
                 "(under order_ o (int4 1))",
                 "(fetch (scan person p) (p name))",
                 "(fetch (scan person p) (q team))",
-                "(join inner (scan person p) (scan team t) (= p.team t.id))",
-                "(follow (scan person p) p team t inner)",
+                "(join inner (scan person p) (scan team t) (< p.age 1))",
+                "(join inner (scan person p) (scan team p) (= p.team p.id))",
+                "(join inner (scan person p) (scan team t) (= p.name 1))",
+                "(follow (scan person p) p name t inner)",
+                "(follow (scan person p) q team t inner)",
+                "(with (scan team t) t flag f)",
+                "(with (scan person p) p team f)",
+                "(group (scan person p) g (keys) (aggs (s sum p.name)))",
+                "(group (scan person p) g (keys (k p.age)) (aggs (k count)))",
+                "(group (scan person p) g (keys) (aggs (m max p.doc)))",
                 "(project (scan person p) q (n p.name) (n p.age))"}) {
             assertThrows(EngineException.class, () -> plan(bad), bad);
         }
@@ -167,6 +175,46 @@ final class PlannerTest {
         EngineException x = assertThrows(EngineException.class,
                 () -> Planner.plan(hidden, SCHEMA, PlannerTest::indexes, Planner.Chooser.CHEAPEST));
         assertTrue(x.getMessage().contains("under a projection"), x.getMessage());
+    }
+
+    @Test
+    void joinsFollowsExtensionsAndGroupsPlanAsWritten() {
+        assertEquals("""
+                        hash-join inner on (= p.team t.id) build right
+                          access person as p by table scan  [cost 1000]
+                          access team as t by table scan  [cost 1000]""",
+                explain("(join inner (scan person p) (scan team t) (= p.team t.id))"), "equal estimates: right");
+        assertEquals("""
+                        hash-join inner on (= t.id p.team) build left
+                          access team as t by id %s where (= t.id (id "%s"))  [cost 1]
+                          access person as p by table scan  [cost 1000]""".formatted(TEAM_ID, TEAM_ID),
+                explain("(join inner (filter (scan team t) (= t.id (id \"" + TEAM_ID + "\"))) (scan person p) "
+                        + "(= t.id p.team))"), "the smaller side is built");
+        assertEquals("""
+                        filter (or (is-null t.name) (> p.age 3))
+                          hash-join left on (= p.team t.id) build right
+                            access person as p by index person_age_name [(30), +inf) where (>= p.age 30)  [cost 200]
+                            access team as t by table scan  [cost 1000]""",
+                explain("(filter (join left (scan person p) (scan team t) (= p.team t.id)) "
+                        + "(and (>= p.age 30) (or (is-null t.name) (> p.age 3))))"),
+                "a conjunct on the left side alone is pushed into it");
+        assertEquals("""
+                        follow p.team as t left
+                          access person as p by index person_email = ("a@x") where (= p.email "a@x")  [cost 1]""",
+                explain("(filter (follow (scan person p) p team t left) (= p.email \"a@x\"))"));
+        assertEquals("""
+                        without p flag
+                          with p flag as f
+                            access person as p by table scan  [cost 1000]""",
+                explain("(without (with (scan person p) p flag f) p flag)"));
+        assertEquals("""
+                        group (k p.age) (n count) (s sum p.age) (a avg p.age) as g
+                          access person as p by table scan  [cost 1000]""",
+                explain("(group (scan person p) g (keys (k p.age)) (aggs (n count) (s sum p.age) (a avg p.age)))"));
+        Physical.Group g = (Physical.Group) plan("(group (scan person p) g (keys (k p.age)) "
+                + "(aggs (n count) (s sum p.age) (a avg p.age) (m min p.name)))");
+        assertEquals(List.of(ColumnType.INT4, ColumnType.INT8, ColumnType.INT8, ColumnType.DECIMAL, ColumnType.TEXT),
+                g.scope().get("g").types());
     }
 
     @Test

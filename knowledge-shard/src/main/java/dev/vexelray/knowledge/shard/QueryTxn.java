@@ -12,12 +12,15 @@ import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.Extension;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.api.query.AuditRecord;
+import dev.vexelray.knowledge.api.query.AuditSink;
 import dev.vexelray.knowledge.api.query.Plan;
 import dev.vexelray.knowledge.api.query.Query;
 import dev.vexelray.knowledge.api.query.QueryResult;
 import dev.vexelray.knowledge.api.query.Rel;
 import dev.vexelray.knowledge.api.query.Result;
 import dev.vexelray.knowledge.exec.Executor;
+import dev.vexelray.knowledge.expr.IrText;
 import dev.vexelray.knowledge.query.Physical;
 import dev.vexelray.knowledge.query.Planner;
 import dev.vexelray.knowledge.txn.QueryReads;
@@ -38,28 +41,42 @@ final class QueryTxn implements Txn {
 
     private final Txn txn;
     private final Planner.Chooser chooser;
+    private final AuditSink sink;
 
-    QueryTxn(Txn txn, Planner.Chooser chooser) {
+    QueryTxn(Txn txn, Planner.Chooser chooser, AuditSink sink) {
         this.txn = txn;
         this.chooser = chooser;
+        this.sink = sink;
     }
 
-    private Executor.Output run(Rel query) {
+    /** A query run, with its audit record, which has gone to the sink. */
+    private record Ran(Executor.Output out, QueryReads reads, AuditRecord audit) {
+    }
+
+    private Ran run(Rel query) {
+        long start = System.nanoTime();
         QueryReads reads = Shard.reads(txn);
         Physical plan = Planner.plan(query, reads.schema(), reads::indexes, chooser);
-        return Executor.run(plan, reads, Executor.MAX_ROWS);
+        Executor.Output out = Executor.run(plan, reads, Executor.MAX_ROWS);
+        AuditRecord audit = new AuditRecord(IrText.print(query), reads.at(), Planner.explain(plan), out.indexes(),
+                out.operators(), out.rows().size(), System.nanoTime() - start);
+        if (sink != null) {
+            sink.record(audit);
+        }
+        return new Ran(out, reads, audit);
     }
 
     @Override
     public QueryResult query(Rel query) {
-        return Executor.result(run(query));
+        Ran ran = run(query);
+        return Executor.result(ran.out(), ran.audit());
     }
 
     @Override
     public <T> Result<T> query(Query<T> query) {
-        QueryReads reads = Shard.reads(txn);
-        Physical plan = Planner.plan(query.toRel(), reads.schema(), reads::indexes, chooser);
-        Executor.Output out = Executor.run(plan, reads, Executor.MAX_ROWS);
+        Ran ran = run(query.toRel());
+        QueryReads reads = ran.reads();
+        Executor.Output out = ran.out();
         String source = query.type().table().name();
         List<T> items = new ArrayList<>();
         for (Map<String, Executor.Bound> row : out.rows()) {
@@ -70,7 +87,7 @@ final class QueryTxn implements Txn {
         for (Map.Entry<Id, Row> e : out.fetched().entrySet()) {
             fetched.put(e.getKey(), reads.entity(out.fetchedTables().get(e.getKey()), e.getKey(), e.getValue()));
         }
-        return new Result<>(items, fetched);
+        return new Result<>(items, fetched, ran.audit());
     }
 
     @Override

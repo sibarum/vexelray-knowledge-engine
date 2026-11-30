@@ -33,9 +33,18 @@ public final class Query<T> {
     private final long limit;
     private final long offset;
     private final List<Rel.FetchPath> fetch;
+    private final List<String> with;
+    private final List<String> without;
 
     private Query(EntityType<T> type, Expr ancestor, List<Expr> where, List<Rel.SortKey> order, long limit, long offset,
                   List<Rel.FetchPath> fetch) {
+        this(type, ancestor, where, order, limit, offset, fetch, List.of(), List.of());
+    }
+
+    private Query(EntityType<T> type, Expr ancestor, List<Expr> where, List<Rel.SortKey> order, long limit, long offset,
+                  List<Rel.FetchPath> fetch, List<String> with, List<String> without) {
+        this.with = List.copyOf(with);
+        this.without = List.copyOf(without);
         this.type = type;
         this.ancestor = ancestor;
         this.where = List.copyOf(where);
@@ -59,29 +68,47 @@ public final class Query<T> {
     public Query<T> where(Predicate p) {
         List<Expr> more = new ArrayList<>(where);
         more.add(p.expr());
-        return new Query<>(type, ancestor, more, order, limit, offset, fetch);
+        return new Query<>(type, ancestor, more, order, limit, offset, fetch, with, without);
+    }
+
+    /**
+     * Only the entities that have the extension; its columns ({@code Flagged_.reason}) may then be filtered and
+     * sorted on. A merge on the shared key (slice 2 plan §7.9).
+     */
+    public Query<T> with(dev.vexelray.knowledge.api.entity.ExtensionType<?, T> extension) {
+        List<String> more = new java.util.ArrayList<>(with);
+        more.add(extension.table().name());
+        return new Query<>(type, ancestor, where, order, limit, offset, fetch, more, without);
+    }
+
+    /** Only the entities that do not have the extension. */
+    public Query<T> without(dev.vexelray.knowledge.api.entity.ExtensionType<?, T> extension) {
+        List<String> more = new java.util.ArrayList<>(without);
+        more.add(extension.table().name());
+        return new Query<>(type, ancestor, where, order, limit, offset, fetch, with, more);
     }
 
     /** Only the entities in the subtree under {@code ancestor}: one range scan (architecture.md §3.3). */
     public Query<T> under(Ref<?> ancestor) {
-        return new Query<>(type, new Expr.Lit(ColumnType.ID, ancestor.id()), where, order, limit, offset, fetch);
+        return new Query<>(type, new Expr.Lit(ColumnType.ID, ancestor.id()), where, order, limit, offset, fetch, with,
+                without);
     }
 
     /** In this order; later keys break ties of earlier ones. */
     public Query<T> orderBy(Rel.SortKey... keys) {
         List<Rel.SortKey> more = new ArrayList<>(order);
         more.addAll(List.of(keys));
-        return new Query<>(type, ancestor, where, more, limit, offset, fetch);
+        return new Query<>(type, ancestor, where, more, limit, offset, fetch, with, without);
     }
 
     /** At most {@code count} entities. */
     public Query<T> limit(long count) {
-        return new Query<>(type, ancestor, where, order, count, offset, fetch);
+        return new Query<>(type, ancestor, where, order, count, offset, fetch, with, without);
     }
 
     /** Skipping the first {@code count}. */
     public Query<T> offset(long count) {
-        return new Query<>(type, ancestor, where, order, limit, count, fetch);
+        return new Query<>(type, ancestor, where, order, limit, count, fetch, with, without);
     }
 
     /**
@@ -96,7 +123,7 @@ public final class Query<T> {
         }
         List<Rel.FetchPath> more = new ArrayList<>(fetch);
         more.add(new Rel.FetchPath(source(), path));
-        return new Query<>(type, ancestor, where, order, limit, offset, more);
+        return new Query<>(type, ancestor, where, order, limit, offset, more, with, without);
     }
 
     private String source() {
@@ -106,6 +133,12 @@ public final class Query<T> {
     /** The query as plan IR. */
     public Rel toRel() {
         Rel rel = ancestor == null ? new Rel.Scan(source(), source()) : new Rel.Under(source(), source(), ancestor);
+        for (String x : with) {
+            rel = new Rel.With(rel, source(), x, x);
+        }
+        for (String x : without) {
+            rel = new Rel.Without(rel, source(), x);
+        }
         if (!where.isEmpty()) {
             rel = new Rel.Filter(rel, where.size() == 1 ? where.getFirst() : new Expr.And(where));
         }

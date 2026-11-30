@@ -1,6 +1,6 @@
 # Slice 2: objects and queries
 
-Status: **in progress**: T0 to T8 done (2026-11-30). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
+Status: **in progress**: T0 to T9 done (2026-11-30). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
 [slice 1](slice-1-single-node-core.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -495,6 +495,37 @@ As built in T8 (single-type queries):
   `under`, enums and own writes (`QueryTest`); and §8.4's fuzzer on single-type queries (`QueryFuzzTest`), 2,000
   random queries over a root and a hierarchical table, each run with every candidate path forced and compared with a
   naive evaluator, which catches a planted off-by-one in a range bound at once. Audit records are T9's.
+
+As built in T9 (joins, aggregates, audit):
+
+- **Joins** are hash joins on the equalities in `on` between an expression of each side; the rest of `on` is a
+  residual applied to each pair, and a join with no such equality is refused (no nested loops). The inner join builds
+  the side estimated smaller, by its access paths' costs (no statistics); a left join builds the right. Keys compare
+  as `=` does: each pair is converted to the type it compares as (`int4` with `int8` as `int8`, with `decimal` as
+  `decimal`, with `float8` as `float8`) and hashed by its key encoding, under which equal values have equal bytes; a
+  null key matches nothing. A source a left join or follow found nothing for is bound to null.
+- **`Follow`** looks each reference up by ID (the read path does the ID-index probe for a hierarchy). **`With` and
+  `Without` look the extension's row up by the base's key** per row, rather than merging two ranges as §7.9 had it:
+  the same reads, simpler, and in the order of the input. `Query.with(ext)` and `without(ext)` give the typed form,
+  and the extension's metamodel columns can then be filtered and sorted on.
+- **Filters push down through joins:** a conjunct naming only the left side's sources goes into the left side, and
+  for an inner join one naming only the right side's into the right; the rest stay above.
+- **Grouping** hashes the keys the same way, nulls together. A count is `int8`; a sum of integers `int8`
+  (overflow is an error), of `decimal` or `float8` its own type; min and max their argument's ordered type; an average
+  of integers or `decimal` a `decimal` rounded to 34 digits, of `float8` a `float8`. Nulls are skipped; over no
+  values a count is 0 and the rest null; with no keys there is one row even over no input. **Equal decimals of
+  different scales (1.5, 1.50) share a group and tie for min and max, and which one is kept depends on the order
+  rows arrive in.**
+- **A query over several sources** returns each source's ID (for an entity) and columns as `<source>.<column>`.
+- **Audit records** (`AuditRecord`): the query's IR text, the snapshot, the plan, the indexes read, each operator's
+  rows and time (its inputs' included), the rows returned and the total time. Every `QueryResult` and `Result`
+  carries one, and `ShardSettings.with(AuditSink)` sends each to a sink. Watermark waits are not recorded yet.
+- **Not built:** the typed grouping and tuple results of §6 (`groupBy(...).select(..., Agg.count())` giving
+  `Tuple2`s); grouping and joins are queried as IR through `Txn.query(Rel)` for now.
+- Tested: golden plans for each new node and eleven more refusals (`PlannerTest`); typed `with`/`without` and the
+  audit sink (`QueryTest`); and §8.4's fuzzer on everything (`QueryFuzzTest`): joins inner and left on IDs and on
+  numbers of different types with residuals, follows both ways, `with`/`without`, and groupings with every aggregate,
+  checked against nested loops and a linear-search grouping. It catches a planted bug in join-key promotion at once.
 
 ---
 

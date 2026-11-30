@@ -33,8 +33,10 @@ import java.util.function.Function;
  * <p>The pushed predicate is always applied whole to the rows a path reads, so a path need only cover the rows it
  * wants, and every path gives the same rows: the fuzzer forces each one ({@link Chooser}) and compares.
  *
- * <p>Single-type queries only, so far (slice 2's T8): joins, {@code Follow}, {@code With}, {@code Without} and grouping
- * are refused until T9.
+ * <p>Joins keep the order written. An equi-join is a hash join, building the side estimated smaller (the right side
+ * of a left join); a {@code Follow} looks each reference up by ID; {@code With} and {@code Without} look the
+ * extension up by the base's key. A filter over a join, follow or extension pushes each conjunct naming only the
+ * left (or, for an inner join, only the right) side's sources into that side.
  */
 public final class Planner {
 
@@ -98,16 +100,258 @@ public final class Planner {
             case Rel.Sort(Rel input, List<Rel.SortKey> keys) -> sort(build(input), keys);
             case Rel.Limit(Rel input, long count, long offset) -> limit(build(input), count, offset);
             case Rel.Fetch(Rel input, List<Rel.FetchPath> paths) -> fetch(build(input), paths);
-            case Rel.Join j -> unsupported("a join");
-            case Rel.Follow f -> unsupported("follow");
-            case Rel.With w -> unsupported("with");
-            case Rel.Without w -> unsupported("without");
-            case Rel.GroupBy g -> unsupported("group");
+            case Rel.Join(Rel.JoinKind kind, Rel left, Rel right, Expr on) -> join(kind, build(left), build(right), on);
+            case Rel.Follow(Rel input, String source, String reference, String as, Rel.JoinKind kind) ->
+                    follow(build(input), source, reference, as, kind);
+            case Rel.With(Rel input, String source, String extension, String as) ->
+                    extension(build(input), source, extension, as, true);
+            case Rel.Without(Rel input, String source, String extension) ->
+                    extension(build(input), source, extension, null, false);
+            case Rel.GroupBy(Rel input, List<Rel.Named> keys, List<Rel.Agg> aggregates, String as) ->
+                    group(build(input), keys, aggregates, as);
         };
     }
 
-    private static Physical unsupported(String what) {
-        throw new EngineException(what + " is not supported yet: single-type queries only (slice 2, T9 adds it)");
+    /** Two scopes side by side; a source name may be bound once. */
+    private static Map<String, Shape> merge(Map<String, Shape> a, Map<String, Shape> b) {
+        Map<String, Shape> out = new java.util.LinkedHashMap<>(a);
+        for (Map.Entry<String, Shape> e : b.entrySet()) {
+            if (out.put(e.getKey(), e.getValue()) != null) {
+                throw new EngineException("two sources are named " + e.getKey());
+            }
+        }
+        return java.util.Collections.unmodifiableMap(out);
+    }
+
+    private Physical join(Rel.JoinKind kind, Physical left, Physical right, Expr on) {
+        Map<String, Shape> scope = merge(left.scope(), right.scope());
+        predicate(on, scope);
+        List<Expr> conjuncts = new ArrayList<>();
+        flatten(on, conjuncts);
+        List<Compiled> leftKeys = new ArrayList<>();
+        List<Compiled> rightKeys = new ArrayList<>();
+        List<ColumnType> types = new ArrayList<>();
+        List<Expr> rest = new ArrayList<>();
+        for (Expr c : conjuncts) {
+            if (c instanceof Expr.Cmp(Expr.CmpOp op, Expr a, Expr b) && op == Expr.CmpOp.EQ) {
+                java.util.Set<String> sa = sources(a);
+                java.util.Set<String> sb = sources(b);
+                Expr l = null;
+                Expr r = null;
+                if (!sa.isEmpty() && !sb.isEmpty()) {
+                    if (left.scope().keySet().containsAll(sa) && right.scope().keySet().containsAll(sb)) {
+                        l = a;
+                        r = b;
+                    } else if (left.scope().keySet().containsAll(sb) && right.scope().keySet().containsAll(sa)) {
+                        l = b;
+                        r = a;
+                    }
+                }
+                if (l != null) {
+                    Compiled cl = compile(l, left.scope());
+                    Compiled cr = compile(r, right.scope());
+                    leftKeys.add(cl);
+                    rightKeys.add(cr);
+                    types.add(promote(cl.type(), cr.type()));
+                    continue;
+                }
+            }
+            rest.add(c);
+        }
+        if (leftKeys.isEmpty()) {
+            throw new EngineException("a join needs an equality between an expression of each side: "
+                    + IrText.print(on));
+        }
+        Expr residual = and(rest);
+        boolean buildLeft = kind == Rel.JoinKind.INNER && estimate(left) < estimate(right);
+        return new Physical.HashJoin(kind, left, right, leftKeys, rightKeys, types, on,
+                residual == null ? null : predicate(residual, scope), buildLeft, scope);
+    }
+
+    private static Expr and(List<Expr> conjuncts) {
+        return conjuncts.isEmpty() ? null : conjuncts.size() == 1 ? conjuncts.getFirst() : new Expr.And(conjuncts);
+    }
+
+    /** The type two sides of {@code =} compare as: their own if equal, else the numeric promotion. */
+    static ColumnType promote(ColumnType a, ColumnType b) {
+        if (a == b) {
+            return a;
+        }
+        java.util.Set<ColumnType> numeric = java.util.EnumSet.of(ColumnType.INT4, ColumnType.INT8, ColumnType.DECIMAL,
+                ColumnType.FLOAT8);
+        if (!numeric.contains(a) || !numeric.contains(b)) {
+            throw new EngineException("a join cannot compare " + a + " with " + b);
+        }
+        if (a == ColumnType.FLOAT8 || b == ColumnType.FLOAT8) {
+            return ColumnType.FLOAT8;
+        }
+        return a == ColumnType.DECIMAL || b == ColumnType.DECIMAL ? ColumnType.DECIMAL : ColumnType.INT8;
+    }
+
+    /** A rough row count, to pick a hash join's build side: no statistics yet, so the access path's cost. */
+    static long estimate(Physical p) {
+        return switch (p) {
+            case Physical.Access a -> a.cost();
+            case Physical.Filter f -> Math.max(1, estimate(f.input()) / 2);
+            case Physical.Limit l -> Math.min(l.count(), estimate(l.input()));
+            case Physical.HashJoin j -> Math.max(estimate(j.left()), estimate(j.right()));
+            case Physical.Group g -> Math.max(1, estimate(g.input()) / 2);
+            case Physical.Project x -> estimate(x.input());
+            case Physical.Sort s -> estimate(s.input());
+            case Physical.Fetch x -> estimate(x.input());
+            case Physical.Follow x -> estimate(x.input());
+            case Physical.Extension x -> estimate(x.input());
+        };
+    }
+
+    private Physical follow(Physical input, String source, String column, String as, Rel.JoinKind kind) {
+        Shape s = input.scope().get(source);
+        if (s == null || !s.entity()) {
+            throw new EngineException("a follow from " + source + ", which is not an entity source here");
+        }
+        RefDef r = s.table().def().references().stream().filter(x -> x.column().equals(column)).findFirst()
+                .orElseThrow(() -> new EngineException(s.table().def().name() + "." + column + " is not a reference"));
+        Catalog.Table target = schema.table(r.target()).orElseThrow(() -> new EngineException("no table " + r.target()));
+        return new Physical.Follow(input, source, column, target, as, kind,
+                merge(input.scope(), Map.of(as, Shape.of(target))));
+    }
+
+    private Physical extension(Physical input, String source, String extension, String as, boolean with) {
+        Shape s = input.scope().get(source);
+        if (s == null || !s.entity()) {
+            throw new EngineException("an extension of " + source + ", which is not an entity source here");
+        }
+        Catalog.Table x = schema.table(extension).orElseThrow(() -> new EngineException("no table " + extension));
+        if (!s.table().def().name().equals(x.def().extensionOf())) {
+            throw new EngineException(extension + " is not an extension of " + s.table().def().name());
+        }
+        return new Physical.Extension(input, source, x, as, with,
+                with ? merge(input.scope(), Map.of(as, Shape.of(x))) : input.scope());
+    }
+
+    private Physical group(Physical input, List<Rel.Named> keys, List<Rel.Agg> aggregates, String as) {
+        List<String> names = new ArrayList<>();
+        List<ColumnType> types = new ArrayList<>();
+        List<Compiled> keyCompiled = new ArrayList<>();
+        for (Rel.Named k : keys) {
+            Compiled c = compile(k.expr(), input.scope());
+            keyCompiled.add(c);
+            names.add(k.name());
+            types.add(c.type());
+        }
+        List<Compiled> args = new ArrayList<>();
+        for (Rel.Agg a : aggregates) {
+            Compiled c = a.arg() == null ? null : compile(a.arg(), input.scope());
+            args.add(c);
+            names.add(a.name());
+            types.add(aggregateType(a.fn(), c == null ? null : c.type()));
+        }
+        if (new java.util.HashSet<>(names).size() != names.size()) {
+            throw new EngineException("a grouping names an output twice: " + names);
+        }
+        return new Physical.Group(input, keys, keyCompiled, aggregates, args, as,
+                Map.of(as, new Shape(names, types, null)));
+    }
+
+    /** What an aggregate gives: a count is int8; a sum of integers int8, an average of them or of decimals decimal. */
+    static ColumnType aggregateType(Rel.AggFn fn, ColumnType arg) {
+        ColumnType t = switch (fn) {
+            case COUNT -> ColumnType.INT8;
+            case SUM -> arg == ColumnType.INT4 || arg == ColumnType.INT8 ? ColumnType.INT8
+                    : arg == ColumnType.DECIMAL || arg == ColumnType.FLOAT8 ? arg : null;
+            case MIN, MAX -> arg.isOrdered() ? arg : null;
+            case AVG -> arg == ColumnType.INT4 || arg == ColumnType.INT8 || arg == ColumnType.DECIMAL ? ColumnType.DECIMAL
+                    : arg == ColumnType.FLOAT8 ? arg : null;
+        };
+        if (t == null) {
+            throw new EngineException(fn.name().toLowerCase(java.util.Locale.ROOT) + " of " + arg);
+        }
+        return t;
+    }
+
+    /** The sources an expression names; an unqualified column names the empty source. */
+    static java.util.Set<String> sources(Expr e) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        collect(e, out);
+        return out;
+    }
+
+    private static void collect(Expr e, java.util.Set<String> out) {
+        switch (e) {
+            case Expr.Col(String source, String column) -> out.add(source);
+            case Expr.Lit l -> {
+            }
+            case Expr.Cmp(Expr.CmpOp op, Expr l, Expr r) -> {
+                collect(l, out);
+                collect(r, out);
+            }
+            case Expr.And(List<Expr> ops) -> ops.forEach(o -> collect(o, out));
+            case Expr.Or(List<Expr> ops) -> ops.forEach(o -> collect(o, out));
+            case Expr.Not(Expr o) -> collect(o, out);
+            case Expr.IsNull(Expr o) -> collect(o, out);
+            case Expr.Arith(Expr.ArithOp op, Expr l, Expr r) -> {
+                collect(l, out);
+                collect(r, out);
+            }
+            case Expr.Neg(Expr o) -> collect(o, out);
+            case Expr.Cast(Expr o, ColumnType t) -> collect(o, out);
+            case Expr.StartsWith(Expr a, Expr b) -> {
+                collect(a, out);
+                collect(b, out);
+            }
+            case Expr.In(Expr v, List<Expr> options) -> {
+                collect(v, out);
+                options.forEach(o -> collect(o, out));
+            }
+            case Expr.JsonPath(Expr json, List<Expr.Step> path, ColumnType as) -> collect(json, out);
+        }
+    }
+
+    /**
+     * Pushes the conjuncts of a filter over a join, follow or extension that name only one side's sources into that
+     * side: any to the left; for an inner join, also to the right. Null if none move.
+     */
+    private Physical pushDown(Physical input, Expr predicate) {
+        Physical left = switch (input) {
+            case Physical.HashJoin j -> j.left();
+            case Physical.Follow x -> x.input();
+            case Physical.Extension x -> x.input();
+            default -> null;
+        };
+        if (left == null) {
+            return null;
+        }
+        List<Expr> conjuncts = new ArrayList<>();
+        flatten(predicate, conjuncts);
+        List<Expr> toLeft = new ArrayList<>();
+        List<Expr> toRight = new ArrayList<>();
+        List<Expr> stay = new ArrayList<>();
+        for (Expr c : conjuncts) {
+            java.util.Set<String> s = sources(c);
+            if (!s.isEmpty() && left.scope().keySet().containsAll(s)) {
+                toLeft.add(c);
+            } else if (input instanceof Physical.HashJoin j && j.kind() == Rel.JoinKind.INNER && !s.isEmpty()
+                    && j.right().scope().keySet().containsAll(s)) {
+                toRight.add(c);
+            } else {
+                stay.add(c);
+            }
+        }
+        if (toLeft.isEmpty() && toRight.isEmpty()) {
+            return null;
+        }
+        Physical newLeft = toLeft.isEmpty() ? left : filter(left, and(toLeft));
+        Physical node = switch (input) {
+            case Physical.HashJoin j -> join(j.kind(), newLeft, toRight.isEmpty() ? j.right()
+                    : filter(j.right(), and(toRight)), j.on());
+            case Physical.Follow x -> new Physical.Follow(newLeft, x.source(), x.column(), x.target(), x.as(), x.kind(),
+                    merge(newLeft.scope(), Map.of(x.as(), x.scope().get(x.as()))));
+            case Physical.Extension x -> new Physical.Extension(newLeft, x.source(), x.extension(), x.as(), x.with(),
+                    x.with() ? merge(newLeft.scope(), Map.of(x.as(), x.scope().get(x.as()))) : newLeft.scope());
+            default -> throw new IllegalStateException();
+        };
+        Expr above = and(stay);
+        return above == null ? node : new Physical.Filter(node, above, predicate(above, node.scope()));
     }
 
     private Catalog.Table entityTable(String name) {
@@ -145,6 +389,10 @@ public final class Planner {
         if (input instanceof Physical.Access a) {
             Expr both = a.predicate() == null ? predicate : new Expr.And(List.of(a.predicate(), predicate));
             return access(a.table(), a.as(), both, (Physical.UnderScan) a.path());
+        }
+        Physical pushed = pushDown(input, predicate);
+        if (pushed != null) {
+            return pushed;
         }
         return new Physical.Filter(input, predicate, c);
     }
@@ -211,7 +459,8 @@ public final class Planner {
         switch (p) {
             case Physical.Fetch f -> {
                 for (Physical.FetchPath path : f.paths()) {
-                    if (top.get(path.source()) == null || top.get(path.source()) != f.input().scope().get(path.source())) {
+                    if (top.get(path.source()) == null
+                            || !top.get(path.source()).equals(f.input().scope().get(path.source()))) {
                         throw new EngineException("a fetch from " + path.source() + " under a projection");
                     }
                 }
@@ -221,6 +470,13 @@ public final class Planner {
             case Physical.Project x -> checkFetches(x.input(), top);
             case Physical.Sort s -> checkFetches(s.input(), top);
             case Physical.Limit l -> checkFetches(l.input(), top);
+            case Physical.HashJoin j -> {
+                checkFetches(j.left(), top);
+                checkFetches(j.right(), top);
+            }
+            case Physical.Follow x -> checkFetches(x.input(), top);
+            case Physical.Extension x -> checkFetches(x.input(), top);
+            case Physical.Group g -> checkFetches(g.input(), top);
             case Physical.Access a -> {
             }
         }
@@ -468,6 +724,26 @@ public final class Planner {
                         : new Plan("top-k", s.topK() + " " + d, 0, List.of(explain(s.input())));
             }
             case Physical.Limit l -> new Plan("limit", l.count() + " offset " + l.offset(), 0, List.of(explain(l.input())));
+            case Physical.HashJoin j -> new Plan("hash-join", j.kind().name().toLowerCase(java.util.Locale.ROOT)
+                    + " on " + IrText.print(j.on()) + " build " + (j.buildLeft() ? "left" : "right"), 0,
+                    List.of(explain(j.left()), explain(j.right())));
+            case Physical.Follow x -> new Plan("follow", x.source() + "." + x.column() + " as " + x.as() + " "
+                    + x.kind().name().toLowerCase(java.util.Locale.ROOT), 0, List.of(explain(x.input())));
+            case Physical.Extension x -> new Plan(x.with() ? "with" : "without", x.source() + " "
+                    + x.extension().def().name() + (x.with() ? " as " + x.as() : ""), 0, List.of(explain(x.input())));
+            case Physical.Group g -> {
+                StringBuilder d = new StringBuilder();
+                for (Rel.Named k : g.keys()) {
+                    d.append(d.isEmpty() ? "" : " ").append('(').append(k.name()).append(' ')
+                            .append(IrText.print(k.expr())).append(')');
+                }
+                for (Rel.Agg a : g.aggregates()) {
+                    d.append(d.isEmpty() ? "" : " ").append('(').append(a.name()).append(' ')
+                            .append(a.fn().name().toLowerCase(java.util.Locale.ROOT))
+                            .append(a.arg() == null ? "" : " " + IrText.print(a.arg())).append(')');
+                }
+                yield new Plan("group", d + " as " + g.as(), 0, List.of(explain(g.input())));
+            }
             case Physical.Fetch f -> {
                 StringBuilder d = new StringBuilder();
                 for (Physical.FetchPath path : f.paths()) {

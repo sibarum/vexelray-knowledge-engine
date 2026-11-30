@@ -16,10 +16,17 @@ public final class Result<T> implements Iterable<T> {
 
     private final List<T> items;
     private final Map<dev.vexelray.knowledge.api.Id, Object> fetched;
+    private final AuditRecord audit;
 
-    public Result(List<T> items, Map<dev.vexelray.knowledge.api.Id, Object> fetched) {
+    public Result(List<T> items, Map<dev.vexelray.knowledge.api.Id, Object> fetched, AuditRecord audit) {
         this.items = List.copyOf(items);
         this.fetched = Map.copyOf(fetched);
+        this.audit = audit;
+    }
+
+    /** What the query did. */
+    public AuditRecord audit() {
+        return audit;
     }
 
     /** The entities, in the query's order. */

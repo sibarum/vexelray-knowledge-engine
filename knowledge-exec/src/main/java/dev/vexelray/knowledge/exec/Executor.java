@@ -1,10 +1,14 @@
 package dev.vexelray.knowledge.exec;
 
 import dev.vexelray.knowledge.api.ColumnType;
+import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Row;
+import dev.vexelray.knowledge.api.query.AuditRecord;
 import dev.vexelray.knowledge.api.query.QueryResult;
 import dev.vexelray.knowledge.api.query.QueryTooLarge;
+import dev.vexelray.knowledge.api.query.Rel;
+import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.expr.Bindings;
 import dev.vexelray.knowledge.expr.Compiled;
 import dev.vexelray.knowledge.expr.ValueOrder;
@@ -13,28 +17,39 @@ import dev.vexelray.knowledge.query.Shape;
 import dev.vexelray.knowledge.txn.Catalog;
 import dev.vexelray.knowledge.txn.QueryReads;
 
+import java.math.BigDecimal;
+import java.math.MathContext;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
+import java.util.function.Function;
 
 /**
  * The executor (slice 2 plan §7.9): pull-based operators over a physical plan, run on the caller's thread through one
  * statement's reads of a transaction, so every row read is in its read set and at its snapshot. A sort holds at most
- * {@code maxRows} rows ({@link QueryTooLarge} past it); a top-k holds only its k. A fetch loads the entities its paths
- * reach from the final rows, a level at a time, after the main result.
+ * {@code maxRows} rows ({@link QueryTooLarge} past it), a top-k only its k, a hash join's build side and a grouping's
+ * groups at most {@code maxRows}. A fetch loads the entities its paths reach from the final rows, a level at a time,
+ * after the main result. Each operator counts its rows and time, for the audit record.
+ *
+ * <p>A row is each source's row by name; a source a left join or follow found nothing for is bound to {@code null},
+ * and reads as all nulls.
  */
 public final class Executor {
 
     /** The default for {@code query.maxRows} (slice 2 plan §4). */
     public static final long MAX_ROWS = 1_000_000;
 
-    /** A source's row: an entity's ID and stored row, or a projection's row. */
+    /** A source's row: an entity's ID and stored row, or a projection's or grouping's row. */
     public record Bound(Id id, Shape shape, Row row) {
 
         Object get(String column) {
@@ -43,13 +58,20 @@ public final class Executor {
         }
     }
 
-    /** What a query gives: its rows, each its sources' rows by name, and what it fetched. */
+    /**
+     * What a query gives: its rows, each its sources' rows by name, what it fetched, and each operator's rows and time
+     * in the plan's pre-order.
+     */
     public record Output(List<Map<String, Bound>> rows, Map<String, Shape> scope, Map<Id, Row> fetched,
-                         Map<Id, Catalog.Table> fetchedTables) {
+                         Map<Id, Catalog.Table> fetchedTables, List<AuditRecord.OperatorStats> operators,
+                         List<String> indexes) {
     }
 
     private final QueryReads reads;
     private final long maxRows;
+    private final List<String> names = new ArrayList<>();
+    private final List<long[]> stats = new ArrayList<>();
+    private final List<String> indexes = new ArrayList<>();
 
     private Executor(QueryReads reads, long maxRows) {
         this.reads = reads;
@@ -66,40 +88,127 @@ public final class Executor {
         Map<Id, Row> fetched = new LinkedHashMap<>();
         Map<Id, Catalog.Table> tables = new LinkedHashMap<>();
         x.fetch(plan, rows, fetched, tables);
-        return new Output(rows, plan.scope(), fetched, tables);
+        List<AuditRecord.OperatorStats> ops = new ArrayList<>();
+        for (int i = 0; i < x.names.size(); i++) {
+            ops.add(new AuditRecord.OperatorStats(x.names.get(i), x.stats.get(i)[0], x.stats.get(i)[1]));
+        }
+        return new Output(rows, plan.scope(), fetched, tables, ops, x.indexes);
     }
 
-    /** The output of a query whose result has one source, as an untyped result. */
-    public static QueryResult result(Output out) {
-        if (out.scope().size() != 1) {
-            throw new IllegalStateException("a result of " + out.scope().size() + " sources");
+    /**
+     * The output as an untyped result: one source's columns as they are, or, over several, each source's ID (if an
+     * entity) and columns as {@code <source>.<column>}.
+     */
+    public static QueryResult result(Output out, AuditRecord audit) {
+        List<String> columns = new ArrayList<>();
+        List<ColumnType> types = new ArrayList<>();
+        boolean one = out.scope().size() == 1;
+        Shape only = one ? out.scope().values().iterator().next() : null;
+        for (Map.Entry<String, Shape> e : out.scope().entrySet()) {
+            Shape s = e.getValue();
+            if (!one && s.entity() && s.index(Shape.ID) == -1) {
+                columns.add(e.getKey() + "." + Shape.ID);
+                types.add(ColumnType.ID);
+            }
+            for (int i = 0; i < s.names().size(); i++) {
+                columns.add(one ? s.names().get(i) : e.getKey() + "." + s.names().get(i));
+                types.add(s.types().get(i));
+            }
         }
-        Map.Entry<String, Shape> only = out.scope().entrySet().iterator().next();
-        Shape s = only.getValue();
         List<Row> rows = new ArrayList<>();
         List<Id> ids = new ArrayList<>();
         for (Map<String, Bound> r : out.rows()) {
-            Bound b = r.get(only.getKey());
-            rows.add(b.row());
-            if (s.entity()) {
-                ids.add(b.id());
+            if (one) {
+                Bound b = r.values().iterator().next();
+                rows.add(b.row());
+                if (only.entity()) {
+                    ids.add(b.id());
+                }
+                continue;
             }
+            List<Object> values = new ArrayList<>();
+            for (Map.Entry<String, Shape> e : out.scope().entrySet()) {
+                Shape s = e.getValue();
+                Bound b = r.get(e.getKey());
+                if (s.entity() && s.index(Shape.ID) == -1) {
+                    values.add(b == null ? null : b.id());
+                }
+                for (int i = 0; i < s.names().size(); i++) {
+                    values.add(b == null ? null : b.row().get(i));
+                }
+            }
+            rows.add(Row.of(values));
         }
-        List<ColumnType> types = s.types();
-        return new QueryResult(s.names(), types, rows, ids, out.fetched());
+        return new QueryResult(columns, types, rows, ids, out.fetched(), audit);
     }
 
     // ---- operators ----
 
     private Iterator<Map<String, Bound>> open(Physical p) {
-        return switch (p) {
+        int at = names.size();
+        names.add(operator(p));
+        stats.add(new long[2]);
+        Iterator<Map<String, Bound>> it = switch (p) {
             case Physical.Access a -> access(a);
             case Physical.Filter f -> filter(open(f.input()), f.compiled());
             case Physical.Project x -> project(x);
             case Physical.Sort s -> sort(s);
             case Physical.Limit l -> limit(open(l.input()), l.count(), l.offset());
             case Physical.Fetch f -> open(f.input());
+            case Physical.HashJoin j -> hashJoin(j);
+            case Physical.Follow f -> follow(f);
+            case Physical.Extension x -> extension(x);
+            case Physical.Group g -> group(g);
         };
+        return counted(it, stats.get(at));
+    }
+
+    private static String operator(Physical p) {
+        return switch (p) {
+            case Physical.Access a -> "access " + a.table().def().name() + " as " + a.as();
+            case Physical.Filter f -> "filter";
+            case Physical.Project x -> "project as " + x.as();
+            case Physical.Sort s -> s.topK() < 0 ? "sort" : "top-k " + s.topK();
+            case Physical.Limit l -> "limit";
+            case Physical.Fetch f -> "fetch";
+            case Physical.HashJoin j -> "hash-join " + j.kind().name().toLowerCase(Locale.ROOT);
+            case Physical.Follow f -> "follow " + f.source() + "." + f.column();
+            case Physical.Extension x -> (x.with() ? "with " : "without ") + x.extension().def().name();
+            case Physical.Group g -> "group as " + g.as();
+        };
+    }
+
+    /** {@code in}, counting its rows and the time spent producing them into {@code stat}. */
+    private static Iterator<Map<String, Bound>> counted(Iterator<Map<String, Bound>> in, long[] stat) {
+        return new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                long t = System.nanoTime();
+                try {
+                    return in.hasNext();
+                } finally {
+                    stat[1] += System.nanoTime() - t;
+                }
+            }
+
+            @Override
+            public Map<String, Bound> next() {
+                long t = System.nanoTime();
+                try {
+                    Map<String, Bound> r = in.next();
+                    stat[0]++;
+                    return r;
+                } finally {
+                    stat[1] += System.nanoTime() - t;
+                }
+            }
+        };
+    }
+
+    private static Map<String, Bound> row(String source, Bound b) {
+        Map<String, Bound> m = new LinkedHashMap<>();
+        m.put(source, b);
+        return m;
     }
 
     private Iterator<Map<String, Bound>> access(Physical.Access a) {
@@ -111,10 +220,13 @@ public final class Executor {
                 yield row == null ? List.of() : List.of(Map.entry(id, row));
             }
             case Physical.UnderScan(Id ancestor) -> ancestor == null ? List.of() : reads.under(a.table(), ancestor);
-            case Physical.IndexScan(String index, var range) -> reads.scanIndex(a.table(), index, range);
+            case Physical.IndexScan(String index, var range) -> {
+                indexes.add(index);
+                yield reads.scanIndex(a.table(), index, range);
+            }
         };
-        Iterator<Map.Entry<Id, Row>> it = rows.iterator();
-        Iterator<Map<String, Bound>> bound = map(it, e -> Map.of(a.as(), new Bound(e.getKey(), shape, e.getValue())));
+        Iterator<Map<String, Bound>> bound = map(rows.iterator(),
+                e -> row(a.as(), new Bound(e.getKey(), shape, e.getValue())));
         return a.residual() == null ? bound : filter(bound, a.residual());
     }
 
@@ -126,34 +238,7 @@ public final class Executor {
     }
 
     private static Iterator<Map<String, Bound>> filter(Iterator<Map<String, Bound>> in, Compiled predicate) {
-        return new Iterator<>() {
-            Map<String, Bound> next = advance();
-
-            private Map<String, Bound> advance() {
-                while (in.hasNext()) {
-                    Map<String, Bound> r = in.next();
-                    if (predicate.holds(bindings(r))) {
-                        return r;
-                    }
-                }
-                return null;
-            }
-
-            @Override
-            public boolean hasNext() {
-                return next != null;
-            }
-
-            @Override
-            public Map<String, Bound> next() {
-                if (next == null) {
-                    throw new NoSuchElementException();
-                }
-                Map<String, Bound> r = next;
-                next = advance();
-                return r;
-            }
-        };
+        return flatMap(in, r -> predicate.holds(bindings(r)) ? List.of(r) : List.of());
     }
 
     private Iterator<Map<String, Bound>> project(Physical.Project x) {
@@ -164,7 +249,7 @@ public final class Executor {
             for (int i = 0; i < values.length; i++) {
                 values[i] = x.compiled().get(i).eval(b);
             }
-            return Map.of(x.as(), new Bound(null, shape, Row.of(values)));
+            return row(x.as(), new Bound(null, shape, Row.of(values)));
         });
     }
 
@@ -235,7 +320,248 @@ public final class Executor {
         };
     }
 
-    private static <A, B> Iterator<B> map(Iterator<A> in, java.util.function.Function<A, B> f) {
+    // ---- joins ----
+
+    /**
+     * A value as a hash key, so that keys are equal exactly when {@code =} holds: converted to the type the pair
+     * compares as, then encoded with the order-preserving key encoding, under which equal values (1.0 and 1.00) have
+     * equal bytes. A {@code json} value is its own key, being canonical. Null if the value is null.
+     */
+    static Object key(ColumnType as, ColumnType type, Object v) {
+        if (v == null) {
+            return null;
+        }
+        if (as == ColumnType.JSON) {
+            return v;
+        }
+        Object c = v;
+        if (as != type) {
+            c = switch (as) {
+                case INT8 -> ((Number) v).longValue();
+                case DECIMAL -> v instanceof BigDecimal d ? d : BigDecimal.valueOf(((Number) v).longValue());
+                case FLOAT8 -> ((Number) v).doubleValue();
+                default -> v;
+            };
+        }
+        return ByteBuffer.wrap(Keys.encode(List.of(as), Arrays.asList(c)));
+    }
+
+    /** A row's join key, or {@code null} if any part is null, which matches nothing. */
+    private static List<Object> joinKey(List<Compiled> keys, List<ColumnType> types, Map<String, Bound> row) {
+        Bindings b = bindings(row);
+        List<Object> out = new ArrayList<>(keys.size());
+        for (int i = 0; i < keys.size(); i++) {
+            Object k = key(types.get(i), keys.get(i).type(), keys.get(i).eval(b));
+            if (k == null) {
+                return null;
+            }
+            out.add(k);
+        }
+        return out;
+    }
+
+    private static Map<String, Bound> merged(Map<String, Bound> left, Map<String, Bound> right,
+                                             Map<String, Shape> rightScope) {
+        Map<String, Bound> m = new LinkedHashMap<>(left);
+        if (right == null) {
+            for (String s : rightScope.keySet()) {
+                m.put(s, null);
+            }
+        } else {
+            m.putAll(right);
+        }
+        return m;
+    }
+
+    private Iterator<Map<String, Bound>> hashJoin(Physical.HashJoin j) {
+        Iterator<Map<String, Bound>> leftRows = open(j.left());
+        Iterator<Map<String, Bound>> rightRows = open(j.right());
+        Iterator<Map<String, Bound>> buildRows = j.buildLeft() ? leftRows : rightRows;
+        List<Compiled> buildKeys = j.buildLeft() ? j.leftKeys() : j.rightKeys();
+        List<Compiled> probeKeys = j.buildLeft() ? j.rightKeys() : j.leftKeys();
+        Map<List<Object>, List<Map<String, Bound>>> table = new HashMap<>();
+        long held = 0;
+        while (buildRows.hasNext()) {
+            Map<String, Bound> r = buildRows.next();
+            List<Object> k = joinKey(buildKeys, j.keyTypes(), r);
+            if (k != null) {
+                table.computeIfAbsent(k, x -> new ArrayList<>()).add(r);
+                if (++held > maxRows) {
+                    throw new QueryTooLarge("a hash join builds more than " + maxRows + " rows");
+                }
+            }
+        }
+        Iterator<Map<String, Bound>> probe = j.buildLeft() ? rightRows : leftRows;
+        return flatMap(probe, p -> {
+            List<Object> k = joinKey(probeKeys, j.keyTypes(), p);
+            List<Map<String, Bound>> matches = k == null ? List.of() : table.getOrDefault(k, List.of());
+            List<Map<String, Bound>> out = new ArrayList<>();
+            for (Map<String, Bound> m : matches) {
+                Map<String, Bound> both = j.buildLeft() ? merged(m, p, null) : merged(p, m, null);
+                if (j.residual() == null || j.residual().holds(bindings(both))) {
+                    out.add(both);
+                }
+            }
+            if (out.isEmpty() && j.kind() == Rel.JoinKind.LEFT) {
+                out.add(merged(p, null, j.right().scope()));
+            }
+            return out;
+        });
+    }
+
+    private Iterator<Map<String, Bound>> follow(Physical.Follow f) {
+        Shape shape = f.scope().get(f.as());
+        Map<Id, Row> seen = new HashMap<>();
+        return flatMap(open(f.input()), r -> {
+            Bound b = r.get(f.source());
+            Row target = null;
+            if (b != null && b.get(f.column()) instanceof Id id) {
+                target = seen.containsKey(id) ? seen.get(id) : reads.get(f.target(), id);
+                seen.put(id, target);
+                if (target != null) {
+                    Map<String, Bound> m = new LinkedHashMap<>(r);
+                    m.put(f.as(), new Bound(id, shape, target));
+                    return List.of(m);
+                }
+            }
+            if (f.kind() == Rel.JoinKind.INNER) {
+                return List.of();
+            }
+            Map<String, Bound> m = new LinkedHashMap<>(r);
+            m.put(f.as(), null);
+            return List.of(m);
+        });
+    }
+
+    private Iterator<Map<String, Bound>> extension(Physical.Extension x) {
+        Shape shape = x.with() ? x.scope().get(x.as()) : null;
+        return flatMap(open(x.input()), r -> {
+            Bound b = r.get(x.source());
+            Row ext = b == null ? null : reads.get(x.extension(), b.id());
+            if (!x.with()) {
+                return ext == null ? List.of(r) : List.of();
+            }
+            if (ext == null) {
+                return List.of();
+            }
+            Map<String, Bound> m = new LinkedHashMap<>(r);
+            m.put(x.as(), new Bound(b.id(), shape, ext));
+            return List.of(m);
+        });
+    }
+
+    // ---- grouping ----
+
+    /** One aggregate's running state. */
+    private static final class Acc {
+        long count;
+        Object value;
+    }
+
+    private Iterator<Map<String, Bound>> group(Physical.Group g) {
+        Shape shape = g.scope().get(g.as());
+        Map<List<Object>, Object[]> groups = new LinkedHashMap<>();
+        for (Iterator<Map<String, Bound>> it = open(g.input()); it.hasNext(); ) {
+            Bindings b = bindings(it.next());
+            Object[] keyValues = new Object[g.keyCompiled().size()];
+            List<Object> key = new ArrayList<>(keyValues.length);
+            for (int i = 0; i < keyValues.length; i++) {
+                Compiled c = g.keyCompiled().get(i);
+                keyValues[i] = c.eval(b);
+                key.add(key(c.type(), c.type(), keyValues[i]));     // null is a key too: nulls group together
+            }
+            Object[] state = groups.get(key);
+            if (state == null) {
+                if (groups.size() >= maxRows) {
+                    throw new QueryTooLarge("a grouping holds more than " + maxRows + " groups");
+                }
+                state = new Object[2];
+                state[0] = keyValues;
+                Acc[] accs = new Acc[g.aggregates().size()];
+                for (int i = 0; i < accs.length; i++) {
+                    accs[i] = new Acc();
+                }
+                state[1] = accs;
+                groups.put(key, state);
+            }
+            Acc[] accs = (Acc[]) state[1];
+            for (int i = 0; i < accs.length; i++) {
+                Rel.Agg a = g.aggregates().get(i);
+                Compiled arg = g.args().get(i);
+                accumulate(a.fn(), arg == null ? null : arg.type(), accs[i], arg == null ? Boolean.TRUE : arg.eval(b));
+            }
+        }
+        if (groups.isEmpty() && g.keys().isEmpty()) {
+            Acc[] accs = new Acc[g.aggregates().size()];
+            for (int i = 0; i < accs.length; i++) {
+                accs[i] = new Acc();
+            }
+            groups.put(List.of(), new Object[] {new Object[0], accs});
+        }
+        List<Map<String, Bound>> out = new ArrayList<>();
+        for (Object[] state : groups.values()) {
+            Object[] keyValues = (Object[]) state[0];
+            Acc[] accs = (Acc[]) state[1];
+            List<Object> values = new ArrayList<>(Arrays.asList(keyValues));
+            for (int i = 0; i < accs.length; i++) {
+                Compiled arg = g.args().get(i);
+                values.add(result(g.aggregates().get(i).fn(), arg == null ? null : arg.type(), accs[i]));
+            }
+            out.add(row(g.as(), new Bound(null, shape, Row.of(values))));
+        }
+        return out.iterator();
+    }
+
+    /** Folds one value into an aggregate; nulls are skipped, except by a count of rows ({@code value} non-null). */
+    static void accumulate(Rel.AggFn fn, ColumnType type, Acc acc, Object value) {
+        if (value == null) {
+            return;
+        }
+        acc.count++;
+        switch (fn) {
+            case COUNT -> {
+            }
+            case SUM, AVG -> {
+                if (type == ColumnType.FLOAT8) {
+                    acc.value = (acc.value == null ? 0.0 : (Double) acc.value) + ((Number) value).doubleValue();
+                } else if (type == ColumnType.DECIMAL || fn == Rel.AggFn.AVG) {
+                    BigDecimal v = value instanceof BigDecimal d ? d : BigDecimal.valueOf(((Number) value).longValue());
+                    acc.value = acc.value == null ? v : ((BigDecimal) acc.value).add(v);
+                } else {
+                    try {
+                        acc.value = Math.addExact(acc.value == null ? 0L : (Long) acc.value,
+                                ((Number) value).longValue());
+                    } catch (ArithmeticException e) {
+                        throw new EngineException("a sum overflows int8");
+                    }
+                }
+            }
+            case MIN -> {
+                if (acc.value == null || ValueOrder.compare(type, value, acc.value) < 0) {
+                    acc.value = value;
+                }
+            }
+            case MAX -> {
+                if (acc.value == null || ValueOrder.compare(type, value, acc.value) > 0) {
+                    acc.value = value;
+                }
+            }
+        }
+    }
+
+    /** An aggregate's value: a count is never null, the others are null over no values. */
+    static Object result(Rel.AggFn fn, ColumnType type, Acc acc) {
+        return switch (fn) {
+            case COUNT -> acc.count;
+            case SUM, MIN, MAX -> acc.value;
+            case AVG -> acc.count == 0 ? null : type == ColumnType.FLOAT8 ? (Double) acc.value / acc.count
+                    : ((BigDecimal) acc.value).divide(BigDecimal.valueOf(acc.count), MathContext.DECIMAL128);
+        };
+    }
+
+    // ---- plumbing ----
+
+    private static <A, B> Iterator<B> map(Iterator<A> in, Function<A, B> f) {
         return new Iterator<>() {
             @Override
             public boolean hasNext() {
@@ -245,6 +571,28 @@ public final class Executor {
             @Override
             public B next() {
                 return f.apply(in.next());
+            }
+        };
+    }
+
+    private static <A, B> Iterator<B> flatMap(Iterator<A> in, Function<A, List<B>> f) {
+        return new Iterator<>() {
+            Iterator<B> current = Collections.emptyIterator();
+
+            @Override
+            public boolean hasNext() {
+                while (!current.hasNext() && in.hasNext()) {
+                    current = f.apply(in.next()).iterator();
+                }
+                return current.hasNext();
+            }
+
+            @Override
+            public B next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                return current.next();
             }
         };
     }
@@ -284,6 +632,13 @@ public final class Executor {
             case Physical.Project x -> fetch(x.input(), rows, fetched, tables);
             case Physical.Sort s -> fetch(s.input(), rows, fetched, tables);
             case Physical.Limit l -> fetch(l.input(), rows, fetched, tables);
+            case Physical.HashJoin j -> {
+                fetch(j.left(), rows, fetched, tables);
+                fetch(j.right(), rows, fetched, tables);
+            }
+            case Physical.Follow x -> fetch(x.input(), rows, fetched, tables);
+            case Physical.Extension x -> fetch(x.input(), rows, fetched, tables);
+            case Physical.Group g -> fetch(g.input(), rows, fetched, tables);
             case Physical.Access a -> {
             }
         }
