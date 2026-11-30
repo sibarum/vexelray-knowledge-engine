@@ -596,7 +596,7 @@ hooks, portability rules, spawning) is specified in `vexelray-runtime`'s `docs/p
 | Runtime kind | Daemons (indicative) |
 |---|---|
 | **Gateway** | Planner and router, scatter-gather, auth, clock sync, audit. Its listener is a `@Source`/`@Destination` per client connection. |
-| **Shard replica** | Log writer, Raft, conflict validation and ranking, version store, local indexes, changefeed. Its *started* hook opens and replays the log; *stopping* flushes. |
+| **Shard replica** | Log writer, Raft, conflict validation and ranking, version store, local indexes, changefeed. A provider opens the shard and replays its log before any daemon is built, so a failed recovery is a failed start; the runtime closes it after its daemons stop (slice R, R-8). |
 | **Index node** | Log consumer, remote index applier, watermark, query serving. |
 | **Server** | Spawns and watches the other runtimes on a machine (`knowledge-server`); placement. |
 
@@ -885,7 +885,7 @@ with its own plan in `docs/plans/`:
 | Slice | Milestones | Plan |
 |---|---|---|
 | **1** | M0–M2: the single-node core, as libraries | [slice-1-single-node-core.md](plans/slice-1-single-node-core.md) |
-| **R** | The shard hosted by `vexelray-runtime` daemons (the runtime's R6), as soon as the runtime reaches R3 to R5 | [slice-R-runtime.md](plans/slice-R-runtime.md) (drafted for ruling, 2026-11-30) |
+| **R** | The shard hosted by `vexelray-runtime` daemons (the runtime's R6), as soon as the runtime reaches R3 to R5 | [slice-R-runtime.md](plans/slice-R-runtime.md); after slice 3. Cluster replication, R6's second half, is M8 |
 | **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md) |
 | **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
 
@@ -1003,8 +1003,10 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 9. **Intrabuf on disk.** Use intrabuf for log and segment records (§9), or a hand-written format there and intrabuf
    only on the wire? Depends on how its compatibility modes hold up over many releases of stored data.
    *Provisional: hand-written formats in slice 1.*
-10. **Runtime spawning.** In-VM, child process, or both; one binary or one per runtime kind; how a child's failure
-    reaches its parent. Owned by `vexelray-runtime` as its Q12, Q13 and Q14.
+10. ~~Runtime spawning.~~ **Decided** (`vexelray-runtime`'s Q12–Q14, 2026-11-29; slice R, 2026-11-30): both in-VM
+    and child process, chosen per spawn and overridable by a setting; one binary holding every runtime kind, chosen by
+    `--runtime`; a child process's failure reported to its parent as link states, with restarts. *Open:* several
+    replicas per machine needs a spawn count chosen at launch, the runtime's Q22.
 11. **The query language and the protocol DSL (§3.1, §16.1).** *Decided:* the interface is a typed object model,
     like JPA rather than JDBC, and SQL is at most a compatibility layer. *Decided (2026-11-29, slice 2):* the
     **plan IR is the contract.** Queries are IR values, plain data with a versioned codec, built first by a typed

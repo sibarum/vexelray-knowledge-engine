@@ -1,6 +1,6 @@
 # Slice R: the shard on `vexelray-runtime`
 
-Status: **drafted for ruling** (2026-11-30). This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
+Status: **planned** (2026-11-30): drafted, and its decisions ruled as recommended by the author the same day (§4). This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
 the shard hosted by `vexelray-runtime` daemons. It is also where the runtime's own milestone R6
 ([clean-slate.md](../../../vexelray-runtime/docs/plans/clean-slate.md) §4.1) starts. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
@@ -90,19 +90,19 @@ outside is behind interfaces, and every file format is versioned and checksummed
 
 ## 4. Decisions for this slice
 
-All are drafts for the author's ruling. Each has a recommendation, and the build starts on the recommendations once
-they are ruled.
+**Ruled as recommended** (the author, 2026-11-30): each row's right-hand column is now the decision. R-6's frame
+value is still to be measured (W2), and recorded here.
 
-| | Question | Recommendation |
+| | Question | Decision |
 |---|---|---|
-| **R-1** | The runtime's R6 asks for *"a three-node cluster on loopback, three replica runtimes and a gateway"* passing *"the engine's first replication test"*. Replication is M8, after the MVP. | **Split R6.** Slice R is R6's first half: the shard on daemons, spawned in-JVM and as a child process, native. The cluster test moves to M8 and becomes R6's second half. The runtime's plan records the split, and clean-slate.md's R6 row is updated when this is ruled. |
+| **R-1** | The runtime's R6 asks for *"a three-node cluster on loopback, three replica runtimes and a gateway"* passing *"the engine's first replication test"*. Replication is M8, after the MVP. | **Split R6.** Slice R is R6's first half: the shard on daemons, spawned in-JVM and as a child process, native. The cluster test moves to M8 and becomes R6's second half. The runtime's plan records the split (clean-slate.md, R6). |
 | **R-2** | How code that uses the `Engine` reaches it before there is a wire protocol. | **Inside the shard-replica runtime, as a `@Local` value.** The engine is a provided value of that runtime. A daemon in the same runtime may take it, and the acceptance workload is such a daemon. Nothing outside the runtime reaches it until M7's client, so no handle to it escapes its runtime. *Rejected:* handing the in-JVM child's `Engine` back to whatever spawned it. That would make the in-JVM placement behave differently from a child process, which Q7 and §2.5 of the runtime's plan rule out. |
 | **R-3** | One binary or one per runtime kind (the runtime's Q13). | **One binary**, holding the server and shard-replica runtimes and dispatched by `--runtime`. A child process is the same binary run again, as in the runtime's `-acceptance-spawn`. |
 | **R-4** | Whether the four steps become four daemons sharing the `Shard`, or one daemon calling all four. | **Four daemons sharing the `Shard`** as a `@Local` value. The `Shard` is already safe for four threads, because `LocalDriver` runs it that way. Compaction cannot then hold up a commit. One thread per daemon costs nothing while it is parked (the runtime's Q17). Splitting a shard into daemons that share nothing is M8's job, when Raft divides the log writer from the version store. |
 | **R-5** | How a step's work reaches its daemon (§6.1). | **A wake signal in `-txn`.** The work is queued where it is today. The queueing call also tells a `Wakeup`, which is a JDK-only interface the library declares and a driver supplies. The runtime's `Wakeup` publishes a `@Local` state record per step. Being a state, a burst of wakes collapses into the latest one, so the mailbox never fills. |
 | **R-6** | Pacing (the runtime's Q20): a headless daemon's default frame is 30 Hz, so a commit arriving while the sequencer is busy would wait up to 33 ms. | **The sequencer declares a short frame on its `@Daemon`.** The other three keep the default. A step called on a wake runs once. If it reports more work, the daemon wakes itself again for its next frame instead of looping, so no step holds its thread for longer than one step. The frame value comes out of the latency measurement (§1, item 4), measured first in W2. |
 | **R-7** | What wakes the compactor when nothing is written. Its horizon moves with time, not with writes. | **The runtime's `Timer`**, which every part may take: a `@Local` compaction tick every `knowledge.compact.every` (default 10 s, matching X). Flushes wake it too. |
-| **R-8** | Where the shard is opened and closed. architecture.md §11.0 says its *started* hook opens and replays the log, and *stopping* flushes. | **A provider that closes, not hooks.** A `@Provides @Local Shard` recipe opens and recovers the shard before any daemon is built. A failed recovery is then a failed start (status 70, and a child process the parent sees fail). The runtime closes the shard after every daemon has stopped. *Started* sends the status. architecture.md §11.0's sentence is updated to match. |
+| **R-8** | Where the shard is opened and closed. architecture.md §11.0 says its *started* hook opens and replays the log, and *stopping* flushes. | **A provider that closes, not hooks.** A `@Provides @Local Shard` recipe opens and recovers the shard before any daemon is built. A failed recovery is then a failed start (status 70, and a child process the parent sees fail). The runtime closes the shard after every daemon has stopped. *Started* sends the status. architecture.md §11.0 says so. |
 | **R-9** | What crosses the server–shard link. | **One state, `ShardStatus`** (shard name, the opening's recovered-to timestamp, the generator id, and `OPEN` or `CLOSING`), sent up. The server owns nothing the shard reads, and the shard is not marked `spawned`: it runs alone too, which the tests use. |
 | **R-10** | Settings. | **`knowledge.dir`, `knowledge.maxOffset`, `knowledge.retention`, `knowledge.compact.every`**, plus `StoreConfig` and `SequencerConfig` under `knowledge.store.*` and `knowledge.sequencer.*`, each with today's default. A server passes the ones the shard declares to its child, as the runtime's child settings do. |
 
@@ -110,7 +110,7 @@ they are ruled.
 
 ## 5. What the runtime does not have yet
 
-Found while drafting this slice. None blocks it. Each is recorded in the runtime's plan when this draft is ruled.
+Found while drafting this slice. None blocks it. G2 is recorded in the runtime's plan as its Q22; G4 is its Q9.
 
 | | Gap | For slice R |
 |---|---|---|
@@ -233,7 +233,7 @@ Each step ends with `mvn verify` green and a commit on `develop`. Slice R starts
 | **W3** | The suites through `Runtimes` | §1, item 3 |
 | **W4** | The server runtime; `ShardStatus`; the placement setting | Status reaches the server both ways round; a failed recovery is a failed start |
 | **W5** | The acceptance binary on daemons, native; the kill test through a restart | §1, items 5 and 6 |
-| **W6** | architecture.md §11.0 and §15 updated; the runtime's plan: R6 split (R-1), G2 recorded | The docs say what was built |
+| **W6** | architecture.md and the runtime's plan say what was built, with the measured frame and latency | The docs say what was built |
 
 ---
 
