@@ -38,14 +38,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Slice 3 plan §8.4, for hops (G4) and reach (G5): a random graph over two node types, one of them hierarchical, with edge tables
+ * Slice 3 plan §8.4: random graphs (sparse to dense) over two node types, one of them hierarchical, with edge tables
  * co-located and not, references, self-loops and cycles; random chains of hops (each direction, inner and left, the
  * edge bound or not, several labels at a step), a reach after them (each direction, depth ranges from 0 and up to
- * the deepest, several labels, the depth bound or not), filters over them and distinct far nodes. The naive reach is
- * breadth first with plain lists. Each query runs through the
- * planner with every adjacency path (and access path) it could choose forced in turn, and through a naive evaluator
- * that builds the adjacency by scanning every edge table and reference column; every result must equal the naive one,
- * as a multiset.
+ * the deepest, several labels, the depth bound or not), starting from a scan, a filter or a subtree; then filters,
+ * a join, and distinct far nodes, a grouping or a sort and limit over them. The naive reach is breadth first with plain
+ * lists. Each query runs through the planner with every adjacency path (and access path) it could choose forced in
+ * turn, and through a naive evaluator that builds the adjacency by scanning every edge table and reference column;
+ * every result must equal the naive one, as a multiset, or row by row when the order is total.
  */
 final class GraphFuzzTest {
 
@@ -141,8 +141,8 @@ final class GraphFuzzTest {
     record Source(String as, String table) {
     }
 
-    /** A query, and whether it ends in a distinct (projected to the distinct node's ID and a column). */
-    record Q(Rel rel, boolean distinct) {
+    /** A query; whether its order is total and so compared row by row; whether it groups (compared by value). */
+    record Q(Rel rel, boolean sorted, boolean grouped) {
     }
 
     static Object value(ColumnType t, Random r, List<Id> ids) {
@@ -192,13 +192,15 @@ final class GraphFuzzTest {
         return out;
     }
 
-    static Q query(Random r, List<Id> ids) {
+    static Q query(Random r, List<Id> ids, List<Id> nodes) {
         List<Source> sources = new ArrayList<>();
         String start = r.nextBoolean() ? "node" : "doc";
         sources.add(new Source("s0", start));
         boolean reach = r.nextInt(3) == 0;
         Rel rel = new Rel.Scan(start, "s0");
-        if (r.nextBoolean()) {
+        if (start.equals("doc") && r.nextInt(4) == 0) {             // a subtree: one node's documents
+            rel = new Rel.Under("doc", "s0", new Expr.Lit(ColumnType.ID, nodes.get(r.nextInt(nodes.size()))));
+        } else if (r.nextBoolean()) {
             rel = new Rel.Filter(rel, predicate(sources, r, ids, 1));
         } else if (reach) {
             // A reach from every node costs an adjacency read per node reached per start: start from a few.
@@ -247,15 +249,76 @@ final class GraphFuzzTest {
         if (r.nextBoolean()) {
             rel = new Rel.Filter(rel, predicate(sources, r, ids, 2));
         }
-        if (r.nextInt(4) == 0) {
+        if (r.nextInt(5) == 0) {                                    // slice 2's join, over a traversal
             Source last = sources.getLast();
-            List<String> cols = new ArrayList<>(TABLES.get(last.table()).keySet());
-            rel = new Rel.Distinct(rel, List.of(new Expr.Col(last.as(), "id")));
-            rel = new Rel.Project(rel, List.of(new Rel.Named("k", new Expr.Col(last.as(), "id")),
-                    new Rel.Named("c", new Expr.Col(last.as(), cols.get(r.nextInt(cols.size()))))), "out");
-            return new Q(rel, true);
+            boolean toDocs = last.table().equals("node");
+            Expr on = toDocs
+                    ? new Expr.Cmp(Expr.CmpOp.EQ, new Expr.Col("j", "owner"), new Expr.Col(last.as(), "id"))
+                    : new Expr.Cmp(Expr.CmpOp.EQ, new Expr.Col("j", "id"), new Expr.Col(last.as(), "owner"));
+            rel = new Rel.Join(r.nextBoolean() ? Rel.JoinKind.INNER : Rel.JoinKind.LEFT, rel,
+                    new Rel.Scan(toDocs ? "doc" : "node", "j"), on);
+            sources.add(new Source("j", toDocs ? "doc" : "node"));
         }
-        return new Q(rel, false);
+        switch (r.nextInt(5)) {
+            case 0 -> {
+                Source last = sources.getLast();
+                List<String> cols = new ArrayList<>(TABLES.get(last.table()).keySet());
+                rel = new Rel.Distinct(rel, List.of(new Expr.Col(last.as(), "id")));
+                rel = new Rel.Project(rel, List.of(new Rel.Named("k", new Expr.Col(last.as(), "id")),
+                        new Rel.Named("c", new Expr.Col(last.as(), cols.get(r.nextInt(cols.size()))))), "out");
+                return new Q(rel, false, false);
+            }
+            case 1 -> {
+                return new Q(group(rel, sources, r), false, true);
+            }
+            case 2 -> {
+                List<Rel.SortKey> keys = new ArrayList<>();
+                for (int k = r.nextInt(3); k > 0; k--) {
+                    Source s = sources.get(r.nextInt(sources.size()));
+                    List<String> cols = new ArrayList<>(TABLES.get(s.table()).keySet());
+                    keys.add(new Rel.SortKey(new Expr.Col(s.as(), cols.get(r.nextInt(cols.size()))), r.nextBoolean()));
+                }
+                for (Source s : sources) {                          // a total order: rows equal on every ID are equal
+                    if (!s.table().equals(DEPTH)) {
+                        keys.add(new Rel.SortKey(new Expr.Col(s.as(), "id"), r.nextBoolean()));
+                    }
+                }
+                rel = new Rel.Sort(rel, keys);
+                if (r.nextBoolean()) {
+                    rel = new Rel.Limit(rel, r.nextInt(25), r.nextInt(4));
+                }
+                return new Q(rel, true, false);
+            }
+            default -> {
+                return new Q(rel, false, false);
+            }
+        }
+    }
+
+    /** A random grouping over a traversal: keys of any source's columns, a count, and aggregates of int4 and text. */
+    static Rel group(Rel rel, List<Source> sources, Random r) {
+        List<Rel.Named> keys = new ArrayList<>();
+        for (int k = r.nextInt(3); k > 0; k--) {
+            Source s = sources.get(r.nextInt(sources.size()));
+            List<String> cols = new ArrayList<>(TABLES.get(s.table()).keySet());
+            keys.add(new Rel.Named("k" + keys.size(), new Expr.Col(s.as(), cols.get(r.nextInt(cols.size())))));
+        }
+        List<Rel.Agg> aggs = new ArrayList<>();
+        aggs.add(new Rel.Agg("rows", Rel.AggFn.COUNT, null));
+        for (int k = 1 + r.nextInt(2); k > 0; k--) {
+            Source s = sources.get(r.nextInt(sources.size()));
+            List<String> cols = TABLES.get(s.table()).entrySet().stream()
+                    .filter(c -> c.getValue() == ColumnType.INT4 || c.getValue() == ColumnType.TEXT)
+                    .map(Map.Entry::getKey).toList();
+            if (cols.isEmpty()) {
+                continue;
+            }
+            String column = cols.get(r.nextInt(cols.size()));
+            Rel.AggFn fn = TABLES.get(s.table()).get(column) == ColumnType.INT4 ? Rel.AggFn.values()[r.nextInt(5)]
+                    : List.of(Rel.AggFn.COUNT, Rel.AggFn.MIN, Rel.AggFn.MAX).get(r.nextInt(3));
+            aggs.add(new Rel.Agg("g" + aggs.size(), fn, new Expr.Col(s.as(), column)));
+        }
+        return new Rel.GroupBy(rel, keys, aggs, "g");
     }
 
     // ---- the naive evaluator ----
@@ -306,6 +369,65 @@ final class GraphFuzzTest {
                 yield new NRel(in.rows().stream().filter(n -> c.holds(QueryFuzzTest.bindings(n))).toList(), in.scope(),
                         in.entity());
             }
+            case Rel.Under(String table, String as, Expr ancestor) -> {     // documents: one level under a node
+                Id at = (Id) ((Expr.Lit) ancestor).value();
+                List<Map<String, NRow>> out = new ArrayList<>();
+                for (NRow n : w.rows().get(table)) {
+                    if (at.equals(n.get("owner"))) {
+                        Map<String, NRow> m = new LinkedHashMap<>();
+                        m.put(as, n);
+                        out.add(m);
+                    }
+                }
+                yield new NRel(out, Map.of(as, TABLES.get(table)), Map.of(as, true));
+            }
+            case Rel.Join(Rel.JoinKind kind, Rel left, Rel right, Expr on) -> {
+                NRel l = naive(left, w);
+                NRel rr = naive(right, w);
+                NRel both = new NRel(List.of(), QueryFuzzTest.merge(l.scope(), rr.scope()),
+                        QueryFuzzTest.merge(l.entity(), rr.entity()));
+                Compiled c = Compiler.predicate(on, QueryFuzzTest.scope(both));
+                List<Map<String, NRow>> out = new ArrayList<>();
+                for (Map<String, NRow> a : l.rows()) {
+                    boolean matched = false;
+                    for (Map<String, NRow> b : rr.rows()) {
+                        Map<String, NRow> m = new LinkedHashMap<>(a);
+                        m.putAll(b);
+                        if (c.holds(QueryFuzzTest.bindings(m))) {
+                            out.add(m);
+                            matched = true;
+                        }
+                    }
+                    if (!matched && kind == Rel.JoinKind.LEFT) {
+                        Map<String, NRow> m = new LinkedHashMap<>(a);
+                        rr.scope().keySet().forEach(s -> m.put(s, null));
+                        out.add(m);
+                    }
+                }
+                yield new NRel(out, both.scope(), both.entity());
+            }
+            case Rel.Sort(Rel input, List<Rel.SortKey> keys) -> {
+                NRel in = naive(input, w);
+                List<Map<String, NRow>> rows = new ArrayList<>(in.rows());
+                List<Compiled> cs = keys.stream().map(k -> Compiler.compile(k.expr(), QueryFuzzTest.scope(in))).toList();
+                rows.sort((a, b) -> {
+                    for (int i = 0; i < keys.size(); i++) {
+                        int c = ValueOrder.compare(cs.get(i).type(), cs.get(i).eval(QueryFuzzTest.bindings(a)),
+                                cs.get(i).eval(QueryFuzzTest.bindings(b)));
+                        if (c != 0) {
+                            return keys.get(i).descending() ? -c : c;
+                        }
+                    }
+                    return 0;
+                });
+                yield new NRel(rows, in.scope(), in.entity());
+            }
+            case Rel.Limit(Rel input, long count, long offset) -> {
+                NRel in = naive(input, w);
+                yield new NRel(in.rows().stream().skip(offset).limit(count).toList(), in.scope(), in.entity());
+            }
+            case Rel.GroupBy(Rel input, List<Rel.Named> keys, List<Rel.Agg> aggs, String as) ->
+                    QueryFuzzTest.naiveGroup(naive(input, w), keys, aggs, as);
             case Rel.Expand x -> expand(naive(x.input(), w), x, w);
             case Rel.Reach x -> reach(naive(x.input(), w), x, w);
             case Rel.Distinct(Rel input, List<Expr> keys) -> {
@@ -484,87 +606,113 @@ final class GraphFuzzTest {
 
     // ---- the test ----
 
-    @Test
-    void everyTraversalPlanAgreesWithTheNaiveEvaluator() throws IOException {
-        int queries = Integer.getInteger("knowledge.graph.fuzz", 1_500);
-        driver = new LocalDriver();
-        ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
-        open.add(e);
-        DEFS.forEach(d -> e.ddl(Ddl.createTable(d)));
-        assertTrue(e.ddl(Ddl.createGraph(G)).committed());
-        Random r = new Random(303);
-        List<Id> nodes = new ArrayList<>();
+    /** Fills a fresh graph: {@code size} nodes, and documents, edges and references in proportion; returns its IDs,
+     *  nodes first. */
+    static List<Id> grow(ShardEngine e, Random r, int size, List<Id> nodes) {
         List<Id> docs = new ArrayList<>();
+        int loops = 2 + r.nextInt(10);                              // one self-loop in this many edges
         assertTrue(EntityTest.commit(e, t -> {
-            for (int i = 0; i < 30; i++) {
+            for (int i = 0; i < size; i++) {
                 nodes.add(t.insert("node", Row.of(NAMES[r.nextInt(NAMES.length)], QueryFuzzTest.maybe(r, r.nextInt(5) - 1),
                         null)));
             }
             for (Id n : nodes) {                                    // up: none, itself, or another
-                Object up = r.nextInt(3) == 0 ? null : r.nextInt(5) == 0 ? n : nodes.get(r.nextInt(nodes.size()));
+                Object up = r.nextInt(3) == 0 ? null : r.nextInt(loops) == 0 ? n : nodes.get(r.nextInt(nodes.size()));
                 Row row = t.get("node", n).orElseThrow();
                 t.update("node", n, Row.of(row.get(0), row.get(1), up));
             }
-            for (int i = 0; i < 40; i++) {
+            for (int i = 0; i < size * 4 / 3; i++) {
                 docs.add(t.insert("doc", Row.of(nodes.get(r.nextInt(nodes.size())),
                         QueryFuzzTest.maybe(r, NAMES[r.nextInt(NAMES.length)]), QueryFuzzTest.maybe(r, r.nextInt(5) - 1))));
             }
-            for (int i = 0; i < 70; i++) {
+            for (int i = 0; i < size * (1 + r.nextInt(3)); i++) {   // sparse to dense
                 Id a = nodes.get(r.nextInt(nodes.size()));
-                Id b = r.nextInt(8) == 0 ? a : nodes.get(r.nextInt(nodes.size()));
+                Id b = r.nextInt(loops) == 0 ? a : nodes.get(r.nextInt(nodes.size()));
                 t.insert("link", Row.of(a, b, QueryFuzzTest.maybe(r, r.nextInt(5) - 1)));
                 Id c = nodes.get(r.nextInt(nodes.size()));
-                t.insert("mate", Row.of(c, r.nextInt(8) == 0 ? c : nodes.get(r.nextInt(nodes.size())), r.nextInt(3)));
+                t.insert("mate", Row.of(c, r.nextInt(loops) == 0 ? c : nodes.get(r.nextInt(nodes.size())), r.nextInt(3)));
             }
-            for (int i = 0; i < 60; i++) {
+            for (int i = 0; i < size * 2; i++) {
                 t.insert("wrote", Row.of(nodes.get(r.nextInt(nodes.size())), docs.get(r.nextInt(docs.size())),
                         QueryFuzzTest.maybe(r, r.nextInt(5) - 1)));
                 Id x = docs.get(r.nextInt(docs.size()));
-                t.insert("cite", Row.of(x, r.nextInt(8) == 0 ? x : docs.get(r.nextInt(docs.size()))));
+                t.insert("cite", Row.of(x, r.nextInt(loops) == 0 ? x : docs.get(r.nextInt(docs.size()))));
             }
         }).committed());
         List<Id> ids = new ArrayList<>(nodes);
         ids.addAll(docs);
+        return ids;
+    }
+
+    static final List<String> SHAPES = List.of("by subtree", "by index", "by column", " out by", " in by", " left",
+            "distinct", "reach", "depth 0..", "depth 1..", "link", "mate", "wrote", "cite", "up ", "doc.owner", "under ",
+            "join", "group", "sort", "top-k");
+
+    @Test
+    void everyTraversalPlanAgreesWithTheNaiveEvaluator() throws IOException {
+        int queries = Integer.getInteger("knowledge.graph.fuzz", 1_500);
+        int graphs = 3;
         int forced = 0;
         Map<String, Integer> seen = new TreeMap<>();
-        for (int n = 0; n < queries; n++) {
-            Q q = query(r, ids);
-            String text = IrText.print(q.rel());
-            List<List<Object>> want;
-            try (Txn t = e.begin(TxnOptions.snapshot())) {
-                want = QueryFuzzTest.flat(naive(q.rel(), world(t)));
-            }
-            int[] candidates = {1};
-            for (int k = 0; k < candidates[0]; k++) {
-                int choice = k;
-                Planner.Chooser chooser = cs -> {
-                    candidates[0] = Math.max(candidates[0], cs.size());
-                    return choice;
-                };
-                List<List<Object>> got;
-                String plan;
-                try (Txn t = e.begin(TxnOptions.snapshot(), chooser)) {
-                    plan = t.explain(q.rel()).toString();
-                    QueryResult result = t.query(q.rel());
-                    got = QueryFuzzTest.flat(result);
+        for (int g = 0; g < graphs; g++) {
+            driver = new LocalDriver();
+            ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+            open.add(e);
+            DEFS.forEach(d -> e.ddl(Ddl.createTable(d)));
+            assertTrue(e.ddl(Ddl.createGraph(G)).committed());
+            Random r = new Random(303 + g);
+            List<Id> nodes = new ArrayList<>();
+            List<Id> ids = grow(e, r, 15 + 10 * g, nodes);
+            for (int n = 0; n < queries / graphs; n++) {
+                Q q = query(r, ids, nodes);
+                String text = IrText.print(q.rel());
+                List<List<Object>> want;
+                try (Txn t = e.begin(TxnOptions.snapshot())) {
+                    want = QueryFuzzTest.flat(naive(q.rel(), world(t)));
                 }
-                for (String what : List.of("by subtree", "by index", "by column", " out by", " in by", " left",
-                        "distinct", "reach", "depth 0..", "depth 1..", "link", "mate", "wrote", "cite", "up ", "doc.owner")) {
-                    if (plan.contains(what)) {
-                        seen.merge(what.strip(), 1, Integer::sum);
+                int[] candidates = {1};
+                for (int k = 0; k < candidates[0]; k++) {
+                    int choice = k;
+                    Planner.Chooser chooser = cs -> {
+                        candidates[0] = Math.max(candidates[0], cs.size());
+                        return choice;
+                    };
+                    List<List<Object>> got;
+                    String plan;
+                    try (Txn t = e.begin(TxnOptions.snapshot(), chooser)) {
+                        plan = t.explain(q.rel()).toString();
+                        QueryResult result = t.query(q.rel());
+                        got = QueryFuzzTest.flat(result);
+                        assertEquals(result.rows().size(), result.audit().rows(), "the audit counts the rows");
+                    }
+                    for (String what : SHAPES) {
+                        if (plan.contains(what)) {
+                            seen.merge(what.strip(), 1, Integer::sum);
+                        }
+                    }
+                    seen.merge(text.contains("both") ? "both" : "one way", 1, Integer::sum);
+                    seen.merge(text.matches(".* e[12] .*") ? "edge bound" : "edge unbound", 1, Integer::sum);
+                    forced++;
+                    if (q.sorted()) {
+                        assertEquals(want.stream().map(x -> QueryFuzzTest.show(x, false)).toList(),
+                                got.stream().map(x -> QueryFuzzTest.show(x, false)).toList(), text + "\n" + plan);
+                    } else {
+                        assertEquals(QueryFuzzTest.multiset(want, q.grouped()), QueryFuzzTest.multiset(got, q.grouped()),
+                                text + "\n" + plan);
                     }
                 }
-                seen.merge(text.contains("both") ? "both" : "one way", 1, Integer::sum);
-                seen.merge(text.matches(".* e[12] .*") ? "edge bound" : "edge unbound", 1, Integer::sum);
-                forced++;
-                assertEquals(QueryFuzzTest.multiset(want, false), QueryFuzzTest.multiset(got, false),
-                        text + "\n" + plan);
+            }
+            e.close();
+            open.remove(e);
+            if (driver.failure() != null) {
+                throw new AssertionError("a step failed", driver.failure());
             }
         }
         assertTrue(forced > queries * 6 / 5, "too few forced plans: " + forced);
-        for (String what : List.of("by subtree", "by index", "by column", "out by", "in by", "left", "distinct", "reach",
-                "depth 0..", "depth 1..", "link",
-                "mate", "wrote", "cite", "up", "doc.owner", "both", "edge bound")) {
+        for (String what : SHAPES) {
+            assertTrue(seen.getOrDefault(what.strip(), 0) > queries / 60, "too few plans with " + what.strip() + ": " + seen);
+        }
+        for (String what : List.of("both", "edge bound")) {
             assertTrue(seen.getOrDefault(what, 0) > queries / 40, "too few plans with " + what + ": " + seen);
         }
     }

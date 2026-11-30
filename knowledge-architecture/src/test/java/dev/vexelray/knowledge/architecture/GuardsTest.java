@@ -46,6 +46,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * JDK and its own package, and nothing reflective, over {@code knowledge-acceptance}'s generated classes; guard 7,
  * the processor is no module's runtime dependency, at the class level by guard 1 and at the POM level here.
  *
+ * And slice 3's (plan §9): guard 8, generated graph metamodels obey guard 6: the scan finds them among
+ * {@code knowledge-acceptance}'s generated classes by the graph type they declare.
+ *
  * Each guard is shown red on a planted violation in its own test, and quiet on look-alikes it must not flag.
  */
 final class GuardsTest {
@@ -167,6 +170,11 @@ final class GuardsTest {
         return outer.endsWith("_") || outer.endsWith("Schema");
     }
 
+    /** Whether a generated class is a graph metamodel: one that declares its graph's type (guard 8). */
+    static boolean isGraphMetamodel(ConstantPool pool) {
+        return pool.classes().contains(ENGINE + "api/entity/GraphType");
+    }
+
     /** Guard 6: what generated code in package {@code pkg} names beyond the API, the JDK and its package. */
     static List<String> generated(String pkg, ConstantPool pool) {
         List<String> found = new ArrayList<>();
@@ -239,14 +247,17 @@ final class GuardsTest {
     void generatedCodeReferencesOnlyTheApiAndTheJdk() {
         List<String> v = new ArrayList<>();
         int scanned = 0;
+        int graphs = 0;
         for (Map.Entry<String, ConstantPool> e : ConstantPool.module(Workload.class).entrySet()) {
             if (isGenerated(e.getKey())) {
                 scanned++;
+                graphs += isGraphMetamodel(e.getValue()) ? 1 : 0;
                 String pkg = e.getKey().substring(0, e.getKey().lastIndexOf('/'));
                 generated(pkg, e.getValue()).forEach(f -> v.add(e.getKey() + ": " + f));
             }
         }
         assertTrue(scanned >= 14, "too few generated classes found: " + scanned);
+        assertTrue(graphs >= 1, "guard 8: no generated graph metamodel found");
         assertTrue(v.isEmpty(), String.join("\n", v));
     }
 
@@ -371,6 +382,25 @@ final class GuardsTest {
         assertTrue(v.stream().noneMatch(c -> c.startsWith(ENGINE + "api/")), "the API is allowed: " + v);
         assertTrue(isGenerated("p/Person_.class") && isGenerated("p/Person_$Type.class")
                 && isGenerated("p/ShopSchema.class") && !isGenerated("p/Person.class"));
+    }
+
+    /** A graph-metamodel-looking class naming the engine, planted (guard 8). Never run. */
+    @SuppressWarnings("unused")
+    static final class PlantedGraph_ {
+        static final dev.vexelray.knowledge.api.entity.GraphType TYPE = null;
+
+        static Object engine() {
+            return ShardEngine.class;
+        }
+    }
+
+    @Test
+    void guard8SeesAGraphMetamodelNamingTheEngine() {
+        ConstantPool pool = ConstantPool.of(PlantedGraph_.class);
+        assertTrue(isGenerated("p/Org_.class") && isGraphMetamodel(pool), "a graph metamodel is generated code");
+        List<String> v = generated("dev/vexelray/knowledge/architecture", pool);
+        assertEquals(List.of("dev/vexelray/knowledge/shard/ShardEngine"), v);
+        assertTrue(!isGraphMetamodel(ConstantPool.of(Planted_.class)), "an entity metamodel is not a graph's");
     }
 
     @Test

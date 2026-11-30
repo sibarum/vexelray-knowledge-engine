@@ -32,13 +32,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Slice 2 plan §8.2: the crash suite with references, a hierarchy, an extension and schema changes. A shard on a
- * {@link FaultyFileIO} runs transactions that insert, re-point and delete references under each delete rule, write
- * children under parents and delete parents with their subtrees, promote and demote, and, alongside, an index or a
- * check added online; it crashes at a random write or force, and power returns with a random part of what was not
- * forced. After recovery: every acknowledged commit is there; no reference, parent or extension base is missing; every
- * row of a hierarchical table is found by its ID; every index, the one being built included once it is public, holds
- * exactly the rows of its table.
+ * Slice 2 plan §8.2 and slice 3 plan §8.3: the crash suite with references, a hierarchy, an extension, edge entities
+ * (co-located and not) and schema changes. A shard on a {@link FaultyFileIO} runs transactions that insert, re-point
+ * and delete references under each delete rule, write children under parents and delete parents with their subtrees,
+ * add edges and delete their ends, promote and demote, and, alongside, an index or a check added online; it crashes
+ * at a random write or force, and power returns with a random part of what was not forced. After recovery: every
+ * acknowledged commit is there; no reference, parent, edge end or extension base is missing; every row of a
+ * hierarchical table, co-located edges included, is found by its ID; every index, the one being built included once
+ * it is public, holds exactly the rows of its table.
  */
 final class EntityCrashTest {
 
@@ -54,11 +55,19 @@ final class EntityCrashTest {
             TableDef.builder("item").column("box", ColumnType.ID).notNull().references("box", DeleteRule.CASCADE)
                     .parent().column("q", ColumnType.INT4).index("item_q", "q").build(),
             TableDef.builder("tag").column("label", ColumnType.TEXT).extensionOf("box").build(),
+            TableDef.builder("link")                         // an edge co-located under a box, to a hot row
+                    .column("box", ColumnType.ID).notNull().references("box", DeleteRule.CASCADE).parent().source()
+                    .column("to", ColumnType.ID).notNull().references("hot", DeleteRule.CASCADE).target().build(),
+            TableDef.builder("knows")                        // an edge between hot rows, not co-located
+                    .column("a", ColumnType.ID).notNull().references("hot", DeleteRule.CASCADE).source()
+                    .column("b", ColumnType.ID).notNull().references("hot", DeleteRule.RESTRICT).target().build(),
             TableDef.builder("mark").column("n", ColumnType.INT8).notNull().uniqueIndex("mark_n", "n").build());
 
-    /** The references, as table and column to target table. */
-    static final List<String[]> REFS = List.of(new String[] {"r_restrict", "hot"}, new String[] {"r_cascade", "hot"},
-            new String[] {"r_null", "hot"}, new String[] {"item", "box"});
+    /** The references, as table, column index and target table. */
+    static final List<String[]> REFS = List.of(new String[] {"r_restrict", "0", "hot"},
+            new String[] {"r_cascade", "0", "hot"}, new String[] {"r_null", "0", "hot"}, new String[] {"item", "0", "box"},
+            new String[] {"link", "0", "box"}, new String[] {"link", "1", "hot"}, new String[] {"knows", "0", "hot"},
+            new String[] {"knows", "1", "hot"});
 
     record Pending(long mark, CompletableFuture<Outcome> outcome) {
     }
@@ -80,7 +89,7 @@ final class EntityCrashTest {
             List<Id> hot = new ArrayList<>(ids(t, "hot"));
             List<Id> boxes = new ArrayList<>(ids(t, "box"));
             for (int k = 1 + r.nextInt(3); k > 0; k--) {
-                switch (r.nextInt(9)) {
+                switch (r.nextInt(11)) {
                     case 0 -> t.insert("hot", Row.of("h"));
                     case 1 -> {
                         if (!hot.isEmpty()) {
@@ -103,6 +112,16 @@ final class EntityCrashTest {
                     case 7 -> {
                         if (!boxes.isEmpty()) {
                             t.delete("box", boxes.get(r.nextInt(boxes.size())));
+                        }
+                    }
+                    case 9 -> {                                 // an edge, co-located or not
+                        if (!hot.isEmpty() && !boxes.isEmpty()) {
+                            Id to = hot.get(r.nextInt(hot.size()));
+                            if (r.nextBoolean()) {
+                                t.insert("link", Row.of(boxes.get(r.nextInt(boxes.size())), to));
+                            } else {
+                                t.insert("knows", Row.of(hot.get(r.nextInt(hot.size())), to));
+                            }
                         }
                     }
                     default -> {
@@ -219,22 +238,26 @@ final class EntityCrashTest {
                 }
             }
             assertTrue(marks.containsAll(acked), what + ": acknowledged commits lost");
-            // Every reference, parent and extension base resolves.
+            // Every reference, parent, edge end and extension base resolves.
             for (String[] ref : REFS) {
-                Set<Id> targets = ids(t, ref[1]);
+                Set<Id> targets = ids(t, ref[2]);
+                int column = Integer.parseInt(ref[1]);
                 try (RowCursor c = t.scan(ref[0])) {
                     while (c.next()) {
-                        if (c.row().get(0) instanceof Id target) {
+                        if (c.row().get(column) instanceof Id target) {
                             assertTrue(targets.contains(target), what + ": " + ref[0] + " " + c.id() + " -> " + target);
                         }
                     }
                 }
             }
             assertTrue(ids(t, "box").containsAll(ids(t, "tag")), what + ": an extension without its base");
-            // Every row of the hierarchy is found by its ID, through the ID index.
-            try (RowCursor c = t.scan("item")) {
-                while (c.next()) {
-                    assertEquals(Optional.of(c.row()), t.get("item", c.id()), what + ": item " + c.id() + " by ID");
+            // Every row of a hierarchy, co-located edges included, is found by its ID, through the ID index.
+            for (String table : List.of("item", "link")) {
+                try (RowCursor c = t.scan(table)) {
+                    while (c.next()) {
+                        assertEquals(Optional.of(c.row()), t.get(table, c.id()), what + ": " + table + " " + c.id()
+                                + " by ID");
+                    }
                 }
             }
             // Every index holds exactly its table's rows, once each.

@@ -24,11 +24,13 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 
 /**
- * The acceptance workload (slice 1 plan §8.4, slice 2 plan §1.2), grown with each slice: create a table, write rows
- * in transactions, restart, read them back and check every one, then scan them by a secondary index; then the entity
- * workload ({@link EntityWorkload}): generated entity types with a hierarchy, an extension and references with each
- * delete rule, queried with joins and aggregates across restarts. Small segments and memtables, so the run rolls the
- * log, flushes and compacts. Run as a JVM program and as a native binary built with empty reachability config.
+ * The acceptance workload (slice 1 plan §8.4, slice 2 plan §1.2, slice 3 plan §1.2), grown with each slice: create a
+ * table, write rows in transactions, restart, read them back and check every one, then scan them by a secondary index;
+ * then the entity workload ({@link EntityWorkload}): generated entity types with a hierarchy, an extension and
+ * references with each delete rule, queried with joins and aggregates across restarts; and its graph half
+ * ({@link GraphWorkload}): edge entities, co-located and not, traversed by hops and reach. The kill test's writer adds
+ * an order and an edge to every batch. Small segments and memtables, so the run rolls the log, flushes and compacts.
+ * Run as a JVM program and as a native binary built with empty reachability config.
  *
  * <p>Usage: {@code knowledge-workload <empty directory>}. Prints {@code ok <rows>} and exits 0, or prints the failure
  * and exits 1. S7 adds the kill test: the binary killed mid-workload and checked on restart.

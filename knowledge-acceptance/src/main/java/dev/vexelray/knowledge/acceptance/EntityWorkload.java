@@ -35,7 +35,8 @@ import java.util.function.Consumer;
 /**
  * The entity half of the acceptance workload (slice 2 plan §1.2): generated entity types with a hierarchy (region,
  * customer, order, line), an extension, references with each delete rule and a check, written, queried with joins
- * and aggregates, deleted under each rule, and checked again after a restart. Deterministic, so every check is exact.
+ * and aggregates, deleted under each rule, and checked again after a restart, with the graph half
+ * ({@link GraphWorkload}) over the same entities. Deterministic, so every check is exact.
  */
 final class EntityWorkload {
 
@@ -109,6 +110,7 @@ final class EntityWorkload {
                 }
             }
         });
+        GraphWorkload.populate(e);
     }
 
     /** Checks the data with queries: counts, a join along each reference, the aggregates, an extension, a subtree. */
@@ -155,6 +157,7 @@ final class EntityWorkload {
                 }
             }
         }
+        GraphWorkload.verify(e, regions);
     }
 
     /**
@@ -229,6 +232,7 @@ final class EntityWorkload {
         for (int l = 0; l < lines; l++) {
             t.put(new Line(t.newRef(Line_.TYPE), order, product, 1 + l));
         }
+        GraphWorkload.bought(t, customer, product, seq);
     }
 
     /** What a killed writer left: one order per whole batch, each with all its lines, every reference resolving. */
@@ -254,5 +258,6 @@ final class EntityWorkload {
                 expect((long) i * Workload.BATCH, seqs.get(i), "order " + i + "'s number");
             }
         }
+        GraphWorkload.verifyKilled(e, batches);
     }
 }

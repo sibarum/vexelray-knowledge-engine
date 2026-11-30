@@ -1,6 +1,6 @@
 # Slice 3: the graph
 
-Status: **in progress**: G1 to G6 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
+Status: **done** (2026-11-30): G1 to G7, and §1 holds in full. What was left for later is in §13. Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
 [slice 2](slice-2-objects-and-queries.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -382,6 +382,32 @@ a frontier. Every result must equal it, with each adjacency alternative forced.
 ### 8.5 Native
 
 The acceptance workload's graph half, built native with empty reachability config, through slice 1's kill test.
+
+As built in G7 (§8.3 to §8.5, §9):
+
+- **§8.3:** `IntegrityTest` runs one harness twice: over slice 2's plain references, and over four edge tables on the
+  same hot nodes: co-located under a cascading source with a restricting target, cascading at both ends, a restricting
+  source, and an edge whose target is an edge, so a node's delete cascades through two tables. Its checker also
+  traverses: in every snapshot a hop out from every node and a hop in to every node each find exactly as many edges as
+  the tables hold. Planting a skipped cascade is not enough to break it, since the commit's own reference check
+  refuses what the cascade missed; planting edge writes that take no guards on their ends lets a concurrent delete
+  through, and both checks catch it. `EntityCrashTest` gains a co-located edge (under a box, to a hot row) and one
+  that is not, checked after recovery like every reference, the co-located one also found by its ID.
+- **§8.4 in full:** `GraphFuzzTest` grows three random graphs (sizes 15 to 35, sparse to dense, self-loops from rare
+  to common) and starts traversals from a scan, a filter or a subtree (`Under`, one node's documents); over them
+  slice 2's operators: a join (inner or left) to the other node type, a grouping with each aggregate, or a sort with
+  every ID as a tiebreak, and a limit, compared row by row. Every plan's audit counts its rows. A third node type was
+  not needed: two, one hierarchical, already give every adjacency path and both kinds of label.
+- **§8.5:** the workload's graph half (`GraphWorkload`) declares `market` over the entity workload's customers,
+  products and reps: `bought` (co-located under the customer), `referred` (customer to customer, not co-located) and
+  `Customer.rep` as `served_by`. It checks hops out, in and distinct, the edge bound and summed in the IR form, the
+  co-located path in `EXPLAIN`, reach out, in and both with depth ranges and the deepest depth, and every edge's ends;
+  before and after a restart and after the entity workload's deletes cascade a region's customers and their edges
+  away (and clear `served_by` with the rep). The kill test's writer adds a `bought` edge to every batch, and the
+  verifier finds one per whole batch, by a hop.
+- **Guard 8:** a graph metamodel is generated code (`<Graph>_`), so guard 6's scan already covered it; the guard now
+  recognises one by the `GraphType` it declares, requires the scan to find at least one in `knowledge-acceptance`,
+  and is shown red on a planted graph metamodel naming the engine.
 
 ---
 
