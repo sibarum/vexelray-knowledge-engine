@@ -885,7 +885,7 @@ with its own plan in `docs/plans/`:
 | Slice | Milestones | Plan |
 |---|---|---|
 | **1** | M0–M2: the single-node core, as libraries | [slice-1-single-node-core.md](plans/slice-1-single-node-core.md) |
-| **R** | The shard hosted by `vexelray-runtime` daemons (the runtime's R6), as soon as the runtime reaches R3 to R5 | To write when the runtime is ready |
+| **R** | The shard hosted by `vexelray-runtime` daemons (the runtime's R6), as soon as the runtime reaches R3 to R5 | [slice-R-runtime.md](plans/slice-R-runtime.md) (drafted for ruling, 2026-11-30) |
 | **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md) |
 | **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
 
