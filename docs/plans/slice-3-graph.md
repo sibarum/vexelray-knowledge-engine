@@ -1,0 +1,330 @@
+# Slice 3: the graph
+
+Status: **planned** (2026-11-30). This is the third slice of [architecture.md](../architecture.md), after
+[slice 2](slice-2-objects-and-queries.md): what is built, the decisions taken for it, the order to build it in, and how
+each step is shown to be done.
+
+Slice 2 left entities with typed references, each with a reverse index, hierarchies, and queries as a plan IR with
+joins. This slice makes them a graph (architecture.md §4, milestone M4): **edge entities** with a source and a target,
+**graphs** declared at compile time over node and edge types, and **traversals** in the plan IR: chained hops along a
+reference or an edge type, and variable-length reach. Still one node, no network.
+
+It needs no protocol change. A traversal only reads, through the transaction's read path, and every edge is made of
+references, whose integrity and delete rules slice 2 built and proved. So there is no proof step before the code; the
+fuzzer's naive evaluator is the specification of traversal.
+
+---
+
+## 1. Done when
+
+All of these are green, checked by tests, not by eye:
+
+1. **The bar.** `mvn verify` on `develop` passes, including the architecture guards with this slice's new rules
+   (§9), each shown red on a planted violation.
+2. **Native.** `mvn -Pnative verify` builds `knowledge-acceptance` with **empty** reachability config. Its workload
+   declares a graph over entities and edge entities, co-located and not, and runs traversals (hops and reach, in each
+   direction) as a native binary, through a kill and a restart.
+3. **Traversal results.** The query fuzzer (slice 2 §8.4) grows random graphs (several node and edge types, references
+   and edge entities, co-located and not, self-loops, cycles) and random traversals, and every result equals a naive
+   evaluator's at the same snapshot, whatever adjacency path the planner chose, each forced in turn.
+4. **Reach is bounded.** A reach visits each node at most once per start and each edge at most once per direction per
+   start, shown by counting reads on a graph built to tempt a naive traversal into exponential work (a ladder of
+   diamonds), and fails with `QueryTooLarge` past `query.maxRows` nodes rather than run away.
+5. **Edges keep the graph whole.** Deleting a node follows each edge reference's rule, and no snapshot ever holds an
+   edge to a missing node: slice 2's integrity suite (§8.3), run over edge entities with each rule and with
+   co-located edges.
+6. **Declarations.** Each refusal of §7.2 is a compile error with a clear message; registering a changed graph
+   behaves as §7.3 says, tested change by change.
+
+---
+
+## 2. Scope
+
+**In:**
+
+- `@Edge` record types: entities (an ID, properties, extensions, indexes, checks of their own) whose type names one
+  reference `@Source` and one `@Target`. An edge entity is also a node.
+- Co-located edges (architecture.md §4.3): an edge type whose `@Source` is also its `@Parent`, so a node's out-edges
+  of that type are one range scan.
+- `@Graph` declarations on an interface: the node types, the edge types, and the references that are edges.
+  Compiled by the processor into a graph metamodel, listed in the package schema, registered, and stored in the
+  catalog so the analyser resolves traversals against the graph at the query's snapshot.
+- Traversal in the plan IR: `Expand` (one hop along one or more edge labels, out, in or both, binding the edge and the
+  far node) and `Reach` (breadth first over a set of edge labels within a depth range, each node once at its shortest
+  depth, binding it and its depth); `Distinct`.
+- The planner's adjacency paths, `EXPLAIN` and audit records for them; the executor's hop and breadth-first operators.
+- The typed API: graph metamodels (`Org_.authored`), and `Query.hop`, `reach` and `distinct`.
+
+**Out, and where it goes:**
+
+| Not in slice 3 | Where |
+|---|---|
+| Shortest paths, path enumeration (simple paths, trails), weighted traversal | A later slice; reach returns nodes and depths, not paths (§4) |
+| Pattern matching (several path patterns sharing variables, SQL/PGQ `GRAPH_TABLE`) | A later slice, over this slice's operators |
+| Traversals mixing node types at one step (§4) | When the IR has union shapes |
+| Row-level security per hop (architecture.md §4.4) | M6; this slice leaves the hook in the operators |
+| Cross-shard traversal, hub copies (§11.2) | M9 |
+| Traversal steered by meaning (§5.4) | The vector slice (M5) |
+| Typed tuple results (slice 2 §13) | Still later; typed traversals give the far nodes (§7.7) |
+| Graph-level statistics (degrees) for the planner | Later; adjacency costs are the indexes' `cost()` |
+| Slice R (the shard on `vexelray-runtime` daemons) | Its own slice, when the runtime's R5 is closed |
+
+---
+
+## 3. Rules that hold for the whole slice
+
+Slices 1 and 2's rules hold unchanged: libraries own no threads, no reflection or runtime discovery, the outside is
+behind interfaces, every file format is versioned and checksummed, the processor is the only place types are
+inspected, queries are data, the engine re-analyses every query. In addition:
+
+- **A graph holds no data.** Every edge is a row of its own type's table or a reference column; a graph declaration
+  only names them. So declaring, changing or dropping a graph never touches rows, and needs no build.
+- **Adjacency is indexes the engine already keeps.** Every reference has a reverse index (slice 2 §4), so a
+  reference's in-edges and an edge entity's out- and in-edges already have one; a co-located edge's out-edges are a
+  range under its source. This slice adds no index kind.
+- **Traversal work is bounded by the graph, never by the number of paths.** Every operator visits each node and edge
+  a bounded number of times per input row.
+
+---
+
+## 4. Decisions taken for this slice
+
+The author decided the first three (2026-11-30); the rest are provisional defaults, cheap to revisit, recorded in
+architecture.md §17.
+
+| Question | Decision for slice 3 |
+|---|---|
+| How a graph is declared | **Decided: `@Graph` on an interface**, naming its node types, edge types and the references that are edges: `@Graph(nodes = {Person.class, Report.class}, edges = {Authored.class}, references = {"Person.team"}) interface Org {}`. The processor checks it and generates `Org_`, which the package schema lists. |
+| How much traversal | **Decided: chained hops and bounded reach.** Shortest paths and pattern matching are later. |
+| What a reach returns | **Decided: each node once, at its shortest depth**, breadth first from each start, with that depth. Paths are not enumerated, so the work is bounded by the graph. |
+| An edge entity's identity | **An `@Edge` type is an entity**: its own `@Id`, properties, extensions, indexes and checks. `@Source` and `@Target` are references, `NOT NULL`, each with its own delete rule, `RESTRICT` unless `@OnDelete` says otherwise (architecture.md §4.2). |
+| Edge labels | **An edge entity's label is its type's table name; a reference's is `<table>.<column>`.** A graph may give either a shorter alias. |
+| Mixed node types in a traversal | **One node type per step:** the labels of an `Expand` must lead to one node type in the chosen direction, and a `Reach`'s labels must each lead from its node type back to the same type. A step that would reach several types is refused; union shapes are later. |
+| `both` and self-loops | **`both` is out-edges then in-edges, and an edge that is both (a self-loop) counts once.** |
+| Reach bounds | **`max` is required and at most 64; `min` is at least 0** (0 includes the start). A reach holds at most `query.maxRows` visited nodes per start, and fails with `QueryTooLarge` past it. |
+| Graph changes | **Any change to a graph registers**, since a graph holds no data: node and edge types added or removed, aliases renamed. Dropping a table a graph names is refused until the graph no longer names it. |
+| Distinct | **`Distinct(input, keys)` keeps the first row of each distinct key tuple**, in input order; keys compare as `=` does, nulls equal. Typed traversals use it to give each far node once. |
+
+---
+
+## 5. Modules
+
+No new modules. What changes:
+
+| Module | Changes |
+|---|---|
+| `knowledge-api` | `@Edge`, `@Source`, `@Target`, `@Graph`; `EdgeDef` in `TableDef`; `GraphDef`; `GraphType` and `EdgeLabel<A, B>` for generated code; `Schema.graphs()`; `Rel.Expand`, `Rel.Reach`, `Rel.Distinct`, `Rel.Direction`; `Query.hop`, `reach`, `distinct`; `Ddl.createGraph`, `dropGraph` |
+| `knowledge-processor` | `@Edge` and `@Graph`: checks, edge definitions, graph metamodels, schemas listing graphs |
+| `knowledge-expr` | The new nodes in the IR's text and binary forms |
+| `knowledge-txn` | `$graph` rows in the catalog; `$table` format 6 (an edge's source and target); registration of graphs; a read of a reverse-index range and of a subtree by table, for adjacency, on `QueryReads` |
+| `knowledge-query` | Analysis of traversals against the graph at the snapshot; adjacency paths; `EXPLAIN` |
+| `knowledge-exec` | The hop, reach and distinct operators |
+
+---
+
+## 6. The API (indicative)
+
+```java
+@Entity record Person(@Id Ref<Person> id, String name, @OnDelete(SET_NULL) @Nullable Ref<Team> team) {}
+@Entity record Team(@Id Ref<Team> id, String name) {}
+@Entity record Report(@Id Ref<Report> id, String title) {}
+
+@Edge record Authored(@Id Ref<Authored> id,
+                      @Source @Parent @OnDelete(CASCADE) Ref<Person> author,    // co-located with its author
+                      @Target @OnDelete(CASCADE) Ref<Report> report,
+                      Instant at) {}
+
+@Edge record Knows(@Id Ref<Knows> id, @Source @OnDelete(CASCADE) Ref<Person> from,
+                   @Target @OnDelete(CASCADE) Ref<Person> to, int since) {}
+
+@Graph(nodes = {Person.class, Team.class, Report.class},
+       edges = {Authored.class, Knows.class},
+       references = {"Person.team"})
+interface Org {}
+
+engine.register(OrgSchema.INSTANCE);       // the package's types and its graph
+
+try (Txn t = engine.begin(TxnOptions.snapshot())) {
+    // Ada's reports: one hop out along authored (a range under Ada).
+    Result<Report> reports = t.query(Query.from(Person_.TYPE).where(Person_.name.eq("Ada"))
+            .hop(Org_.authored).distinct());
+
+    // Everyone within three hops of Ada along knows, either way, nearest first.
+    Result<Person> near = t.query(Query.from(Person_.TYPE).where(Person_.name.eq("Ada"))
+            .reach(Org_.knows, Direction.BOTH, 1, 3).distinct());
+
+    // As IR: the edge and its properties, and the reach's depth.
+    QueryResult r = t.query(IrText.parseRel("""
+            (reach (filter (scan person p) (= p.name "Ada")) p org (knows) both 1 3 q d)"""));
+    Plan plan = t.explain(...);            // names each label's adjacency path
+}
+```
+
+- The untyped API gains `Ddl.createGraph(GraphDef)` and `Ddl.dropGraph(name)`.
+- `Rel.Expand(input, source, graph, labels, direction, edgeAs, nodeAs, kind)`: `edgeAs` binds an edge entity's row,
+  or is absent for references; `kind` is inner or left, as for `Follow`.
+- `Rel.Reach(input, source, graph, labels, direction, min, max, nodeAs, depthAs)`: `depthAs` binds a one-column
+  source holding the depth (`int4`).
+
+---
+
+## 7. Design, by component
+
+### 7.1 Edge entities (`knowledge-api`, `knowledge-processor`, `knowledge-txn`)
+
+- `@Edge` replaces `@Entity` on an edge type and implies it: the same table, codec and metamodel, plus an `EdgeDef`
+  in its `TableDef` naming the source and target columns. `$table` format 6 stores it.
+- `@Source` and `@Target` are `Ref` components, `NOT NULL`, each a reference with its own reverse index and delete
+  rule. A `@Source` that is also `@Parent` co-locates the edge (§4.3): its key begins with its source's.
+- An edge's target may be another edge entity ("Bob disputes *Ada authored report 7*"), since an edge entity is a
+  node.
+
+### 7.2 Graph declarations (`knowledge-processor`)
+
+For each `@Graph` interface the processor checks and generates `<Interface>_`: the graph's `GraphType` (its
+`GraphDef`: name, node tables, edge labels with kind, table, source and target columns, and aliases) and an
+`EdgeLabel<A, B>` field per label, typed by its source and target node types. The package schema lists it.
+
+It refuses, at compile time: a node type that is not an entity; an edge type that is not an `@Edge`; a reference
+named that does not exist or is not a `Ref`; an edge or reference whose source or target type is not one of the
+graph's nodes; two labels or aliases with one name; an `@Edge` without exactly one `@Source` and one `@Target`, or with
+either `@Nullable`.
+
+### 7.3 Graphs in the catalog (`knowledge-txn`)
+
+A graph is a row of `$graph`, keyed by name, holding its `GraphDef` (format 1). `engine.register(schema)` writes the
+schema's graphs in its schema commit; `Ddl.createGraph` and `dropGraph` write one. The analyser reads the graph at the
+query's snapshot, like a table. Any change to a graph registers (§4). A table a graph names cannot be dropped, and a
+graph naming a table that does not exist, or a column that is not a reference, is refused.
+
+### 7.4 Traversal in the IR (`knowledge-api`, `knowledge-expr`)
+
+`Expand`, `Reach` and `Distinct` join the relational nodes, with explicit, permanent tags in the binary form and
+their S-expression text forms. Round trips and refusals as for slice 2's nodes (§8.1).
+
+### 7.5 Analysis and adjacency paths (`knowledge-query`)
+
+- A traversal names a graph and labels; the analyser resolves them against the graph at the snapshot, checks the
+  source is an entity of a type the labels start from (in the direction asked), and that every label leads to one
+  node type (§4). The edge binding is the edge table's shape; the far node's is its table's.
+- Each label in each direction gets an adjacency path:
+
+| Edge | Out (source to target) | In (target to source) |
+|---|---|---|
+| A reference `T.col` | Read `col` from the row; look the target up by ID | `T`'s reverse index on `col`, a range for the node's ID |
+| An edge entity, co-located | A range under the source in the edge's table | The reverse index on the target column |
+| An edge entity, not co-located | The reverse index on the source column | The reverse index on the target column |
+
+  An edge entity's far node is then looked up by ID (through the ID index if hierarchical). `EXPLAIN` names each
+  path; the fuzzer forces each alternative where there is one (a co-located edge's out-edges can also be read by the
+  source column's reverse index).
+- A filter over a traversal pushes its conjuncts on the input's sources into the input, as for joins.
+
+### 7.6 Execution (`knowledge-exec`)
+
+- **Hop:** per input row, per label, the adjacency path's rows, the far node looked up once per ID per query; a left
+  hop binds nulls when there is no edge.
+- **Reach:** per input row, breadth first: a frontier, a visited set, depth by depth to `max`, emitting each node first
+  reached at a depth in `[min, max]`, in breadth-first order (labels in declared order, edges in adjacency order).
+  Each node is expanded at most once and each adjacency range read at most once per start. The visited set is bounded
+  by `query.maxRows`.
+- **Distinct:** keys hashed as join keys are (slice 2 T9), first occurrence kept.
+- Audit records count each operator's rows and the adjacency reads.
+
+### 7.7 The typed API (`knowledge-api`, `knowledge-processor`)
+
+`Org_.authored` is an `EdgeLabel<Person, Report>`. `Query<A>.hop(EdgeLabel<A, B>)` (out), `hop(label, direction)`,
+and `reach(EdgeLabel<A, A>, direction, min, max)` give a `Query<B>` (or `Query<A>`) over the far nodes; later `where`,
+`orderBy` and `fetch` apply to them. `distinct()` keeps each far node once. Results stay `Result<T>` of the far node
+type; the edge's properties and the depth are in the IR form until typed tuples exist.
+
+---
+
+## 8. Tests
+
+### 8.1 Deterministic unit tests
+
+- The processor (`javax.tools`): each refusal of §7.2 as a compile error; a graph metamodel compiles and is typed.
+- The IR: round trips of the new nodes in both forms, and the analyser's refusals (an unknown graph or label, a label
+  that does not start from the source's type, a mixed-type step, a reach without `max` or beyond 64).
+- The planner: golden `EXPLAIN` for each row of §7.5's table, in each direction.
+- Registration: graphs added, changed and dropped; a table a graph names refused for dropping.
+- Edges: deleting a node with each rule on edge references, co-located and not; an edge whose target is an edge.
+
+### 8.2 The bounded-reach test
+
+A ladder of n diamonds (2^n paths from bottom to top) and a dense clique: a reach to the top reads each adjacency
+range once per start (counted through the audit record's reads), and a reach past `query.maxRows` nodes fails with
+`QueryTooLarge`.
+
+### 8.3 Integrity with edges
+
+Slice 2's `IntegrityTest` run over edge entities: writers add and remove edges and delete nodes under each rule,
+co-located and not, while a checker finds no edge to a missing node in any snapshot. Slice 2's crash suite gains edge
+entities.
+
+### 8.4 The query fuzzer, with graphs
+
+Random graphs over two or three node types (some with a hierarchy), with reference edges and edge entities, co-located
+and not, self-loops and cycles; random `Expand` chains (inner and left, each direction, edge bound or not), `Reach`
+(depth ranges, each direction, several labels), `Distinct`, and slice 2's operators above them. The naive evaluator
+builds the adjacency by scanning every edge table and reference column, and runs breadth first with a plain list for
+a frontier. Every result must equal it, with each adjacency alternative forced.
+
+### 8.5 Native
+
+The acceptance workload's graph half, built native with empty reachability config, through slice 1's kill test.
+
+---
+
+## 9. Architecture guards (`knowledge-architecture`)
+
+Slices 1 and 2's guards hold. New:
+
+8. Generated graph metamodels obey guard 6 (only `knowledge-api`, the JDK and their own package): guard 6's scan
+   extended to them, shown red on a planted metamodel naming the engine.
+
+---
+
+## 10. Work order
+
+Each step ends with `mvn verify` green and a commit on `develop`.
+
+| Step | Deliverable | Done when |
+|---|---|---|
+| **G1 Edge entities** | `@Edge`, `@Source`, `@Target`; `EdgeDef`, `$table` format 6; processor checks | Processor tests; edges deleted under each rule, co-located and not |
+| **G2 Graphs** | `@Graph`, `GraphDef`, graph metamodels, `$graph`, registration and DDL | Processor tests; registration tests |
+| **G3 IR** | `Expand`, `Reach`, `Distinct` in `-api` and both forms in `-expr` | IR round trips and refusals |
+| **G4 Hops** | Analysis, adjacency paths, the hop and distinct operators, `EXPLAIN` | Golden plans; the fuzzer on hops |
+| **G5 Reach** | The breadth-first operator, its bounds | §8.2; the fuzzer on reach |
+| **G6 Typed traversal** | `EdgeLabel`, `Query.hop`, `reach`, `distinct` | Typed traversal tests |
+| **G7 Hardening** | §8.3, the fuzzer in full, the workload's graph half native, guard 8 | §1 in full |
+
+G1 to G3 are independent of each other except that G2's labels name G1's edges. G4 needs G2 and G3; G5 needs G4; G6
+needs G4 and G5; G7 needs all.
+
+---
+
+## 11. Risks
+
+- **Mixed node types.** Many real graphs are heterogeneous, and refusing a step that reaches several types will be
+  felt early. The way out is union shapes in the IR (a source whose rows are of one of several tables); this slice
+  keeps one type per step so the analyser and the fuzzer stay simple.
+- **Reach over high-degree nodes.** A hub with millions of in-edges makes one step read them all. The bound on
+  visited nodes stops a run-away, but not a slow query; degree statistics and sampling are later.
+- **Co-location and the ID index.** A co-located edge found by its own ID goes through the ID index, and changing its
+  source is a re-parent. Edges are usually created and deleted, not moved, so this is the right default for
+  co-located types, but it is why co-location is opt-in.
+
+---
+
+## 12. After this slice
+
+The vector slice (M5) can steer traversals by meaning (architecture.md §5.4) using this slice's operators; slice R can
+come before or after it, once the runtime's R5 is closed. Shortest paths and pattern matching build on reach and hop.
+
+---
+
+## 13. Left for later
+
+Filled in while building the slice.

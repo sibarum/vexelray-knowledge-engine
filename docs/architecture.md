@@ -887,6 +887,7 @@ with its own plan in `docs/plans/`:
 | **1** | M0–M2: the single-node core, as libraries | [slice-1-single-node-core.md](plans/slice-1-single-node-core.md) |
 | **R** | The shard hosted by `vexelray-runtime` daemons (the runtime's R6), as soon as the runtime reaches R3 to R5 | To write when the runtime is ready |
 | **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md) |
+| **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -1041,6 +1042,13 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     whatever needs one order across units merges the per-unit orders by closed timestamps; leading stamps stay out
     of the HLC (§11.1.1, §6.2). Giving each shard one lead instead would keep the whole log in order but tie
     visibility to placement.
+22. **Graph declarations and traversal (§4).** *Decided (2026-11-30, slice 3):* a graph is declared by `@Graph` on an
+    interface naming its node types, edge types and the references that are edges; traversal is chained hops and
+    bounded variable-length reach, and a reach returns each node once, at its shortest depth, breadth first from each
+    start. *Open:* shortest paths, path enumeration and pattern matching (SQL/PGQ `GRAPH_TABLE`).
+23. **Mixed node types in one traversal step.** A step whose labels reach several node types needs a source whose rows
+    are of one of several tables (a union shape). *Provisional (slice 3): one node type per step; a mixed step is
+    refused.*
 
 ---
 
