@@ -1,6 +1,6 @@
 # Slice 3: the graph
 
-Status: **in progress**: G1 to G4 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
+Status: **in progress**: G1 to G5 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
 [slice 2](slice-2-objects-and-queries.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -304,6 +304,26 @@ As built in G4 (§7.5, §7.6):
   not, two references, self-loops and cycles; chains of one or two hops. Planting a self-loop counted twice, or in-legs
   reading the wrong end, fails it.
 
+As built in G5:
+
+- **A reach is a hop's legs, read breadth first.** The analysis is shared with `Expand`; a reach additionally needs
+  every label to lead from the source's type back to it. A node is visited when first reached, so each node is expanded
+  at most once per start and each leg's adjacency read at most once per node; nodes at depth `max` are reached but not
+  expanded. The start is visited from the outset, so a cycle never re-emits it. A null start (after a left hop) reaches
+  nothing. The depth binding is a one-column source, `depth`, `int4`.
+- **`query.maxRows` is a shard setting** (`ShardSettings.maxRows`, default 1,000,000), so tests can lower it; it bounds
+  sorts, hash joins, groupings and distincts as before, and a reach's visited nodes per start.
+- **§8.2 as built** (`ReachTest`): a ladder of 20 diamonds (2^20 paths) and a 25-node clique, over a co-located edge and
+  one that is not, read exactly one adjacency range per node and leg; a reach past `maxRows` nodes fails with
+  `QueryTooLarge`. The two big cases carry a JUnit timeout, so a reach that ran away by paths would fail rather than
+  hang: planting that bug did hang the run before the timeout was added.
+- **A cost to watch:** an adjacency read is a transactional range read, recorded in the read set; the fuzzer measured
+  about 9 µs a read (5 million reads in 44 s when every query reached from every node). The fuzzer's reaches now start
+  from a filtered few. Batching a frontier's reads, or a read-only path that skips the read set for snapshot
+  transactions, is the way to make large reaches cheap; left for later (§13).
+- The fuzzer gains reach steps (each direction, depth ranges from 0, from 1 and to 64, one or more labels back to the
+  same type, the depth bound or not), against a naive breadth-first search over plain lists.
+
 ### 7.7 The typed API (`knowledge-api`, `knowledge-processor`)
 
 `Org_.authored` is an `EdgeLabel<Person, Report>`. `Query<A>.hop(EdgeLabel<A, B>)` (out), `hop(label, direction)`,
@@ -401,3 +421,7 @@ come before or after it, once the runtime's R5 is closed. Shortest paths and pat
 ## 13. Left for later
 
 Filled in while building the slice.
+
+- **Cheaper adjacency reads** (G5): each is a transactional range read recorded in the read set, about 9 µs. A reach
+  from many starts multiplies them. Reading a frontier's adjacency in one batch, or skipping read-set recording for
+  snapshot reads, would cut the cost.

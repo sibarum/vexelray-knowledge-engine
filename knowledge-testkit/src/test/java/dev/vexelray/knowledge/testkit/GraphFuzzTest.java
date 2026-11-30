@@ -38,9 +38,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Slice 3 plan §8.4, for hops (G4): a random graph over two node types, one of them hierarchical, with edge tables
+ * Slice 3 plan §8.4, for hops (G4) and reach (G5): a random graph over two node types, one of them hierarchical, with edge tables
  * co-located and not, references, self-loops and cycles; random chains of hops (each direction, inner and left, the
- * edge bound or not, several labels at a step), filters over them and distinct far nodes. Each query runs through the
+ * edge bound or not, several labels at a step), a reach after them (each direction, depth ranges from 0 and up to
+ * the deepest, several labels, the depth bound or not), filters over them and distinct far nodes. The naive reach is
+ * breadth first with plain lists. Each query runs through the
  * planner with every adjacency path (and access path) it could choose forced in turn, and through a naive evaluator
  * that builds the adjacency by scanning every edge table and reference column; every result must equal the naive one,
  * as a multiset.
@@ -84,6 +86,9 @@ final class GraphFuzzTest {
 
     static final String[] NAMES = {"", "a", "ab", "b", "é"};
 
+    /** The pseudo-table of a reach's depth binding: one int4 column, no ID. */
+    static final String DEPTH = "$depth";
+
     /** Each table's columns with their types. */
     static final Map<String, Map<String, ColumnType>> TABLES = new LinkedHashMap<>();
 
@@ -93,6 +98,7 @@ final class GraphFuzzTest {
             d.columns().forEach(c -> cols.put(c.name(), c.type()));
             TABLES.put(d.name(), cols);
         }
+        TABLES.put(DEPTH, Map.of("depth", ColumnType.INT4));
     }
 
     final List<ShardEngine> open = new ArrayList<>();
@@ -151,7 +157,9 @@ final class GraphFuzzTest {
     static Expr predicate(List<Source> sources, Random r, List<Id> ids, int depth) {
         Source s = sources.get(r.nextInt(sources.size()));
         List<String> names = new ArrayList<>(TABLES.get(s.table()).keySet());
-        names.add("id");
+        if (!s.table().equals(DEPTH)) {
+            names.add("id");
+        }
         String column = names.get(r.nextInt(names.size()));
         ColumnType type = column.equals("id") ? ColumnType.ID : TABLES.get(s.table()).get(column);
         Expr col = new Expr.Col(s.as(), column);
@@ -188,16 +196,21 @@ final class GraphFuzzTest {
         List<Source> sources = new ArrayList<>();
         String start = r.nextBoolean() ? "node" : "doc";
         sources.add(new Source("s0", start));
+        boolean reach = r.nextInt(3) == 0;
         Rel rel = new Rel.Scan(start, "s0");
         if (r.nextBoolean()) {
             rel = new Rel.Filter(rel, predicate(sources, r, ids, 1));
+        } else if (reach) {
+            // A reach from every node costs an adjacency read per node reached per start: start from a few.
+            rel = new Rel.Filter(rel, new Expr.Cmp(Expr.CmpOp.EQ, new Expr.Col("s0", "n"),
+                    new Expr.Lit(ColumnType.INT4, r.nextInt(5) - 1)));
         }
         String at = start;
         for (int step = 1; step <= 1 + r.nextInt(2); step++) {
             Rel.Direction d = Rel.Direction.values()[r.nextInt(3)];
             Map<String, List<String>> gs = groups(at, d);
-            List<String> reach = new ArrayList<>(gs.keySet());
-            String far = reach.get(r.nextInt(reach.size()));
+            List<String> types = new ArrayList<>(gs.keySet());
+            String far = types.get(r.nextInt(types.size()));
             List<String> labels = new ArrayList<>(gs.get(far));
             java.util.Collections.shuffle(labels, r);
             labels = labels.subList(0, 1 + r.nextInt(labels.size()));
@@ -211,6 +224,25 @@ final class GraphFuzzTest {
             }
             sources.add(new Source(nodeAs, far));
             at = far;
+        }
+        if (reach && groups(at, Rel.Direction.BOTH).containsKey(at)) {     // a reach, back to its own type
+            Rel.Direction d;
+            List<String> back;
+            do {
+                d = Rel.Direction.values()[r.nextInt(3)];
+                back = groups(at, d).get(at);
+            } while (back == null);
+            List<String> labels = new ArrayList<>(back);
+            java.util.Collections.shuffle(labels, r);
+            labels = labels.subList(0, 1 + r.nextInt(labels.size()));
+            int min = r.nextInt(3);
+            int max = r.nextInt(4) == 0 ? Rel.MAX_REACH : min + r.nextInt(4);
+            String depthAs = r.nextBoolean() ? "d9" : null;
+            rel = new Rel.Reach(rel, sources.getLast().as(), "g", labels, d, min, max, "s9", depthAs);
+            if (depthAs != null) {
+                sources.add(new Source(depthAs, DEPTH));
+            }
+            sources.add(new Source("s9", at));
         }
         if (r.nextBoolean()) {
             rel = new Rel.Filter(rel, predicate(sources, r, ids, 2));
@@ -236,7 +268,8 @@ final class GraphFuzzTest {
         Map<String, List<NRow>> rows = new LinkedHashMap<>();
         Map<Id, NRow> byId = new HashMap<>();
         Map<Id, String> tableOf = new HashMap<>();
-        for (String table : TABLES.keySet()) {
+        for (TableDef def : DEFS) {
+            String table = def.name();
             List<String> names = new ArrayList<>(TABLES.get(table).keySet());
             List<NRow> out = new ArrayList<>();
             try (RowCursor c = t.scan(table)) {
@@ -274,6 +307,7 @@ final class GraphFuzzTest {
                         in.entity());
             }
             case Rel.Expand x -> expand(naive(x.input(), w), x, w);
+            case Rel.Reach x -> reach(naive(x.input(), w), x, w);
             case Rel.Distinct(Rel input, List<Expr> keys) -> {
                 NRel in = naive(input, w);
                 List<Compiled> ks = keys.stream().map(k -> Compiler.compile(k, QueryFuzzTest.scope(in))).toList();
@@ -331,30 +365,7 @@ final class GraphFuzzTest {
         String edgeTable = x.edgeAs() == null ? null : label(x.labels().getFirst()).table();
         for (Map<String, NRow> m : in.rows()) {
             NRow b = m.get(x.source());
-            List<NRow[]> hops = new ArrayList<>();                     // {edge or null, far node}
-            if (b != null) {
-                String table = w.tableOf().get(b.id());
-                for (String name : x.labels()) {
-                    L l = label(name);
-                    boolean goesOut = x.direction() != Rel.Direction.IN && l.from().equals(table);
-                    boolean goesIn = x.direction() != Rel.Direction.OUT && l.to().equals(table);
-                    for (NRow e : w.rows().get(l.table())) {
-                        Id from = l.reference() ? e.id() : (Id) e.get(l.fromColumn());
-                        Id to = (Id) e.get(l.toColumn());
-                        if (to == null) {
-                            continue;
-                        }
-                        boolean outHere = goesOut && from.equals(b.id());
-                        boolean inHere = goesIn && to.equals(b.id());
-                        if (outHere) {
-                            hops.add(new NRow[] {l.reference() ? null : e, w.byId().get(to)});
-                        }
-                        if (inHere && !outHere) {                   // a self-loop going both ways: once
-                            hops.add(new NRow[] {l.reference() ? null : e, w.byId().get(from)});
-                        }
-                    }
-                }
-            }
+            List<NRow[]> hops = b == null ? List.of() : hops(b, x.labels(), x.direction(), w);
             for (NRow[] h : hops) {
                 Map<String, NRow> r = new LinkedHashMap<>(m);
                 if (x.edgeAs() != null) {
@@ -383,6 +394,86 @@ final class GraphFuzzTest {
         return new NRel(out, scope, entity);
     }
 
+    /**
+     * A reach by brute force: breadth first with a plain list for a frontier and a list of the visited, the edges at
+     * each node found by scanning whole tables, as for a hop.
+     */
+    static NRel reach(NRel in, Rel.Reach x, World w) {
+        List<Map<String, NRow>> out = new ArrayList<>();
+        Map<Id, List<NRow[]>> memo = new HashMap<>();             // each node's edges, scanned for once
+        for (Map<String, NRow> m : in.rows()) {
+            NRow start = m.get(x.source());
+            if (start == null) {
+                continue;
+            }
+            List<Id> visited = new ArrayList<>(List.of(start.id()));
+            List<NRow> frontier = List.of(start);
+            if (x.min() == 0) {
+                out.add(reached(m, x, start, 0));
+            }
+            for (int depth = 1; depth <= x.max() && !frontier.isEmpty(); depth++) {
+                List<NRow> next = new ArrayList<>();
+                for (NRow n : frontier) {
+                    for (NRow[] h : memo.computeIfAbsent(n.id(), id -> hops(n, x.labels(), x.direction(), w))) {
+                        if (!visited.contains(h[1].id())) {
+                            visited.add(h[1].id());
+                            next.add(h[1]);
+                            if (depth >= x.min()) {
+                                out.add(reached(m, x, h[1], depth));
+                            }
+                        }
+                    }
+                }
+                frontier = next;
+            }
+        }
+        Map<String, Map<String, ColumnType>> scope = new LinkedHashMap<>(in.scope());
+        Map<String, Boolean> entity = new LinkedHashMap<>(in.entity());
+        scope.put(x.nodeAs(), in.scope().get(x.source()));
+        entity.put(x.nodeAs(), true);
+        if (x.depthAs() != null) {
+            scope.put(x.depthAs(), TABLES.get(DEPTH));
+            entity.put(x.depthAs(), false);
+        }
+        return new NRel(out, scope, entity);
+    }
+
+    static Map<String, NRow> reached(Map<String, NRow> m, Rel.Reach x, NRow node, int depth) {
+        Map<String, NRow> r = new LinkedHashMap<>(m);
+        r.put(x.nodeAs(), node);
+        if (x.depthAs() != null) {
+            r.put(x.depthAs(), new NRow(null, Map.of("depth", depth)));
+        }
+        return r;
+    }
+
+    /** The edges at node {@code b}, each {edge or null, far node}, found by scanning every label's whole table. */
+    static List<NRow[]> hops(NRow b, List<String> labels, Rel.Direction direction, World w) {
+        List<NRow[]> hops = new ArrayList<>();
+        String table = w.tableOf().get(b.id());
+        for (String name : labels) {
+            L l = label(name);
+            boolean goesOut = direction != Rel.Direction.IN && l.from().equals(table);
+            boolean goesIn = direction != Rel.Direction.OUT && l.to().equals(table);
+            for (NRow e : w.rows().get(l.table())) {
+                Id from = l.reference() ? e.id() : (Id) e.get(l.fromColumn());
+                Id to = (Id) e.get(l.toColumn());
+                if (to == null) {
+                    continue;
+                }
+                boolean outHere = goesOut && from.equals(b.id());
+                boolean inHere = goesIn && to.equals(b.id());
+                if (outHere) {
+                    hops.add(new NRow[] {l.reference() ? null : e, w.byId().get(to)});
+                }
+                if (inHere && !outHere) {                           // a self-loop going both ways: once
+                    hops.add(new NRow[] {l.reference() ? null : e, w.byId().get(from)});
+                }
+            }
+        }
+        return hops;
+    }
+
     /** The node type a hop reaches, from its first label and the source's table (whose columns name it). */
     static String farOf(Rel.Expand x, NRel in) {
         L l = label(x.labels().getFirst());
@@ -394,7 +485,7 @@ final class GraphFuzzTest {
     // ---- the test ----
 
     @Test
-    void everyHopPlanAgreesWithTheNaiveEvaluator() throws IOException {
+    void everyTraversalPlanAgreesWithTheNaiveEvaluator() throws IOException {
         int queries = Integer.getInteger("knowledge.graph.fuzz", 1_500);
         driver = new LocalDriver();
         ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
@@ -458,7 +549,7 @@ final class GraphFuzzTest {
                     got = QueryFuzzTest.flat(result);
                 }
                 for (String what : List.of("by subtree", "by index", "by column", " out by", " in by", " left",
-                        "distinct", "link", "mate", "wrote", "cite", "up ", "doc.owner")) {
+                        "distinct", "reach", "depth 0..", "depth 1..", "link", "mate", "wrote", "cite", "up ", "doc.owner")) {
                     if (plan.contains(what)) {
                         seen.merge(what.strip(), 1, Integer::sum);
                     }
@@ -471,7 +562,8 @@ final class GraphFuzzTest {
             }
         }
         assertTrue(forced > queries * 6 / 5, "too few forced plans: " + forced);
-        for (String what : List.of("by subtree", "by index", "by column", "out by", "in by", "left", "distinct", "link",
+        for (String what : List.of("by subtree", "by index", "by column", "out by", "in by", "left", "distinct", "reach",
+                "depth 0..", "depth 1..", "link",
                 "mate", "wrote", "cite", "up", "doc.owner", "both", "edge bound")) {
             assertTrue(seen.getOrDefault(what, 0) > queries / 40, "too few plans with " + what + ": " + seen);
         }

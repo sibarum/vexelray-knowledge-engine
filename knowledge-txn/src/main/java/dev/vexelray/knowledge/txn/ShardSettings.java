@@ -16,40 +16,49 @@ import dev.vexelray.knowledge.time.PhysicalClock;
  * @param waitMillis      how long a read waits for the applied watermark, a commit for its outcome, an allocation
  *                        for the ID generator's reservation
  * @param audit           where each query's audit record goes (slice 2 plan §4), or {@code null}
+ * @param maxRows         {@code query.maxRows} (slice 2 plan §4): the most rows a query holds in memory at once, in
+ *                        a sort, a hash join's build side, a grouping, a distinct or a reach's visited nodes;
+ *                        1,000,000
  */
 public record ShardSettings(PhysicalClock clock, StoreConfig store, SequencerConfig sequencer, long maxOffsetMicros,
-                            long retentionMicros, int generatorId, long waitMillis, AuditSink audit) {
+                            long retentionMicros, int generatorId, long waitMillis, AuditSink audit, long maxRows) {
 
     /** The slice 1 defaults on the system clock. */
     public static ShardSettings defaults() {
         return new ShardSettings(PhysicalClock.system(), StoreConfig.DEFAULT, SequencerConfig.DEFAULT, 500_000L,
-                300_000_000L, 1, 30_000L, null);
+                300_000_000L, 1, 30_000L, null, 1_000_000L);
     }
 
     public ShardSettings with(PhysicalClock clock) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit);
+                waitMillis, audit, maxRows);
     }
 
     public ShardSettings with(StoreConfig store) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit);
+                waitMillis, audit, maxRows);
     }
 
     /** The same with retention R, in microseconds. */
     public ShardSettings withRetention(long retentionMicros) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit);
+                waitMillis, audit, maxRows);
     }
 
     /** The same with an audit sink. */
     public ShardSettings with(AuditSink audit) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit);
+                waitMillis, audit, maxRows);
+    }
+
+    /** The same with {@code query.maxRows}. */
+    public ShardSettings withMaxRows(long maxRows) {
+        return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
+                waitMillis, audit, maxRows);
     }
 
     public ShardSettings with(SequencerConfig sequencer) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit);
+                waitMillis, audit, maxRows);
     }
 }

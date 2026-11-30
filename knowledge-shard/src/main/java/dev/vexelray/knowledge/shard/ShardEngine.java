@@ -28,9 +28,11 @@ public final class ShardEngine implements Engine {
     private final Shard shard;
     private final Driver driver;
     private final dev.vexelray.knowledge.api.query.AuditSink audit;
+    private final long maxRows;
 
-    private ShardEngine(Shard shard, Driver driver, dev.vexelray.knowledge.api.query.AuditSink audit) {
+    private ShardEngine(Shard shard, Driver driver, dev.vexelray.knowledge.api.query.AuditSink audit, long maxRows) {
         this.audit = audit;
+        this.maxRows = maxRows;
         this.shard = shard;
         this.driver = driver;
     }
@@ -44,7 +46,7 @@ public final class ShardEngine implements Engine {
     public static ShardEngine open(FileIO io, ShardSettings settings, Driver driver) throws IOException {
         Shard shard = Shard.open(io, settings);
         driver.start(shard.steps());
-        return new ShardEngine(shard, driver, settings.audit());
+        return new ShardEngine(shard, driver, settings.audit(), settings.maxRows());
     }
 
     @Override
@@ -67,7 +69,7 @@ public final class ShardEngine implements Engine {
      * for tests that check every path gives the same rows (slice 2 plan §8.4).
      */
     public Txn begin(TxnOptions options, Planner.Chooser chooser) {
-        return new QueryTxn(shard.begin(options), chooser, audit);
+        return new QueryTxn(shard.begin(options), chooser, audit, maxRows);
     }
 
     @Override

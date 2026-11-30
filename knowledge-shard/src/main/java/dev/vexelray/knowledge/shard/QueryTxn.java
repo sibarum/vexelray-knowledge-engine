@@ -42,8 +42,10 @@ final class QueryTxn implements Txn {
     private final Txn txn;
     private final Planner.Chooser chooser;
     private final AuditSink sink;
+    private final long maxRows;
 
-    QueryTxn(Txn txn, Planner.Chooser chooser, AuditSink sink) {
+    QueryTxn(Txn txn, Planner.Chooser chooser, AuditSink sink, long maxRows) {
+        this.maxRows = maxRows;
         this.txn = txn;
         this.chooser = chooser;
         this.sink = sink;
@@ -57,7 +59,7 @@ final class QueryTxn implements Txn {
         long start = System.nanoTime();
         QueryReads reads = Shard.reads(txn);
         Physical plan = Planner.plan(query, reads.schema(), reads::indexes, chooser);
-        Executor.Output out = Executor.run(plan, reads, Executor.MAX_ROWS);
+        Executor.Output out = Executor.run(plan, reads, maxRows);
         AuditRecord audit = new AuditRecord(IrText.print(query), reads.at(), Planner.explain(plan), out.indexes(),
                 out.operators(), out.rows().size(), System.nanoTime() - start, out.adjacencyReads());
         if (sink != null) {

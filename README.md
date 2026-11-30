@@ -7,7 +7,7 @@ built from it change in one atomic commit. Built as a network of portable daemon
 - [docs/architecture.md](docs/architecture.md): the design and the decision record.
 - [docs/plans/slice-1-single-node-core.md](docs/plans/slice-1-single-node-core.md): the first slice, done.
 - [docs/plans/slice-2-objects-and-queries.md](docs/plans/slice-2-objects-and-queries.md): the second slice, done.
-- [docs/plans/slice-3-graph.md](docs/plans/slice-3-graph.md): the third slice, the graph, planned.
+- [docs/plans/slice-3-graph.md](docs/plans/slice-3-graph.md): the third slice, the graph, in progress.
 - [proofs/](proofs/README.md): Lean proofs of the commit protocol and clock bounds, and an executable model of it.
 
 ## Status
@@ -25,6 +25,15 @@ index and check builds; and queries as a plan IR (decided: the IR is the contrac
 paths and run with joins, aggregates, fetch plans, `EXPLAIN` and audit records. A query fuzzer checks every plan
 against a naive evaluator, and the workload with entities runs as a native binary. See the
 [slice plan](docs/plans/slice-2-objects-and-queries.md).
+
+Slice 3, the graph, is in progress: G1 to G5 of seven steps are done. `@Edge` records are entities with a source and
+a target, optionally co-located under their source; `@Graph` interfaces declare graphs over node types, edge types
+and references, compiled into typed metamodels and kept in the catalog. Queries gain `Expand` (one hop along one or
+more labels, out, in or both), `Reach` (breadth first within a depth range, each node once at its shortest depth,
+bounded by `query.maxRows` visited nodes) and `Distinct`, planned with adjacency paths over the indexes the engine
+already keeps and shown in `EXPLAIN`. A graph fuzzer checks every traversal plan against a naive evaluator. Still to
+come: the typed traversal API (G6) and hardening, including the native workload's graph half (G7). See the
+[slice plan](docs/plans/slice-3-graph.md).
 
 ## Build
 

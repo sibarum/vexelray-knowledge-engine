@@ -43,7 +43,7 @@ import java.util.function.Function;
  * after the main result. Each operator counts its rows and time, for the audit record.
  *
  * <p>A hop reads each leg's adjacency path per input row and looks each far node up once per query; a distinct holds
- * at most {@code maxRows} keys. The audit record counts the adjacency reads.
+ * at most {@code maxRows} keys, a reach at most {@code maxRows} visited nodes per start. The audit record counts the adjacency reads.
  *
  * <p>A row is each source's row by name; a source a left join or follow found nothing for is bound to {@code null},
  * and reads as all nulls.
@@ -166,6 +166,7 @@ public final class Executor {
             case Physical.Group g -> group(g);
             case Physical.Expand x -> expand(x);
             case Physical.Distinct x -> distinct(x);
+            case Physical.Reach x -> reach(x);
         };
         return counted(it, stats.get(at));
     }
@@ -184,6 +185,7 @@ public final class Executor {
             case Physical.Group g -> "group as " + g.as();
             case Physical.Expand x -> "expand " + x.source() + " " + x.graph() + " as " + x.nodeAs();
             case Physical.Distinct x -> "distinct";
+            case Physical.Reach x -> "reach " + x.source() + " " + x.graph() + " as " + x.nodeAs();
         };
     }
 
@@ -463,9 +465,46 @@ public final class Executor {
     // ---- traversals ----
 
     /**
+     * One edge at a node: the edge's row ({@code null} for a reference), the far node's ID, and its row when the read
+     * gave it (a referring row), else {@code null}, to be looked up.
+     */
+    private record Adjacent(Map.Entry<Id, Row> edge, Id far, Row farRow) {
+    }
+
+    /**
+     * The edges of one leg at node {@code b}, in adjacency order: one adjacency read. An in-leg that a {@code BOTH}
+     * step also follows out skips the edges whose far end is the node itself, so a self-loop counts once.
+     */
+    private List<Adjacent> adjacent(Physical.Leg l, Bound b) {
+        adjacencyReads++;
+        if (l.path() instanceof Physical.ByColumn(String column)) {
+            return b.get(column) instanceof Id id ? List.of(new Adjacent(null, id, null)) : List.of();
+        }
+        List<Map.Entry<Id, Row>> edges = switch (l.path()) {
+            case Physical.BySubtree s -> reads.under(l.table(), b.id());
+            case Physical.ByReverseIndex(String index) -> {
+                if (!indexes.contains(index)) {
+                    indexes.add(index);
+                }
+                yield reads.scanIndex(l.table(), index, KeyRange.equal(b.id()));
+            }
+            case Physical.ByColumn c -> throw new IllegalStateException();
+        };
+        int farColumn = l.far() == null ? -1 : l.table().def().columnIndex(l.far());
+        List<Adjacent> out = new ArrayList<>(edges.size());
+        for (Map.Entry<Id, Row> e : edges) {
+            Id farId = farColumn < 0 ? e.getKey() : (Id) e.getValue().get(farColumn);
+            if (farId == null || l.skipLoops() && farId.equals(b.id())) {
+                continue;
+            }
+            out.add(new Adjacent(l.reference() ? null : e, farId, farColumn < 0 ? e.getValue() : null));
+        }
+        return out;
+    }
+
+    /**
      * A hop (slice 3 plan §7.6): per input row, each leg's edges at the source node, in leg order. The far node is
-     * looked up once per ID per query; an in-leg that a {@code BOTH} hop also follows out skips the edges whose far end
-     * is the node itself, so a self-loop counts once.
+     * looked up once per ID per query.
      */
     private Iterator<Map<String, Bound>> expand(Physical.Expand x) {
         Shape nodeShape = x.scope().get(x.nodeAs());
@@ -475,35 +514,12 @@ public final class Executor {
             Bound b = r.get(x.source());
             List<Map<String, Bound>> out = new ArrayList<>();
             for (Physical.Leg l : b == null ? List.<Physical.Leg>of() : x.legs()) {
-                adjacencyReads++;
-                if (l.path() instanceof Physical.ByColumn(String column)) {
-                    Row target = b.get(column) instanceof Id id ? lookup(far, l.farTable(), id) : null;
+                for (Adjacent a : adjacent(l, b)) {
+                    Row target = a.farRow() != null ? a.farRow() : lookup(far, l.farTable(), a.far());
                     if (target != null) {
-                        out.add(hop(r, x, null, edgeShape, new Bound((Id) b.get(column), nodeShape, target)));
-                    }
-                    continue;
-                }
-                List<Map.Entry<Id, Row>> edges = switch (l.path()) {
-                    case Physical.BySubtree s -> reads.under(l.table(), b.id());
-                    case Physical.ByReverseIndex(String index) -> {
-                        if (!indexes.contains(index)) {
-                            indexes.add(index);
-                        }
-                        yield reads.scanIndex(l.table(), index, KeyRange.equal(b.id()));
-                    }
-                    case Physical.ByColumn c -> throw new IllegalStateException();
-                };
-                int farColumn = l.far() == null ? -1 : l.table().def().columnIndex(l.far());
-                for (Map.Entry<Id, Row> e : edges) {
-                    Id farId = farColumn < 0 ? e.getKey() : (Id) e.getValue().get(farColumn);
-                    if (farId == null || l.skipLoops() && farId.equals(b.id())) {
-                        continue;
-                    }
-                    Row target = farColumn < 0 ? e.getValue() : lookup(far, l.farTable(), farId);
-                    if (target != null) {
-                        Bound edge = edgeShape == null || l.reference() ? null
-                                : new Bound(e.getKey(), edgeShape, e.getValue());
-                        out.add(hop(r, x, edge, edgeShape, new Bound(farId, nodeShape, target)));
+                        Bound edge = edgeShape == null || a.edge() == null ? null
+                                : new Bound(a.edge().getKey(), edgeShape, a.edge().getValue());
+                        out.add(hop(r, x, edge, edgeShape, new Bound(a.far(), nodeShape, target)));
                     }
                 }
             }
@@ -512,6 +528,69 @@ public final class Executor {
             }
             return out;
         });
+    }
+
+    /**
+     * A reach (slice 3 plan §7.6): per input row, breadth first from the source node: a frontier and a visited set,
+     * depth by depth to {@code max}. A node is visited when first reached, so it is expanded at most once and each
+     * leg's adjacency read at most once per start; it is emitted if its depth is in {@code [min, max]}, in
+     * breadth-first order. The visited set holds at most {@code maxRows} nodes per start, {@link QueryTooLarge} past
+     * it. A start that is null (after a left hop) reaches nothing.
+     */
+    private Iterator<Map<String, Bound>> reach(Physical.Reach x) {
+        Shape nodeShape = x.scope().get(x.nodeAs());
+        Shape depthShape = x.depthAs() == null ? null : x.scope().get(x.depthAs());
+        Map<Id, Row> far = new HashMap<>();
+        return flatMap(open(x.input()), r -> {
+            Bound start = r.get(x.source());
+            List<Map<String, Bound>> out = new ArrayList<>();
+            if (start == null) {
+                return out;
+            }
+            java.util.Set<Id> visited = new java.util.HashSet<>();
+            visited.add(start.id());
+            if (x.min() == 0) {
+                out.add(reached(r, x, new Bound(start.id(), nodeShape, start.row()), 0, depthShape));
+            }
+            List<Bound> frontier = List.of(start);
+            for (int depth = 1; depth <= x.max() && !frontier.isEmpty(); depth++) {
+                List<Bound> next = new ArrayList<>();
+                for (Bound n : frontier) {
+                    for (Physical.Leg l : x.legs()) {
+                        for (Adjacent a : adjacent(l, n)) {
+                            if (visited.contains(a.far())) {
+                                continue;
+                            }
+                            Row row = a.farRow() != null ? a.farRow() : lookup(far, l.farTable(), a.far());
+                            if (row == null) {
+                                continue;
+                            }
+                            visited.add(a.far());
+                            if (visited.size() > maxRows) {
+                                throw new QueryTooLarge("a reach visits more than " + maxRows + " nodes from one start");
+                            }
+                            Bound reachedNode = new Bound(a.far(), nodeShape, row);
+                            next.add(reachedNode);
+                            if (depth >= x.min()) {
+                                out.add(reached(r, x, reachedNode, depth, depthShape));
+                            }
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            return out;
+        });
+    }
+
+    private static Map<String, Bound> reached(Map<String, Bound> r, Physical.Reach x, Bound node, int depth,
+                                              Shape depthShape) {
+        Map<String, Bound> m = new LinkedHashMap<>(r);
+        m.put(x.nodeAs(), node);
+        if (depthShape != null) {
+            m.put(x.depthAs(), new Bound(null, depthShape, Row.of(depth)));
+        }
+        return m;
     }
 
     private static Map<String, Bound> hop(Map<String, Bound> r, Physical.Expand x, Bound edge, Shape edgeShape,
@@ -747,6 +826,7 @@ public final class Executor {
             case Physical.Group g -> fetch(g.input(), rows, fetched, tables);
             case Physical.Expand x -> fetch(x.input(), rows, fetched, tables);
             case Physical.Distinct x -> fetch(x.input(), rows, fetched, tables);
+            case Physical.Reach x -> fetch(x.input(), rows, fetched, tables);
             case Physical.Access a -> {
             }
         }

@@ -278,6 +278,27 @@ final class PlannerTest {
     }
 
     @Test
+    void aReachReadsItsLegsAtEachNode() {
+        assertEquals("""
+                        reach p org knows out by index knows__from, knows in by index knows__to depth 1..3 as q d  [cost 40]
+                          access person as p by index person_name = ("ada") where (= p.name "ada")  [cost 10]""",
+                explain("(reach (filter (scan person p) (= p.name \"ada\")) p org (knows) both 1 3 q d)"),
+                "the plan's text example");
+        assertEquals("""
+                        filter (> d.depth 1)
+                          reach p org knows out by index knows__from, follows out by index follows__a depth 0..64 as q d  [cost 40]
+                            access person as p by index person_name = ("ada") where (= p.name "ada")  [cost 10]""",
+                explain("(filter (reach (scan person p) p org (knows follows) out 0 64 q d) "
+                        + "(and (= p.name \"ada\") (> d.depth 1)))"), "the start's conjunct pushed below the reach");
+        Physical.Reach r = (Physical.Reach) plan("(reach (scan person p) p org (knows) in 0 2 q d)");
+        assertEquals(List.of("p", "q", "d"), List.copyOf(r.scope().keySet()));
+        assertEquals(List.of(ColumnType.INT4), r.scope().get("d").types());
+        assertEquals("person", r.scope().get("q").table().def().name());
+        Physical.Reach noDepth = (Physical.Reach) plan("(reach (scan person p) p org (knows) out 1 1 q -)");
+        assertEquals(List.of("p", "q"), List.copyOf(noDepth.scope().keySet()));
+    }
+
+    @Test
     void theAnalyserRefusesTraversalsThatDoNotFitTheGraph() {
         record Case(String rel, String problem) {
         }
@@ -297,7 +318,13 @@ final class PlannerTest {
                 new Case("(expand (scan person p) p org (knows follows) out e q inner)", "only along edges of one table"),
                 new Case("(expand (scan person p) p org (knows) out - p inner)", "two sources are named p"),
                 new Case("(distinct (scan person p) p.nosuch)", "no column p.nosuch"),
-                new Case("(reach (scan person p) p org (knows) out 1 2 q -)", "not planned yet"))) {
+                new Case("(reach (scan person p) p org (authored) out 1 2 q -)",
+                        "each label must lead from person back to person"),
+                new Case("(reach (scan person p) p org (knows person.team) out 1 2 q -)", "reaches several node types"),
+                new Case("(reach (scan team t) t org (person.team) in 1 2 q -)",
+                        "each label must lead from team back to team"),
+                new Case("(reach (scan person p) p org (knows) out 1 2 q p)", "two sources are named p"),
+                new Case("(reach (scan order_ o) o org (knows) out 1 2 q -)", "order_ is not a node of graph org"))) {
             EngineException x = assertThrows(EngineException.class, () -> plan(c.rel()), c.rel());
             assertTrue(x.getMessage().contains(c.problem()), x.getMessage() + " / " + c.problem());
         }

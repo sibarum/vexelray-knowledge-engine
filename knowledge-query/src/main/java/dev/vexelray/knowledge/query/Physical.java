@@ -173,6 +173,15 @@ public sealed interface Physical {
                   Rel.JoinKind kind, Map<String, Shape> scope) implements Physical {
     }
 
+    /**
+     * Variable-length reach (slice 3 plan §7.6): per input row, breadth first from its {@code source} node along the
+     * legs, depth by depth to {@code max}, each node expanded at most once; a row per node first reached at a depth in
+     * {@code [min, max]}, bound as {@code nodeAs}, with its depth as the one column of {@code depthAs} if bound.
+     */
+    record Reach(Physical input, String source, String graph, List<Leg> legs, int min, int max, String nodeAs,
+                 String depthAs, Map<String, Shape> scope) implements Physical {
+    }
+
     /** The first row of each distinct key tuple of {@code input}, in input order; nulls equal, as a grouping has them. */
     record Distinct(Physical input, List<Expr> keys, List<Compiled> compiled) implements Physical {
         @Override
