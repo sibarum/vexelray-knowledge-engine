@@ -1,0 +1,414 @@
+# Slice 4: vectors
+
+Status: **planned** (2026-11-30). This is the fourth slice of [architecture.md](../architecture.md), after
+[slice 3](slice-3-graph.md): what is built, the decisions taken for it, the order to build it in, and how each step is
+shown to be done.
+
+Slices 2 and 3 left entities, references and edge entities, queried through a plan IR with joins and traversals.
+This slice gives every entity a **vector set** (architecture.md §5, milestone M5): vectors under **embedding keys**,
+each in a declared **embedding space** (a model version), stored as rows under their entity, with the engine's
+coefficient; **scoring** in four modes; a **flat** index and an **HNSW** index with re-scoring and filtering, its
+recall measured against flat; and **several embedding versions** per semantic index, synchronous ones enforced at
+commit, with a default switched in one catalog commit. Still one node, no network.
+
+It needs no protocol change. A vector is a row, written and read through the same transactions; the HNSW index is
+derived from those rows, never a source of truth, and every answer it gives is checked against the rows' visibility.
+So there is no proof step; the vector fuzzer's flat evaluator and the recall tests are the specification.
+
+Asynchronous versions (embedders, the coverage watermark, conditional writes that refuse stale vectors) need the
+changefeed and streamed micro-commits, so they stay in M7 (§2).
+
+---
+
+## 1. Done when
+
+All of these are green, checked by tests, not by eye:
+
+1. **The bar.** `mvn verify` on `develop` passes, including the architecture guards with this slice's new rules
+   (§9), each shown red on a planted violation.
+2. **Native.** `mvn -Pnative verify` builds `knowledge-acceptance` with **empty** reachability config. Its workload
+   declares two embedding versions over its entities (one `float32`, one `int8`), writes vectors with their entities,
+   switches the default, and runs nearest-neighbour queries (flat and HNSW, filtered, each scoring mode) and a
+   traversal ranked by similarity, as a native binary, through a kill and a restart.
+3. **Exact scores.** Every scoring mode, for every element type, gives the same bits as the reference kernel's fixed
+   reduction order (§4), on any dimension count, checked against golden values and against a `BigDecimal` evaluator
+   within the error the order allows. `int8` dot products are exact.
+4. **Flat is the truth.** The vector fuzzer (§8.4) writes random vectors (zero vectors, duplicates, near ties) and
+   runs random nearest-neighbour queries, filtered or not, over traversals or not, and every flat result equals a
+   naive evaluator's at the same snapshot, ties broken by entity ID.
+5. **HNSW is good enough and never wrong about visibility.** Recall@10 of each HNSW metric against flat is at least
+   0.95 on clustered and uniform data at the default parameters; every row it returns is visible at the query's
+   snapshot, with the vector that snapshot sees; and a filtered query returns `k` rows whenever at least `k` rows
+   qualify.
+6. **Versions keep their promises.** A synchronous version refuses a commit that inserts an entity, or changes a
+   source field, without the vector; a `building` version is filled by ordinary transactions and refuses to become
+   `active` while any entity of its types lacks a current vector; switching the default is one commit, before which
+   every query sees the old default and after which every query sees the new.
+7. **The index survives.** After a crash at any write or force, the HNSW index is loaded from its file and caught up
+   from the log, or rebuilt from the rows when its file is missing or corrupt, and then holds exactly the committed
+   vectors: slice 1's crash suite with vector rows.
+8. **Declarations.** Each refusal of §7.1 is a compile error with a clear message; registering a changed space
+   behaves as §7.2 says, tested change by change.
+
+---
+
+## 2. Scope
+
+**In:**
+
+- `@Embedding` declarations on an interface (one per version): the embedding key, the entity types it applies to,
+  the source fields, the element type and dimension count, whether it is synchronous, its HNSW indexes and its
+  settings. Compiled by the processor into a space metamodel, listed in the package schema, registered, and stored
+  in the catalog.
+- Element types `float32`, `float16` and `int8` (with its scale). A space's vectors are stored as rows of a hidden
+  table per space and type, children of their entity: deleted with it, loaded by one range read.
+- The coefficient, computed by the engine on every write; scoring modes `dot`, `cosine`, `l2` and `l2_unit`, with
+  scalar kernels in one fixed reduction order.
+- Writing vectors in transactions (`Txn.embed`, `unembed`, reading an entity's vectors), the instruction, and what a
+  vector was computed from, so staleness is known.
+- Embedding versions: several live per type; synchronous versions enforced at commit; the life cycle `building` →
+  `active` → `default` → `retired` → dropped; the default switched by one catalog commit; per-version settings.
+- In the plan IR: `Nearest` (the `k` best rows of an input by similarity to a query vector, binding the score) and a
+  `similarity` expression, usable in sorts, filters and projections, over traversals too.
+- The flat index (exact) and HNSW (approximate), built for one metric each, with over-fetch and exact re-scoring for
+  other modes, `dot` by augmentation, filtered search (pre-filter or filtered traversal), its files, and its
+  maintenance by a step. `EXPLAIN` and audit records name the path and the version.
+- The typed API: space metamodels (`DocV1_.SPACE`), `Query.nearest` and similarity in `orderBy`.
+- A check of the JDK Vector API under native-image, recorded for architecture §17 Q6; not adopted in this slice.
+
+**Out, and where it goes:**
+
+| Not in slice 4 | Where |
+|---|---|
+| Asynchronous versions: embedders, backfill by changefeed, coverage watermark, stale-refusing conditional writes (§5.5) | M7, with the changefeed and streamed micro-commits |
+| SIMD kernels (the Vector API, or native kernels in an optional module) | When Q6 is settled; they must reproduce §4's reduction order bit for bit |
+| `binary` element type (1 bit per dimension), product quantisation | Later |
+| Row-level security inside a vector search (architecture §5.3, §12.2) | M6; this slice leaves the filter hook in the search |
+| Per-group top `k` (the best `k` neighbours *per* start in a steered traversal) | With window functions; here a ranking is over the whole result |
+| Remote vector indexes on index nodes, index watermarks across nodes (§11.3) | M10 |
+| Entity resolution as an operation (match or create) | A client pattern over `Nearest` and the version's threshold here; an operation later |
+| Slice R (the shard on `vexelray-runtime` daemons) | Its own slice, already planned; this slice adds one step for it to host (§7.6) |
+
+---
+
+## 3. Rules that hold for the whole slice
+
+Slices 1 to 3's rules hold unchanged: libraries own no threads, no reflection or runtime discovery, the outside is
+behind interfaces, every file format is versioned and checksummed, the processor is the only place types are
+inspected, queries are data, the engine re-analyses every query. In addition:
+
+- **Rows are the truth; the HNSW index is derived.** It can be thrown away and rebuilt from the rows at any time, and
+  every row it returns is checked against the snapshot. Losing it costs time, never data.
+- **One reduction order.** Every kernel that scores or measures vectors follows §4's order, so the same inputs give
+  the same bits on every machine and in every build. A faster kernel is admitted only by reproducing the reference
+  kernel's bits.
+- **The engine runs no models.** Clients supply vectors; the engine stores, checks and scores them (architecture §17
+  Q15).
+- **A filter never quietly shrinks a result.** A nearest-neighbour query with a filter returns `k` rows whenever `k`
+  qualify, whatever path the planner chose; an approximate path that cannot is abandoned for an exact one, and the
+  audit says so.
+
+---
+
+## 4. Decisions taken for this slice
+
+The author decided the first four (2026-11-30); the rest are provisional defaults, cheap to revisit, recorded in
+architecture.md §17.
+
+| Question | Decision for slice 4 |
+|---|---|
+| How an embedding space is declared | **Decided: `@Embedding` on an interface**, one per version, like `@Graph`: `@Embedding(key = "doc@v1", of = Doc.class, from = {"title", "body"}, type = FLOAT32, dims = 384) interface DocV1 {}`. The processor checks it and generates `DocV1_`, a typed space; `Ddl.createEmbedding` does the same at run time. A new version is a new interface beside the old. |
+| SIMD and determinism (§17 Q6, Q13) | **Decided: scalar kernels, one fixed reduction order.** `float32` and `float16` (widened to `float32`) are summed in 8 accumulators, element *i* into accumulator *i* mod 8, each product and sum rounded to `float32` with no fused multiply-add, the accumulators combined as (0+4, 1+5, 2+6, 3+7), then (0+2, 1+3), then (0+1). `int8` is summed exactly in `int32` and scaled once at the end. A step checks the Vector API under native-image and records the result for Q6; no SIMD kernel is adopted. |
+| How HNSW is stored | **Decided: its own files**, as architecture §9 says: versioned, checksummed, holding the layers and the timestamp they cover, caught up from the log on open, rebuilt from the rows when missing or corrupt. |
+| How much of embedding versions | **Decided: synchronous versions only**, several live per type, enforced at commit, with staleness recorded, the default switched by one catalog commit and the life cycle from `building` to dropped, `building` filled by clients in ordinary transactions. Asynchronous versions are M7. |
+| Where vectors live | **One hidden table per space and entity type**, hierarchical under the type, its row key the entity's (at most one vector per entity per key): the raw vector, its scale (`int8`), its coefficient, its instruction and its source digest. Loading an entity's vector in a space is one read; deleting the entity deletes it as part of the subtree. |
+| What a vector was computed from | **A digest of its sources**: a 64-bit hash of the encoded source fields and the instruction, written with the vector. It is stale when the digest no longer matches the entity's current sources. This refines architecture §5.5's "entity version": an edit to a field that is not a source does not make a vector stale. |
+| Scores | **Computed in `float32`, returned as `float8`** (widened exactly). Similarities (`dot`, `cosine`) rank descending, distances (`l2`, `l2_unit`) ascending; ties rank by entity ID ascending. A zero vector has coefficient 0 and is left out of `cosine` and `l2_unit`. |
+| The query vector | **Of the space's element type and dimension count**, carrying its key; a mismatch is refused at analysis. An `int8` query carries its own scale, so `int8` scoring stays exact. |
+| One type per search | **A space may apply to several entity types; a search covers one.** As for graph steps (slice 3 §4), a mixed search waits for union shapes. |
+| How HNSW keeps up | **A step applies committed vector changes** in commit order and publishes the index's watermark. A query at a snapshot above it scores the not-yet-applied tail flat and merges it with the index's answer, so a query never waits for the step. |
+| MVCC in HNSW | **Each node is one version of one entity's vector, visible from its commit until the commit that replaced or deleted it.** Superseded nodes stay as routing until the GC horizon passes them; an index whose dead nodes exceed a fraction (default ½) is rebuilt by the step. |
+| Filtered search | **Pre-filter when the filter's estimated rows are few** (default: at most 2,000, or a tenth of the vectors), scoring them flat; **otherwise a filtered traversal** whose candidate list grows until `k` visible, qualifying rows are found or the graph is exhausted, then flat. |
+| HNSW parameters | **M = 16, efConstruction = 200, ef = max(2k, 64)**, per index, set in the declaration; over-fetch for a mode other than the index's metric is 4k, re-scored exactly. |
+| Life cycle | **`building`** (not enforced, not queried by default, filled by clients); **`active`** (enforced; reached only when every entity of its types has a current vector, checked in the DDL's commit); **`default`** (one per base name, `doc` for `doc@v1`, chosen by a query naming only the base); **`retired`** (not enforced, refused to queries at snapshots after it); **dropped** once no snapshot within R can read it. |
+| Limits | **At most 4,096 dimensions; `k` at most `query.maxRows`;** a search holds at most `query.maxRows` candidates and fails with `QueryTooLarge` past it. |
+
+---
+
+## 5. Modules
+
+One new module, `knowledge-index-vector` (architecture §14 names it): element codecs, the kernels, the flat search,
+HNSW and its file format. It depends on `knowledge-api`, `knowledge-encoding` and `knowledge-storage` (for `FileIO`),
+and nothing above. What else changes:
+
+| Module | Changes |
+|---|---|
+| `knowledge-api` | `@Embedding`, `@Hnsw`; `ElementType`, `ScoreMode`, `Vec` (a query or stored vector value); `EmbeddingDef`; `SpaceType` and `Space<T>` for generated code; `Schema.embeddings()`; `Txn.embed`, `unembed`, `vector`; `Rel.Nearest`, `Expr.Similarity`; `Query.nearest`, `Space.similarity(...)` for `orderBy`; `Ddl.createEmbedding`, `dropEmbedding`, `setEmbeddingState` |
+| `knowledge-processor` | `@Embedding`: checks, space definitions, space metamodels, schemas listing spaces |
+| `knowledge-expr` | `Nearest` and `Similarity` in the IR's text and binary forms; `Similarity`'s typing and evaluation through the kernels |
+| `knowledge-txn` | `$embedding` rows in the catalog (system object 9); the hidden vector tables; synchronous enforcement and the `active` check at commit; the vector step's feed of committed vector changes; the log kept back to the oldest index checkpoint |
+| `knowledge-query` | Analysis of `Nearest` and `Similarity`; vector paths (flat, HNSW, pre-filter, filtered traversal, re-score); `EXPLAIN` |
+| `knowledge-exec` | The nearest operator (top `k` with ties by ID), the tail merge, similarity in expressions |
+| `knowledge-shard` | The HNSW indexes opened, caught up and checkpointed; the vector step among `Shard.steps()` |
+
+---
+
+## 6. The API (indicative)
+
+```java
+@Entity record Doc(@Id Ref<Doc> id, String title, String body, @Nullable Ref<Team> team) {}
+@Entity record Chunk(@Id Ref<Chunk> id, @Parent @OnDelete(CASCADE) Ref<Doc> doc, String text) {}
+
+@Embedding(key = "doc@v1", of = Chunk.class, from = "text", type = FLOAT32, dims = 384,
+           indexes = @Hnsw(metric = COSINE), threshold = 0.82)
+interface DocV1 {}
+
+@Embedding(key = "doc@v2", of = Chunk.class, from = "text", type = INT8, dims = 768,
+           indexes = {@Hnsw(metric = COSINE), @Hnsw(metric = DOT)}, state = BUILDING)
+interface DocV2 {}
+
+engine.register(KbSchema.INSTANCE);         // the package's types and its spaces
+
+try (Txn t = engine.begin(TxnOptions.snapshot())) {
+    Ref<Chunk> c = t.newRef(Chunk_.TYPE);
+    t.put(new Chunk(c, doc, "Ships are steered by rudders."));
+    t.embed(DocV1_.SPACE, c, Vec.float32(embedding), "Represent this passage for retrieval");
+    t.commit(CommitOptions.none());          // refused without the embed: doc@v1 is synchronous
+}
+
+try (Txn t = engine.begin(TxnOptions.snapshot())) {
+    Vec q = Vec.float32(queryEmbedding).in(DocV1_.SPACE);
+    // The ten chunks nearest q among one team's documents: k after the filter.
+    Result<Chunk> hits = t.query(Query.from(Chunk_.TYPE).where(Chunk_.doc.in(teamDocs))
+            .nearest(DocV1_.SPACE, q, ScoreMode.COSINE, 10));
+
+    // Steered by meaning: the chunks of documents cited by the best hit's document, ranked by similarity.
+    Result<Chunk> steered = t.query(Query.from(Doc_.TYPE).where(Doc_.id.eq(best))
+            .hop(Kb_.cites).hop(Kb_.chunks)
+            .orderBy(DocV1_.SPACE.similarity(ScoreMode.COSINE, q).desc()).limit(5));
+
+    // As IR: the score bound, and the version named exactly.
+    QueryResult r = t.query(IrText.parseRel("""
+            (nearest (scan chunk c) c doc@v1 cosine (vec float32 384 "...base64...") 10 s)"""));
+}
+
+engine.ddl(Ddl.setEmbeddingState("doc@v2", EmbeddingState.ACTIVE));     // refused until every chunk has one
+engine.ddl(Ddl.setEmbeddingState("doc@v2", EmbeddingState.DEFAULT));    // "doc" now means doc@v2
+```
+
+- `Rel.Nearest(input, source, space, mode, query, k, scoreAs)`: the `k` best rows of `input` by the score of
+  `source`'s vector in `space` against `query`, best first, ties by ID; rows whose entity has no vector in the space
+  are left out. `scoreAs` binds a one-column source holding the score (`float8`). `space` is a key (`doc@v1`) or a
+  base name (`doc`, the default version at the query's snapshot).
+- `Expr.Similarity(mode, space, source, query)`: the score of `source`'s vector, `null` when it has none.
+- The untyped API: `Txn.embed(table, id, space, vec, instruction)`, `unembed`, `vector`; the DDL calls above.
+
+---
+
+## 7. Design, by component
+
+### 7.1 Declarations (`knowledge-api`, `knowledge-processor`)
+
+For each `@Embedding` interface the processor checks and generates `<Interface>_`: the space's `SpaceType` (its
+`EmbeddingDef`: key, entity types, source fields, element type, dimensions, synchronous or not, initial state, HNSW
+indexes with their parameters, settings) and `SPACE`, a `Space<T>` typed by the entity type it applies to (a space
+over several types gets one field per type, `SPACE_CHUNK`, `SPACE_DOC`). The package schema lists it.
+
+It refuses, at compile time: a key that is not `<base>@<version>` of lower-case names; two spaces with one key in a
+package; a type in `of` that is not an entity (an `@Edge` is one); a source field that is not a component of every
+type in `of`, or is a `Ref`'s target rather than the reference; dimensions outside 1 to 4,096 (which also keeps an
+`int8` dot product within `int32`: 4,096 × 128² < 2³¹); two HNSW indexes with one metric; parameters out of range; a
+`state` other than `BUILDING` or `ACTIVE` at declaration.
+
+### 7.2 Spaces in the catalog (`knowledge-txn`)
+
+A space is a row of `$embedding` (system object 9, format 1), keyed by key, holding its `EmbeddingDef` and its state.
+Registering a schema writes its spaces in the schema commit, creating each one's hidden table per type
+(`$vec:<key>:<table>`, hierarchical under the type) and its HNSW indexes. The analyser reads spaces at the query's
+snapshot, like graphs.
+
+Registration of a changed space: adding or removing an HNSW index registers (an index is built, or dropped); a change
+of settings or of the threshold registers; any change to the key, types, sources, element type or dimensions is
+refused (a new model is a new version, with a new key). A space and the tables it names cannot change under each
+other: the same guards as slice 3's graphs (a table a space applies to cannot be dropped while the space exists).
+
+State changes are DDL commits. `active` reads every entity of the space's types and its vector, refuses if any is
+missing or stale, and guards those ranges, so a write racing the check ends one of them in a conflict. `default`
+demotes the previous default of the base name to `active` in the same commit.
+
+### 7.3 Writing vectors (`knowledge-txn`, `knowledge-index-vector`)
+
+- `embed` writes the space table's row under the entity: the encoded vector (little-endian elements, `float16` as
+  its bits), the scale for `int8`, the coefficient computed in §4's order (1/√‖v‖², 0 for a zero vector), the
+  instruction, and the source digest of the entity as this transaction sees it. The entity must exist in the
+  transaction's view, and the vector must match the space's element type and dimensions.
+- At commit, for each entity row the transaction inserts, or updates with a change to a source field, and each
+  synchronous space in state `active` or `default` over its type: the transaction must also write that space's vector
+  for it, with the digest of the row it commits; otherwise the commit is refused as a constraint violation naming the
+  space and the entity. Deleting an entity deletes its vectors (its subtree). `unembed` is refused for a synchronous
+  space unless the entity is deleted in the same transaction.
+- `vector(space, ref)` reads an entity's vector at the snapshot, with whether it is stale.
+
+### 7.4 Kernels and flat search (`knowledge-index-vector`)
+
+- Element codecs: `float32`, `float16` (`Float.float16ToFloat` and back, round to nearest even), `int8` with a
+  `float32` scale. A stored vector is decoded per block, never per element call.
+- Kernels for dot, squared L2 and the norm, in §4's order; `cosine` = dot · *c_a* · *c_b*; `l2_unit` = √ of the squared
+  L2 of the unit vectors, computed element by element in the same order; `l2` = √ of squared L2. The `int8` kernels
+  accumulate exact `int32` products and apply the scales once.
+- Flat search reads the space table's rows at the snapshot (the transaction's own writes included), scores each, and
+  keeps the best `k` in a bounded heap, ties by ID.
+
+### 7.5 HNSW (`knowledge-index-vector`)
+
+- One graph per declared metric: layers chosen by a level drawn from `Entropy`, neighbours by the standard heuristic,
+  `M` per layer (2M at layer 0). Nodes are vector versions: entity ID, element data, coefficient, and the commit
+  timestamps from which and until which they are visible.
+- `dot` indexes use the augmentation of §5.3: each vector gains a dimension √(N² − ‖v‖²) for N the largest norm seen,
+  and the query a 0. N only grows; when it does by more than a set fraction the step rebuilds the index.
+- A search at snapshot S walks the graph, keeps only nodes visible at S whose entity passes the filter (a callback,
+  where M6's row-level security will also go), re-scores candidates exactly from their elements in the query's mode,
+  and returns the best `k`. A mode other than the metric over-fetches 4k and re-scores.
+- **Its file:** a header (format version, space, metric, parameters, covered timestamp, node count), the nodes and
+  their adjacency per layer in blocks, each block checksummed, and a trailer; written to a new file and switched by
+  the shard's manifest, so a crash mid-write leaves the previous one.
+
+### 7.6 Keeping it current (`knowledge-txn`, `knowledge-shard`)
+
+- The sequencer, as it applies a commit, appends that commit's vector-table writes to each space's **pending list**
+  (in memory, in commit order). The **vector step** takes them off, applies them to each HNSW index, advances its
+  watermark, checkpoints the index file now and then (by changes applied and by time), and rebuilds an index whose
+  dead fraction or `dot` norm has outgrown it. It is a `Step` like the builder: slice R's daemons host it with the
+  other four.
+- The log is kept back to the oldest checkpoint any index has not yet covered; on open, each index is loaded and its
+  pending list refilled from the log after its checkpoint. A missing or corrupt file, or one of another format, is
+  rebuilt from the space table in the step, and queries score flat until it is done.
+- A query at S with the watermark W below S reads the pending changes in (W, S] and scores them flat: an entity
+  changed in the tail takes its tail version (or none, if deleted), the rest take the index's answer.
+
+### 7.7 Analysis, paths and execution (`knowledge-query`, `knowledge-exec`)
+
+- `Nearest` resolves its space at the snapshot (the base name to its default, a `retired` version refused past its
+  retirement), checks that `source` is an entity of a type the space applies to and that the query vector matches,
+  and binds the score.
+- Paths, by the input's shape:
+
+| Input | Paths |
+|---|---|
+| A scan of the space's type, filtered or not | HNSW in the query's metric; HNSW of another metric with over-fetch and re-score; pre-filter (the filter's own access path, then flat); flat |
+| Anything else (a traversal, a join) | Flat over the input's rows, each entity's vector looked up by key |
+
+  The planner costs them (HNSW by ef and log of the count; pre-filter by the filter's estimate; flat by the count) and
+  the `Chooser` can force each, as for scans and adjacency, so the fuzzer forces every alternative.
+- A filtered traversal that ends with fewer than `k` while more qualify switches to pre-filtering and the audit
+  records it. `EXPLAIN` names the path, the metric, ef and over-fetch; the audit records the version used, the path
+  taken, the candidates scored and whether it fell back.
+- `Similarity` evaluates by looking up the source's vector by key (once per entity per query) and scoring it.
+
+### 7.8 The typed API (`knowledge-api`, `knowledge-processor`)
+
+`DocV1_.SPACE` is a `Space<Chunk>`. `Query<T>.nearest(Space<T>, Vec, ScoreMode, k)` keeps `Query<T>` and ranks it;
+predicates before it are the filter, and after it apply to the `k` rows. `space.similarity(mode, vec)` is an
+expression for `orderBy` and `where`, over the stage's entity. Results stay `Result<T>`; the score is in the IR form
+until typed tuples exist.
+
+---
+
+## 8. Tests
+
+### 8.1 Deterministic unit tests
+
+- Kernels: golden bits for each mode and element type at dimensions 1, 7, 8, 9, 384 and 4,096; the order checked by
+  inputs that cancel differently in any other order; `int8` exact against `long` arithmetic; the coefficient of a
+  zero vector; `float16` round trips.
+- The processor (`javax.tools`): each refusal of §7.1 as a compile error; a space metamodel compiles and is typed.
+- The IR: round trips of `Nearest` and `Similarity` in both forms; the analyser's refusals (an unknown space, a
+  vector of the wrong type or length, a source of another type, a retired version, `k` out of range).
+- The planner: golden `EXPLAIN` for each row of §7.7's table and each fallback.
+- Versions: synchronous enforcement (insert, source change, non-source change, delete, `unembed`); `active` refused
+  with one entity missing or stale, and raced against a writer; the default switched between two snapshots.
+
+### 8.2 Recall
+
+Clustered (Gaussian blobs) and uniform data, 20,000 vectors at 128 dimensions, for each HNSW metric and each element
+type: recall@10 against flat at least 0.95 at the default parameters; with filters of selectivity 50 %, 5 % and
+0.1 %, `k` rows whenever `k` qualify. Measured numbers are written into the plan when built.
+
+### 8.3 MVCC and durability
+
+Writers update and delete vectors while readers hold old snapshots: every row an HNSW query returns is visible at its
+snapshot with the vector that snapshot sees, and old snapshots keep finding superseded vectors until the horizon.
+Slice 1's crash suite gains vector rows and a checkpointing index: after recovery the index holds exactly the
+committed vectors (compared with the rows), from its file or rebuilt.
+
+### 8.4 The vector fuzzer
+
+Random vectors over two entity types (one hierarchical, one an edge type) in two spaces (`float32` and `int8`),
+with zero vectors, duplicates and near ties; random `Nearest` over scans, filters, subtrees and traversals, each
+mode, `k` from 1 past the row count; `Similarity` in filters and sorts. A naive evaluator scores every vector with
+the reference kernel and sorts with ties by ID; every flat plan must equal it exactly, and every HNSW plan must agree
+on every row it returns (score and visibility) and meet a recall bound.
+
+### 8.5 Native
+
+The acceptance workload's vector half, built native with empty reachability config, through slice 1's kill test. A
+separate small native image using `jdk.incubator.vector` records whether the Vector API builds and runs under
+native-image with empty config (Q6); it is a check, not part of the workload.
+
+---
+
+## 9. Architecture guards (`knowledge-architecture`)
+
+Slices 1 to 3's guards hold. New:
+
+9. No main code names `jdk.incubator.vector` or calls `Math.fma`/`StrictMath.fma`, until Q6 is decided otherwise:
+   the reduction order of §4 is the only one. Shown red on a planted class doing each.
+10. Generated space metamodels obey guard 6, recognised by the `SpaceType` they declare, as guard 8 does for graphs;
+    shown red on a planted one naming the engine.
+
+---
+
+## 10. Work order
+
+Each step ends with `mvn verify` green and a commit on `develop`.
+
+| Step | Deliverable | Done when |
+|---|---|---|
+| **V0 Kernels** | `knowledge-index-vector` with the element codecs and the scalar kernels; the Vector API native check | §1.3; the Q6 result written into §17 |
+| **V1 Spaces** | `@Embedding`, `EmbeddingDef`, space metamodels, `$embedding`, hidden vector tables, registration and DDL | Processor tests; registration tests |
+| **V2 Writing vectors** | `embed`, `unembed`, `vector`; coefficient, digest, synchronous enforcement, the life cycle and default switch | §8.1's version tests |
+| **V3 Flat search** | `Nearest` and `Similarity` in the IR, analysis, the flat path, the operator, `EXPLAIN`, audit, `Query.nearest` | Golden plans; the fuzzer on flat |
+| **V4 HNSW** | The index in memory, the vector step and the tail merge, metrics, re-score, `dot` augmentation, filtered search | §8.2; the fuzzer with HNSW forced |
+| **V5 Index files** | The file format, checkpoints, the log kept back, recovery, rebuild | §8.3 |
+| **V6 Hardening** | The fuzzer in full, the workload's vector half native, guards 9 and 10 | §1 in full |
+
+V0 is independent of V1 and V2. V3 needs V0 to V2; V4 needs V3; V5 needs V4; V6 needs all.
+
+---
+
+## 11. Risks
+
+- **The tail merge under load.** A step that falls far behind makes every query score a long tail flat. The pending
+  lists are bounded (a full list makes the step's work urgent, as the flusher's memtable does), and the audit records
+  tail lengths so the cost is visible.
+- **Scalar speed.** Without SIMD, flat search and re-scoring are several times slower than they could be. HNSW keeps
+  the scored count small; the fixed order is what lets a SIMD kernel drop in later without changing a single result.
+- **HNSW and MVCC.** Keeping superseded versions as routing nodes inflates the graph under heavy update. The dead
+  fraction triggers a rebuild; a workload that rewrites every vector often may prefer flat, which the planner's cost
+  should then choose.
+- **The `active` check is a whole-space read.** Promoting a large building version reads and guards every row of its
+  types in one DDL commit, which can conflict with steady writes. It can be retried; if it proves too coarse, the
+  check moves to a build like slice 2's online index builds.
+
+---
+
+## 12. After this slice
+
+M6 (auth) puts row-level security into the search's filter hook. M7 brings asynchronous versions on the changefeed.
+Slice R hosts the vector step with the other four. SIMD kernels follow once Q6 is settled, held to §4's order.
+
+---
+
+## 13. Left for later
+
+Filled in while building the slice.

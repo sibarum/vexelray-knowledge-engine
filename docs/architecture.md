@@ -888,6 +888,7 @@ with its own plan in `docs/plans/`:
 | **R** | The shard hosted by `vexelray-runtime` daemons (the runtime's R6), as soon as the runtime reaches R3 to R5 | [slice-R-runtime.md](plans/slice-R-runtime.md); after slice 3. Cluster replication, R6's second half, is M8 |
 | **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md) |
 | **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
+| **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md) |
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -991,7 +992,8 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
    object model is the interface (§3.1).
 5. ~~Free-node property typing.~~ **Decided:** there are no free-standing nodes or edges; every node is an entity
    and every edge a reference or an edge entity (§4.1).
-6. **Vector API under native-image.** Verify support; decide whether SIMD is in the MVP.
+6. **Vector API under native-image.** Verify support; decide whether SIMD is in the MVP. *Decided for slice 4
+   (2026-11-30): scalar kernels only; slice 4 checks the Vector API under native-image and records the result here.*
 7. **Placement, replication and rebalancing (§11.1).** *Provisional:* partitioning and replication are one
    mechanism: one owner per key, copies filtered to placement units and allowed to overlap, with durability and
    visibility (the closed-timestamp offset, trailing to leading) as separate knobs per unit. Placement starts
@@ -1019,6 +1021,10 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     shape. Slice 1's interfaces should not assume rows all the way up.
 13. **Determinism of SIMD arithmetic** for vector scoring (§5.3) and entity systems (lockstep and rollback netcode
     need the same bits on every machine): integer or fixed-point accumulation, or a fixed float reduction order?
+    *Decided for vector scoring (2026-11-30, slice 4):* one fixed reduction order, which every kernel must reproduce bit
+    for bit: `float32` (and `float16`, widened) summed in 8 accumulators, element *i* into accumulator *i* mod 8, no
+    fused multiply-add, combined as (0+4, 1+5, 2+6, 3+7), (0+2, 1+3), (0+1); `int8` summed exactly in `int32`. *Open:*
+    entity systems.
 14. **Per-client starvation (§6.4).** Escalate a repeatedly conflicting retry to a short pessimistic transaction
     with write intents? After how many conflicts, and does it need a privilege?
 15. **Embedders (§5.5).** External clients only, or an engine-hosted runtime kind that runs models? *Provisional:
@@ -1052,6 +1058,12 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 23. **Mixed node types in one traversal step.** A step whose labels reach several node types needs a source whose rows
     are of one of several tables (a union shape). *Provisional (slice 3): one node type per step; a mixed step is
     refused.*
+24. **Embedding spaces (§5).** *Decided (2026-11-30, slice 4):* a version is declared by `@Embedding` on an interface,
+    one per version; HNSW is kept in its own files, caught up from the log; slice 4 builds synchronous versions only.
+    *Provisional (slice 4):* a space's vectors are a hidden table per space and type under the entity; staleness is a
+    digest of the source fields and the instruction, not the entity's version; scores are computed in `float32`, ties
+    ranked by entity ID; a search covers one entity type; HNSW nodes are vector versions with visibility intervals,
+    kept current by a step, a query scoring the not-yet-applied tail flat; pre-filter below 2,000 rows or a tenth.
 
 ---
 
