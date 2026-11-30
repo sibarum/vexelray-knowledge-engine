@@ -1,6 +1,6 @@
 # Slice 2: objects and queries
 
-Status: **in progress**: T0 done (2026-11-29). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
+Status: **in progress**: T0, T1 and T2 done (2026-11-29). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
 [slice 1](slice-1-single-node-core.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -126,7 +126,7 @@ New modules, and what changes in slice 1's:
 |---|---|---|
 | `knowledge-api` | Adds: `@Entity`, `@Id`, `@Parent`, `@Nullable`, `@OnDelete`, `@Check`, `@Index`, `@Decimal`; `Ref<T>`, `Extension<B>`, `Json`; the `EntityType<T>` interface the processor implements; the typed `Txn` methods (§6); the query IR (`dev.vexelray.knowledge.api.query`) and the typed query builder | JDK only |
 | `knowledge-processor` *(new)* | The annotation processor: per entity, a codec, a `TableDef`, a metamodel class (`Person_`); per module, a `Schema` listing its types | `-api` (compile time only) |
-| `knowledge-expr` *(new)* | Typing and evaluation of the IR's scalar expressions; the IR's binary codec | `-api` |
+| `knowledge-expr` *(new)* | Typing and evaluation of the IR's scalar expressions; the IR's binary and text forms | `-api`, `-encoding` (varints, the row codec for literals) |
 | `knowledge-encoding` | Adds key and row encodings for `decimal`, arrays and `json` | `-api` |
 | `knowledge-txn` | Adds range guards, reference and delete-rule maintenance, check constraints, hierarchy keys and the ID index, extension tables, online index builds, schema registration | `-index`, `-expr` |
 | `knowledge-query` *(new)* | The analyser, the logical and physical planners, `EXPLAIN` | `-txn` |
@@ -145,7 +145,7 @@ else. `knowledge-expr` is separate so the write path (checks) and the query path
 
 @Entity
 @Index(name = "person_email", on = "email", unique = true)
-@Check(name = "adult", expr = "age >= 18")                     // parsed by the processor into IR, see §7.5
+@Check(name = "adult", expr = "(>= age 18)")                  // the IR's text form, see §7.5 and §7.8
 record Person(@Id Ref<Person> id, String name, @Nullable String email, int age,
               @OnDelete(SET_NULL) @Nullable Ref<Team> team) {}
 
@@ -205,7 +205,19 @@ try (Txn t = engine.begin(TxnOptions.snapshot())) {
   lexicographically and keep the prefix property. An empty array is not null.
 - **`json`** (`Json`, an immutable sealed tree in `-api`): stored in a versioned binary form (type tags, varint
   lengths, object keys sorted). Equality only; never a key, so never indexed or sorted on.
-- Type tags come from slice 1's reserved range (`ColumnType.FIRST_UNRESERVED_CODE` stays the boundary).
+- Type tags: `decimal` 10 and `json` 11, from slice 1's reserved range.
+
+As built in T1:
+
+- **Array types are one `ColumnType` per element type** (`INT4_ARRAY` and so on, for every scalar but `json`), coded
+  128 + the element's code, so the catalog still stores a type in one byte and `ColumnType` stays an enum. Code 12,
+  reserved for arrays in slice 1, is unused. Elements may be `null`; the Java value is a `List`, copied into and out
+  of a `Row`.
+- **Limits:** a `decimal` holds at most 1,000 significant digits (`MAX_DECIMAL_DIGITS`), an array at most 2^20
+  elements, a `json` value nests at most 256 deep. Any scale is allowed.
+- **`Json`** is a sealed tree in canonical form: object keys in code point order and never repeated, numbers as
+  exact `BigDecimal`s with trailing zeros stripped, so equal JSON is `equals`. It parses and prints RFC 8259 text.
+  `ColumnType.isOrdered()` is false only for `json`, and a table refuses an index over it.
 
 ### 7.2 The processor (`knowledge-processor`)
 
@@ -314,6 +326,22 @@ checked; any failure fails the change.
 - **Two forms:** a binary codec (versioned, used for stored checks and later the wire) and a text form for checks,
   `EXPLAIN` and tests. Both round-trip exactly.
 - The typed builder in `-api` produces these nodes and nothing else; there is no way to put code into a query.
+
+As built in T2 (`dev.vexelray.knowledge.api.query`, `knowledge-expr`):
+
+- **The text form is S-expressions**, `(and (>= p.age 18) (starts-with p.name "A"))`: one unambiguous grammar for
+  checks, `EXPLAIN` and tests, rather than an infix language with precedence. `IrText` documents it; bare integers
+  are `int4` (`int8` if they do not fit), bare numbers with a point or exponent are `decimal`, every other type is a
+  typed literal such as `(int8 5)`.
+- **Evaluation is compiled:** `Compiler.compile(expr, scope)` types an expression once and returns its evaluator,
+  so rows pay no type checks. Comparison is the column type's value order (`ValueOrder`, tested against the key
+  encoding), so a filter and an index scan agree; `json` compares only by equality.
+- **Arithmetic** promotes `int4` → `int8` → `decimal`, and an integer with `float8` to `float8`; `decimal` with
+  `float8` needs a `cast`. Integer overflow and division by zero, `float8` included, are errors. Decimal division
+  rounds to 34 digits, half to even; everything else is exact. Casts to integers and `decimal` are exact or an error;
+  to `float8` they round.
+- **The binary form's tags and enum codes are explicit and permanent** (never ordinals); a literal is stored as a
+  one-column row. Decoding refuses anything the constructors refuse, and trees deeper than 1,000.
 
 ### 7.9 Analyse, plan, execute (`knowledge-query`, `knowledge-exec`)
 

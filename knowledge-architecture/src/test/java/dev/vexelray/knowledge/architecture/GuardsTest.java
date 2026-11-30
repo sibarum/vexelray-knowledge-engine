@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.architecture;
 import dev.vexelray.knowledge.acceptance.Workload;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.encoding.Keys;
+import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.index.BTreeIndex;
 import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.io.FileIO;
@@ -55,6 +56,7 @@ final class GuardsTest {
     static final List<Module> MODULES = List.of(
             new Module("knowledge-api", Id.class, Set.of("api")),
             new Module("knowledge-encoding", Keys.class, Set.of("encoding", "api")),
+            new Module("knowledge-expr", Compiler.class, Set.of("expr", "encoding", "api")),
             new Module("knowledge-time", Hlc.class, Set.of("time", "api")),
             new Module("knowledge-storage", FileIO.class, Set.of("storage", "encoding", "time", "api")),
             new Module("knowledge-index", BTreeIndex.class,

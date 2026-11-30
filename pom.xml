@@ -27,6 +27,8 @@
         <module>knowledge-api</module>
         <!-- Order-preserving keys, the row codec, varints, CRC32C framing. -->
         <module>knowledge-encoding</module>
+        <!-- The plan IR's expressions typed and evaluated; the IR's binary and text forms. -->
+        <module>knowledge-expr</module>
         <!-- Hlc, Timestamp, PhysicalClock, TimestampCache. -->
         <module>knowledge-time</module>
         <!-- FileIO, the log, memtable, segments, manifest, merge, flusher and compactor (step-driven), recovery. -->
@@ -78,6 +80,11 @@
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-encoding</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-expr</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

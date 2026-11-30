@@ -86,6 +86,24 @@ public record Id(long high, long low) implements Comparable<Id> {
         return c != 0 ? c : Long.compareUnsigned(low, other.low);
     }
 
+    /**
+     * The ID that {@link #toString} wrote: 24 hex digits for a 96-bit ID, 32 for a 128-bit one.
+     *
+     * @throws IllegalArgumentException if {@code hex} is not such a string
+     */
+    public static Id parse(String hex) {
+        if (hex.length() != 24 && hex.length() != 32) {
+            throw new IllegalArgumentException("not an ID: " + hex);
+        }
+        for (int i = 0; i < hex.length(); i++) {
+            if (Character.digit(hex.charAt(i), 16) < 0) {
+                throw new IllegalArgumentException("not an ID: " + hex);
+            }
+        }
+        String full = hex.length() == 24 ? hex + "00000000" : hex;
+        return new Id(Long.parseUnsignedLong(full.substring(0, 16), 16), Long.parseUnsignedLong(full.substring(16), 16));
+    }
+
     /** The ID as hex digits: 24 for a 96-bit ID, 32 otherwise. */
     @Override
     public String toString() {

@@ -45,6 +45,9 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
                 if (!seen.contains(c)) {
                     throw new IllegalArgumentException("index " + i.name() + " names no column of " + name + ": " + c);
                 }
+                if (columns.stream().anyMatch(d -> d.name().equals(c) && !d.type().isOrdered())) {
+                    throw new IllegalArgumentException("index " + i.name() + " is over " + c + ", which has no order");
+                }
             }
         }
     }

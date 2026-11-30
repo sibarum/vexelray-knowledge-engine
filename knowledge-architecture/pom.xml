@@ -29,6 +29,11 @@
         </dependency>
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-expr</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-time</artifactId>
             <scope>test</scope>
         </dependency>

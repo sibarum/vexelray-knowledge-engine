@@ -2,11 +2,16 @@ package dev.vexelray.knowledge.encoding;
 
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.Json;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
 import java.util.UUID;
@@ -20,7 +25,18 @@ final class Values {
     private Values() {
     }
 
-    static final List<ColumnType> TYPES = List.of(ColumnType.values());
+    /** The types a key may hold: every type with an order. */
+    static final List<ColumnType> TYPES = Arrays.stream(ColumnType.values()).filter(ColumnType::isOrdered).toList();
+
+    /** Every type, as a row may hold. */
+    static final List<ColumnType> ROW_TYPES = List.of(ColumnType.values());
+
+    static final BigDecimal[] DECIMALS = {BigDecimal.ZERO, new BigDecimal("0.00"), BigDecimal.ONE, new BigDecimal("1.0"),
+            new BigDecimal("-1"), new BigDecimal("0.1"), new BigDecimal("0.105"), new BigDecimal("-0.105"),
+            new BigDecimal("0.11"), new BigDecimal("10"), new BigDecimal("1E+1"), new BigDecimal("99.99"),
+            new BigDecimal("100"), new BigDecimal("-100.0"), new BigDecimal(BigInteger.ONE, Integer.MAX_VALUE),
+            new BigDecimal(BigInteger.ONE, Integer.MIN_VALUE + 1), new BigDecimal(BigInteger.ONE.negate(), Integer.MIN_VALUE + 1),
+            new BigDecimal("9".repeat(1000)), new BigDecimal("-" + "9".repeat(999) + "8")};
 
     static final String[] TEXT_PIECES = {"", "a", "b", "ab", "\0", "\0\0", "\u0001", "\u007F", "ÿ", "ࠀ",
             "", "￿", "𐀀", "😀", "􏿿", "z"};
@@ -67,6 +83,16 @@ final class Values {
                     ? Id.of(pick(r, 0L, 1L, Id.MAX_TIMESTAMP), pick(r, 0, 1, 0xFFFF), pick(r, 0, 0xFFFF),
                     pick(r, 0, 0xFFFF))
                     : Id.of(r.nextLong() >>> 16, r.nextInt(0x10000), r.nextInt(0x10000), r.nextInt(0x10000));
+            case DECIMAL -> small ? DECIMALS[r.nextInt(DECIMALS.length)] : randomDecimal(r);
+            case JSON -> randomJson(r, 3);
+            default -> {
+                List<Object> items = new ArrayList<>();
+                int n = r.nextInt(small ? 3 : 5);
+                for (int i = 0; i < n; i++) {
+                    items.add(random(type.elementType(), r));
+                }
+                yield items;
+            }
         };
     }
 
@@ -90,6 +116,19 @@ final class Values {
             }
             case TIMESTAMP -> ((Instant) a).compareTo((Instant) b);
             case ID -> ((Id) a).compareTo((Id) b);
+            case DECIMAL -> ((BigDecimal) a).compareTo((BigDecimal) b);
+            case JSON -> throw new IllegalArgumentException("json has no order");
+            default -> {
+                List<?> x = (List<?>) a;
+                List<?> y = (List<?>) b;
+                for (int i = 0; i < Math.min(x.size(), y.size()); i++) {
+                    int c = compare(type.elementType(), x.get(i), y.get(i));
+                    if (c != 0) {
+                        yield c;
+                    }
+                }
+                yield Integer.compare(x.size(), y.size());
+            }
         };
     }
 
@@ -104,16 +143,78 @@ final class Values {
         return Integer.compare(a.size(), b.size());
     }
 
-    /** Equal values, with {@code byte[]} by content. */
+    /** Equal values, with {@code byte[]} by content, decimals by value and arrays element by element. */
     static boolean same(Object a, Object b) {
-        return a instanceof byte[] x && b instanceof byte[] y ? Arrays.equals(x, y) : Objects.equals(a, b);
+        if (a instanceof byte[] x && b instanceof byte[] y) {
+            return Arrays.equals(x, y);
+        }
+        if (a instanceof BigDecimal x && b instanceof BigDecimal y) {
+            return x.compareTo(y) == 0;
+        }
+        if (a instanceof List<?> x && b instanceof List<?> y) {
+            if (x.size() != y.size()) {
+                return false;
+            }
+            for (int i = 0; i < x.size(); i++) {
+                if (!same(x.get(i), y.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return Objects.equals(a, b);
     }
 
+    static BigDecimal randomDecimal(Random r) {
+        BigInteger unscaled = new BigInteger(1 + r.nextInt(r.nextInt(8) == 0 ? 400 : 40), r);
+        if (r.nextBoolean()) {
+            unscaled = unscaled.negate();
+        }
+        if (r.nextInt(4) == 0) {
+            unscaled = unscaled.multiply(BigInteger.TEN.pow(r.nextInt(4)));
+        }
+        return new BigDecimal(unscaled, r.nextInt(60) - 30);
+    }
+
+    static Json randomJson(Random r, int depth) {
+        int kind = r.nextInt(depth > 0 ? 7 : 5);
+        return switch (kind) {
+            case 0 -> Json.NULL;
+            case 1 -> Json.of(r.nextBoolean());
+            case 2 -> Json.of(r.nextBoolean() ? DECIMALS[r.nextInt(14)] : randomDecimal(r));
+            case 3, 4 -> Json.of((String) nonNull(ColumnType.TEXT, r));
+            case 5 -> {
+                List<Json> items = new ArrayList<>();
+                for (int i = r.nextInt(4); i > 0; i--) {
+                    items.add(randomJson(r, depth - 1));
+                }
+                yield new Json.Arr(items);
+            }
+            default -> {
+                Map<String, Json> fields = new LinkedHashMap<>();
+                for (int i = r.nextInt(4); i > 0; i--) {
+                    fields.put((String) nonNull(ColumnType.TEXT, r), randomJson(r, depth - 1));
+                }
+                yield new Json.Obj(fields);
+            }
+        };
+    }
+
+    /** Random key types: every type with an order. */
     static List<ColumnType> randomTypes(Random r, int min, int max) {
+        return randomOf(TYPES, r, min, max);
+    }
+
+    /** Random row types: every type. */
+    static List<ColumnType> randomRowTypes(Random r, int min, int max) {
+        return randomOf(ROW_TYPES, r, min, max);
+    }
+
+    private static List<ColumnType> randomOf(List<ColumnType> from, Random r, int min, int max) {
         List<ColumnType> types = new ArrayList<>();
         int n = min + r.nextInt(max - min + 1);
         for (int i = 0; i < n; i++) {
-            types.add(TYPES.get(r.nextInt(TYPES.size())));
+            types.add(from.get(r.nextInt(from.size())));
         }
         return types;
     }

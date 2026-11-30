@@ -2,10 +2,14 @@ package dev.vexelray.knowledge.encoding;
 
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.Json;
 import dev.vexelray.knowledge.api.Row;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
@@ -18,7 +22,10 @@ import java.util.UUID;
  * nulls       ceil(count / 8) bytes; bit i (least significant first) set when column i is null
  * fixed       each non-null fixed-width column, in column order, big-endian at its type's width
  * offsets     4 bytes per non-null variable-width column: where its bytes end, from the start of the data below
- * data        the variable-width columns' bytes (text as UTF-8), in column order
+ * data        the variable-width columns' bytes, in column order: text as UTF-8; bytes as they are; decimal as
+ *             {@link Decimals} stores it; json as {@link JsonCodec} does; an array as a varint count, a null
+ *             bitmap as above, then each non-null element, fixed-width ones at their width and variable-width
+ *             ones as a varint length and their bytes
  * </pre>
  *
  * The column count is what makes adding a nullable column free: a row written before the column existed has a
@@ -86,7 +93,7 @@ public final class RowCodec {
                 continue;
             }
             Object v = row.get(i);
-            out.writeBytes(t == ColumnType.TEXT ? ((String) v).getBytes(StandardCharsets.UTF_8) : (byte[]) v);
+            out.writeBytes(variableBytes(t, v));
             out.setInt(table + 4 * k++, out.size() - dataStart);
         }
         return out.toByteArray();
@@ -144,7 +151,7 @@ public final class RowCodec {
                 throw new MalformedException("column " + i + " ends at " + end);
             }
             byte[] b = in.readBytes(end - start);
-            values[i] = t == ColumnType.TEXT ? Utf8.decode(b) : b;
+            values[i] = fromVariableBytes(t, b);
             start = end;
         }
         if (in.hasRemaining()) {
@@ -170,7 +177,7 @@ public final class RowCodec {
             }
             case TIMESTAMP -> out.writeLong(ColumnType.toMicros((Instant) v));
             case ID -> IdCodec.write(out, (Id) v);
-            case TEXT, BYTES -> throw new IllegalStateException(t + " is variable-width");
+            default -> throw new IllegalStateException(t + " is variable-width");
         }
     }
 
@@ -189,7 +196,91 @@ public final class RowCodec {
             case UUID -> new UUID(in.readLong(), in.readLong());
             case TIMESTAMP -> ColumnType.fromMicros(in.readLong());
             case ID -> IdCodec.read(in);
-            case TEXT, BYTES -> throw new IllegalStateException(t + " is variable-width");
+            default -> throw new IllegalStateException(t + " is variable-width");
         };
+    }
+
+    /** The stored bytes of a non-null value of a variable-width type. */
+    static byte[] variableBytes(ColumnType t, Object v) {
+        return switch (t) {
+            case TEXT -> ((String) v).getBytes(StandardCharsets.UTF_8);
+            case BYTES -> (byte[]) v;
+            case DECIMAL -> Decimals.toRow((BigDecimal) v);
+            case JSON -> JsonCodec.encode((Json) v);
+            default -> {
+                if (!t.isArray()) {
+                    throw new IllegalStateException(t + " is fixed-width");
+                }
+                yield arrayBytes(t.elementType(), (List<?>) v);
+            }
+        };
+    }
+
+    /** The value of a variable-width type from its stored bytes. */
+    static Object fromVariableBytes(ColumnType t, byte[] b) {
+        return switch (t) {
+            case TEXT -> Utf8.decode(b);
+            case BYTES -> b;
+            case DECIMAL -> Decimals.fromRow(b);
+            case JSON -> JsonCodec.decode(b);
+            default -> {
+                if (!t.isArray()) {
+                    throw new IllegalStateException(t + " is fixed-width");
+                }
+                yield arrayFrom(t.elementType(), b);
+            }
+        };
+    }
+
+    private static byte[] arrayBytes(ColumnType element, List<?> items) {
+        ByteWriter out = new ByteWriter();
+        int n = items.size();
+        Varint.write(out, n);
+        byte[] nulls = new byte[(n + 7) / 8];
+        for (int i = 0; i < n; i++) {
+            if (items.get(i) == null) {
+                nulls[i / 8] |= (byte) (1 << (i % 8));
+            }
+        }
+        out.writeBytes(nulls);
+        for (Object e : items) {
+            if (e == null) {
+                continue;
+            }
+            if (element.isFixedWidth()) {
+                writeFixed(out, element, e);
+            } else {
+                byte[] b = variableBytes(element, e);
+                Varint.write(out, b.length);
+                out.writeBytes(b);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static List<Object> arrayFrom(ColumnType element, byte[] bytes) {
+        ByteReader in = new ByteReader(bytes);
+        int n = Varint.readLength(in, ColumnType.MAX_ARRAY_LENGTH);
+        byte[] nulls = in.readBytes((n + 7) / 8);
+        for (int i = n; i < nulls.length * 8; i++) {
+            if ((nulls[i / 8] >> (i % 8) & 1) != 0) {
+                throw new MalformedException("null bit set past the last element");
+            }
+        }
+        List<Object> items = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            if (isNull(nulls, i)) {
+                items.add(null);
+            } else if (element.isFixedWidth()) {
+                items.add(readFixed(in, element));
+            } else {
+                int len = Varint.readLength(in, in.remaining());
+                items.add(fromVariableBytes(element, in.readBytes(len)));
+            }
+        }
+        if (in.hasRemaining()) {
+            throw new MalformedException(in.remaining() + " bytes after an array");
+        }
+        return Collections.unmodifiableList(items);
     }
 }

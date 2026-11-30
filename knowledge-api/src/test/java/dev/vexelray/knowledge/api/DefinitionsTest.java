@@ -85,10 +85,7 @@ final class DefinitionsTest {
         assertThrows(IllegalArgumentException.class, () -> ColumnType.TIMESTAMP.check(Instant.ofEpochSecond(0, 500)));
         assertThrows(IllegalArgumentException.class, () -> ColumnType.TIMESTAMP.check(Instant.MAX));
         assertThrows(IllegalArgumentException.class, () -> ColumnType.ID.check(Id.of(1, 1, 0x10000, 1)));
-        for (int reserved = 10; reserved < ColumnType.FIRST_UNRESERVED_CODE; reserved++) {
-            final int code = reserved;
-            assertThrows(IllegalArgumentException.class, () -> ColumnType.ofCode(code));
-        }
+        assertThrows(IllegalArgumentException.class, () -> ColumnType.ofCode(12), "12 is unused: arrays took 128 + n");
     }
 
     @Test

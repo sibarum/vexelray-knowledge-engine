@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.encoding;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Id;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -27,10 +28,15 @@ import java.util.UUID;
  *           has one encoding, above +∞;</li>
  *       <li>{@code text} (as UTF-8), {@code bytes}: each {@code 0x00} written as {@code 0x00 0xFF}, then the
  *           terminator {@code 0x00 0x01};</li>
- *       <li>{@code uuid}: its 16 bytes; {@code id}: its 12 bytes ({@link IdCodec}).</li>
+ *       <li>{@code uuid}: its 16 bytes; {@code id}: its 12 bytes ({@link IdCodec});</li>
+ *       <li>{@code decimal}: as {@link Decimals} describes;</li>
+ *       <li>an array: each element as {@code 0x01} then the element as a part, then the terminator {@code 0x00},
+ *           so arrays order element by element with a proper prefix first.</li>
  *     </ul>
  *   </li>
  * </ul>
+ *
+ * <p>{@code json} has no order and is never a key part.
  *
  * <p><b>The prefix property.</b> Because every part is self-delimiting, the encoding of a key's first <i>n</i> parts
  * is a byte prefix of the whole key's encoding, and the keys whose encodings begin with a key's encoding are exactly
@@ -46,6 +52,8 @@ public final class Keys {
     private static final int ESCAPE = 0x00;
     private static final int ESCAPED_ZERO = 0xFF;
     private static final int TERMINATOR = 0x01;
+    private static final int ELEMENT = 0x01;
+    private static final int ARRAY_END = 0x00;
 
     private Keys() {
     }
@@ -65,9 +73,13 @@ public final class Keys {
     /**
      * Appends one part.
      *
-     * @throws IllegalArgumentException if {@code value} is not a value of {@code type} ({@link ColumnType#check})
+     * @throws IllegalArgumentException if {@code value} is not a value of {@code type} ({@link ColumnType#check}), or
+     *                                  {@code type} has no order ({@code json})
      */
     public static void writePart(ByteWriter out, ColumnType type, Object value) {
+        if (!type.isOrdered()) {
+            throw new IllegalArgumentException(type + " has no order and cannot be part of a key");
+        }
         type.check(value);
         if (value == null) {
             out.writeByte(NULL);
@@ -91,6 +103,15 @@ public final class Keys {
             }
             case TIMESTAMP -> out.writeLong(ColumnType.toMicros((Instant) value) ^ Long.MIN_VALUE);
             case ID -> IdCodec.write(out, (Id) value);
+            case DECIMAL -> Decimals.writeKey(out, (BigDecimal) value);
+            case JSON -> throw new IllegalStateException("unreachable");
+            default -> {
+                for (Object e : (List<?>) value) {
+                    out.writeByte(ELEMENT);
+                    writePart(out, type.elementType(), e);
+                }
+                out.writeByte(ARRAY_END);
+            }
         }
     }
 
@@ -139,7 +160,31 @@ public final class Keys {
             case UUID -> new UUID(in.readLong(), in.readLong());
             case TIMESTAMP -> ColumnType.fromMicros(in.readLong() ^ Long.MIN_VALUE);
             case ID -> IdCodec.read(in);
+            case DECIMAL -> Decimals.readKey(in);
+            case JSON -> throw new MalformedException("json in a key");
+            default -> readArray(in, type);
         };
+    }
+
+    private static List<Object> readArray(ByteReader in, ColumnType type) {
+        List<Object> items = new ArrayList<>();
+        while (true) {
+            int b = in.readByte();
+            if (b == ARRAY_END) {
+                return java.util.Collections.unmodifiableList(items);
+            }
+            if (b != ELEMENT) {
+                throw new MalformedException("byte " + b + " in an array");
+            }
+            if (items.size() == ColumnType.MAX_ARRAY_LENGTH) {
+                throw new MalformedException("an array of more than " + ColumnType.MAX_ARRAY_LENGTH + " elements");
+            }
+            int code = in.peekByte();
+            if (code != NULL && code != type.elementType().code()) {
+                throw new MalformedException("type code " + code + " in a " + type);
+            }
+            items.add(readPart(in));
+        }
     }
 
     /**

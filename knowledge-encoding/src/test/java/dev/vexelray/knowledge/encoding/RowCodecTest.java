@@ -20,7 +20,7 @@ final class RowCodecTest {
     void rowsRoundTrip() {
         Random r = new Random(21);
         for (int i = 0; i < 20_000; i++) {
-            List<ColumnType> types = Values.randomTypes(r, 0, 20);
+            List<ColumnType> types = Values.randomRowTypes(r, 0, 20);
             Row row = Row.of(Values.randomValues(types, r));
             assertEquals(row, RowCodec.decode(types, RowCodec.encode(types, row)), types.toString());
         }
@@ -31,9 +31,9 @@ final class RowCodecTest {
     void aRowWrittenBeforeAColumnWasAddedReadsItAsNull() {
         Random r = new Random(22);
         for (int i = 0; i < 5_000; i++) {
-            List<ColumnType> before = Values.randomTypes(r, 1, 12);
+            List<ColumnType> before = Values.randomRowTypes(r, 1, 12);
             List<ColumnType> after = new ArrayList<>(before);
-            after.addAll(Values.randomTypes(r, 1, 6));
+            after.addAll(Values.randomRowTypes(r, 1, 6));
             List<Object> values = Values.randomValues(before, r);
             byte[] stored = RowCodec.encode(before, Row.of(values));
             List<Object> expected = new ArrayList<>(values);
@@ -59,7 +59,7 @@ final class RowCodecTest {
     void everyCutOrExtensionOfARowIsMalformed() {
         Random r = new Random(23);
         for (int i = 0; i < 3_000; i++) {
-            List<ColumnType> types = Values.randomTypes(r, 1, 10);
+            List<ColumnType> types = Values.randomRowTypes(r, 1, 10);
             byte[] bytes = RowCodec.encode(types, Row.of(Values.randomValues(types, r)));
             for (int cut = 0; cut < bytes.length; cut++) {
                 byte[] part = Arrays.copyOf(bytes, cut);
