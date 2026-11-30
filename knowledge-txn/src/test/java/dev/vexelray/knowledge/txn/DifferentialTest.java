@@ -105,6 +105,15 @@ final class DifferentialTest {
                     for (int k = 0; k < 1 + r.nextInt(2); k++) {
                         c.append(' ').append(r.nextInt(5));
                     }
+                    // Guards (slice 2 §7.4): a key, as a reference guards its target, or a range, as a delete
+                    // guards its referrers.
+                    for (int k = r.nextInt(3) == 0 ? 1 + r.nextInt(2) : 0; k > 0; k--) {
+                        long lo = r.nextInt(5);
+                        c.append(" g").append(lo);
+                        if (r.nextBoolean()) {
+                            c.append('-').append(lo + r.nextInt(3));
+                        }
+                    }
                     h.add(c.toString());
                 }
                 inFlight = true;
@@ -144,12 +153,20 @@ final class DifferentialTest {
                         List<CommitRequest> batch = new ArrayList<>();
                         for (int k = 1; k <= n; k++) {
                             String[] c = history.get(i + k).split(" ");
-                            long[] keys = new long[c.length - 7];
+                            List<Long> keys = new ArrayList<>();
+                            List<long[]> guards = new ArrayList<>();
                             for (int j = 7; j < c.length; j++) {
-                                keys[j - 7] = Long.parseLong(c[j]);
+                                if (c[j].startsWith("g")) {
+                                    String[] g = c[j].substring(1).split("-");
+                                    guards.add(g.length == 1 ? new long[] {Long.parseLong(g[0])}
+                                            : new long[] {Long.parseLong(g[0]), Long.parseLong(g[1])});
+                                } else {
+                                    keys.add(Long.parseLong(c[j]));
+                                }
                             }
                             batch.add(Bench.commit(Long.parseLong(c[1]), Long.parseLong(c[2]), Long.parseLong(c[3]),
-                                    Long.parseLong(c[4]), c[5].equals("1"), c[6].equals("1"), keys));
+                                    Long.parseLong(c[4]), c[5].equals("1"), c[6].equals("1"), guards,
+                                    keys.stream().mapToLong(Long::longValue).toArray()));
                         }
                         i += n;
                         List<String> line = new ArrayList<>();

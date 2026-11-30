@@ -1,18 +1,28 @@
 package dev.vexelray.knowledge.txn;
 
+import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.RefDef;
+import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.api.entity.EntityType;
+import dev.vexelray.knowledge.api.entity.Schema;
 import dev.vexelray.knowledge.encoding.Keys;
+import dev.vexelray.knowledge.encoding.RowCodec;
+import dev.vexelray.knowledge.expr.Compiled;
+import dev.vexelray.knowledge.expr.Compiler;
+import dev.vexelray.knowledge.expr.ExprException;
 import dev.vexelray.knowledge.index.BTreeIndex;
 import dev.vexelray.knowledge.index.SecondaryIndex;
+import dev.vexelray.knowledge.index.UniqueCheck;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
 import dev.vexelray.knowledge.storage.store.VersionStore;
@@ -21,9 +31,11 @@ import dev.vexelray.knowledge.time.Hlc;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -43,6 +55,8 @@ public final class Shard implements AutoCloseable {
     final IdGenerator generator;
     final Hlc hlc;
     final ShardSettings settings;
+    final Registry registry = new Registry();
+    private final Map<TableDef, List<NamedCheck>> compiledChecks = new ConcurrentHashMap<>();
     private final AtomicLong txnIds;
     /** Open snapshots and how many transactions hold each: what holds back the GC horizon. */
     private final ConcurrentSkipListMap<Timestamp, Integer> snapshots = new ConcurrentSkipListMap<>();
@@ -141,33 +155,31 @@ public final class Shard implements AutoCloseable {
                 if (schema.table(def.name()).isPresent()) {
                     throw new EngineException("table " + def.name() + " exists");
                 }
-                for (IndexDef i : def.indexes()) {
+                for (IndexDef i : def.allIndexes()) {
                     if (schema.index(i.name()).isPresent()) {
                         throw new EngineException("an index named " + i.name() + " exists");
                     }
                 }
-                int id;
-                try {
-                    id = catalog.nextId(store, at);
-                } catch (IOException e) {
-                    throw new EngineException("reading $sequence", e);
+                List<String> problems = Registration.validate(def, n -> schema.table(n).isPresent());
+                if (!problems.isEmpty()) {
+                    throw new EngineException(String.join("; ", problems));
                 }
-                if (id > Id.MAX_CLASSIFIER) {
-                    throw new EngineException("no catalog ids left");
-                }
-                // The table takes the next id, its indexes the ones after: a table's id is its rows' classifier,
-                // an index's is only its object id in the store.
-                List<Integer> indexIds = new ArrayList<>();
-                for (int k = 1; k <= def.indexes().size(); k++) {
-                    indexIds.add(id + k);
-                }
-                writes.add(new CommitRecord.Write(SystemObjects.TABLE, Catalog.tableKey(id),
-                        Catalog.encode(new Catalog.Table(id, def, indexIds))));
+                int id = nextId(at);
+                Catalog.Table t = created(id, def);
+                writes.add(new CommitRecord.Write(SystemObjects.TABLE, Catalog.tableKey(id), Catalog.encode(t)));
                 writes.add(new CommitRecord.Write(SystemObjects.SEQUENCE, Catalog.SEQUENCE_ROW,
-                        Catalog.sequenceValue(id + 1 + indexIds.size())));
+                        Catalog.sequenceValue(id + 1 + t.indexIds().size())));
             }
-            case Ddl.DropTable(String name) -> writes.add(CommitRecord.Write.delete(SystemObjects.TABLE,
-                    table(schema, name).catalogKey()));
+            case Ddl.DropTable(String name) -> {
+                Catalog.Table t = table(schema, name);
+                for (Map.Entry<Catalog.Table, RefDef> e : schema.referencesTo(name)) {
+                    if (e.getKey().id() != t.id()) {
+                        throw new EngineException("table " + name + " is referenced by " + e.getKey().def().name()
+                                + "." + e.getValue().column());
+                    }
+                }
+                writes.add(CommitRecord.Write.delete(SystemObjects.TABLE, t.catalogKey()));
+            }
             case Ddl.AddColumn(String name, String column, ColumnType type) -> {
                 Catalog.Table t = table(schema, name);
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
@@ -178,11 +190,186 @@ public final class Shard implements AutoCloseable {
                 List.of(), List.of(), List.of())));
     }
 
+    private int nextId(Timestamp at) {
+        int id;
+        try {
+            id = catalog.nextId(store, at);
+        } catch (IOException e) {
+            throw new EngineException("reading $sequence", e);
+        }
+        if (id > Id.MAX_CLASSIFIER) {
+            throw new EngineException("no catalog ids left");
+        }
+        return id;
+    }
+
+    /**
+     * A new table with catalog id {@code id}. Its indexes take the ids after it: a table's id is its rows'
+     * classifier, an index's is only its object id in the store.
+     */
+    private static Catalog.Table created(int id, TableDef def) {
+        List<Integer> indexIds = new ArrayList<>();
+        for (int k = 1; k <= def.allIndexes().size(); k++) {
+            indexIds.add(id + k);
+        }
+        return new Catalog.Table(id, def, indexIds);
+    }
+
+    /**
+     * Registers entity types (slice 2 plan §7.3) in one schema transaction. New tables are created; a compatible change
+     * to an existing one is applied, and a new index or check on it is built or checked over its rows at the
+     * transaction's snapshot, in the same commit. That commit guards the table's whole row range, so a row written
+     * after the snapshot refuses it and none is left out; writers whose snapshot is before it conflict on its
+     * catalog row, as with any schema change. Slice 2's T7 replaces this with online builds.
+     */
+    public Outcome register(Schema schema) {
+        List<EntityType<?>> types = List.copyOf(schema.types());
+        Timestamp at = hlc.now();
+        Catalog.Schema s = schema(at);
+        List<String> problems = new ArrayList<>();
+        Map<String, TableDef> changed = new LinkedHashMap<>();
+        java.util.Set<String> tables = new java.util.HashSet<>();
+        for (EntityType<?> type : types) {
+            TableDef generated = type.table();
+            if (!tables.add(generated.name())) {
+                problems.add("two types have table " + generated.name());
+                continue;
+            }
+            Optional<Catalog.Table> existing = s.table(generated.name());
+            if (existing.isEmpty()) {
+                changed.put(generated.name(), generated);
+            } else {
+                TableDef merged = Registration.merge(existing.get().def(), generated, problems);
+                if (!merged.equals(existing.get().def())) {
+                    changed.put(generated.name(), merged);
+                }
+            }
+        }
+        for (TableDef def : changed.values()) {
+            problems.addAll(Registration.validate(def, n -> changed.containsKey(n) || s.table(n).isPresent()));
+            for (IndexDef i : def.allIndexes()) {
+                s.index(i.name()).filter(e -> !e.getKey().def().name().equals(def.name())).ifPresent(e ->
+                        problems.add("index " + i.name() + " of " + def.name() + ": " + e.getKey().def().name()
+                                + " has an index of that name"));
+            }
+        }
+        if (!problems.isEmpty()) {
+            throw new EngineException("cannot register: " + String.join("; ", problems));
+        }
+        List<CommitRecord.Write> writes = new ArrayList<>();
+        List<CommitRequest.ReadItem> guards = new ArrayList<>();
+        int first = changed.isEmpty() ? 0 : nextId(at);
+        int next = first;
+        for (TableDef def : changed.values()) {
+            Optional<Catalog.Table> existing = s.table(def.name());
+            Catalog.Table t;
+            if (existing.isEmpty()) {
+                t = created(next, def);
+                next += 1 + t.indexIds().size();
+            } else {
+                Catalog.Table old = existing.get();
+                List<Integer> ids = new ArrayList<>();
+                for (IndexDef i : def.allIndexes()) {
+                    int id = old.indexId(i.name());
+                    ids.add(id >= 0 ? id : next++);
+                }
+                t = new Catalog.Table(old.id(), def, ids);
+                Optional<String> violated = fill(old, t, at, writes);
+                if (violated.isPresent()) {
+                    return new Outcome.ConstraintViolated(violated.get());
+                }
+                guards.add(new CommitRequest.RangeRead(old.id(), new byte[0], null));
+            }
+            if (next > Id.MAX_CLASSIFIER) {
+                throw new EngineException("no catalog ids left");
+            }
+            writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(), Catalog.encode(t)));
+        }
+        if (next != first) {
+            writes.add(new CommitRecord.Write(SystemObjects.SEQUENCE, Catalog.SEQUENCE_ROW,
+                    Catalog.sequenceValue(next)));
+        }
+        Outcome outcome = writes.isEmpty() ? new Outcome.Committed(at)
+                : await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
+                        guards, List.of(), List.of())));
+        if (outcome.committed()) {
+            registry.add(types);
+        }
+        return outcome;
+    }
+
+    /**
+     * Builds the indexes {@code now} adds to {@code old} over its rows at {@code at}, into {@code writes}, and checks
+     * those rows against the checks it adds.
+     *
+     * @return the constraint a row breaks, if one does
+     */
+    private Optional<String> fill(Catalog.Table old, Catalog.Table now, Timestamp at, List<CommitRecord.Write> writes) {
+        List<String> oldIndexes = old.def().allIndexes().stream().map(IndexDef::name).toList();
+        List<SecondaryIndex> added = indexes(now).stream().filter(i -> !oldIndexes.contains(i.def().name())).toList();
+        List<String> oldChecks = old.def().checks().stream().map(CheckDef::name).toList();
+        List<NamedCheck> checks = checks(now).stream().filter(k -> !oldChecks.contains(k.name())).toList();
+        if (added.isEmpty() && checks.isEmpty()) {
+            return Optional.empty();
+        }
+        List<Map.Entry<Id, Row>> rows = new ArrayList<>();
+        try (VersionStore.Cursor c = store.scan(old.id(), new byte[0], null, at)) {
+            while (c.next()) {
+                rows.add(Map.entry((Id) Keys.decode(c.key()).getFirst(),
+                        RowCodec.decode(now.def().types(), c.value())));
+            }
+        } catch (IOException e) {
+            throw new EngineException("scanning " + old.def().name(), e);
+        }
+        TableDef def = now.def();
+        for (Map.Entry<Id, Row> r : rows) {
+            for (NamedCheck k : checks) {
+                if (k.check().violated((source, column) -> r.getValue().get(def.columnIndex(column)))) {
+                    return Optional.of("check " + def.name() + "." + k.name() + " fails for " + r.getKey());
+                }
+            }
+        }
+        for (SecondaryIndex index : added) {
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (Map.Entry<Id, Row> r : rows) {
+                Optional<UniqueCheck> u = index.uniqueCheck(r.getKey(), r.getValue());
+                if (u.isPresent() && !seen.add(java.util.HexFormat.of().formatHex(u.get().prefix()))) {
+                    return Optional.of(u.get().description() + " is not unique in the rows already stored");
+                }
+            }
+            writes.addAll(index.rebuild(rows.iterator()));
+        }
+        return Optional.empty();
+    }
+
+    /** A table's check constraint, compiled. */
+    record NamedCheck(String name, Compiled check) {
+    }
+
+    /** The checks of {@code table}, compiled once per definition. */
+    List<NamedCheck> checks(Catalog.Table table) {
+        if (table.def().checks().isEmpty()) {
+            return List.of();
+        }
+        return compiledChecks.computeIfAbsent(table.def(), def -> {
+            List<NamedCheck> out = new ArrayList<>();
+            for (CheckDef k : def.checks()) {
+                try {
+                    out.add(new NamedCheck(k.name(), Compiler.predicate(Catalog.checkExpr(k), Registration.scope(def))));
+                } catch (ExprException | IllegalArgumentException e) {
+                    throw new EngineException("check " + def.name() + "." + k.name() + ": " + e.getMessage(), e);
+                }
+            }
+            return List.copyOf(out);
+        });
+    }
+
     /** The indexes of {@code table}, as the B-tree plugin makes them: registered here in code (slice 1 plan §7.6). */
     List<SecondaryIndex> indexes(Catalog.Table table) {
         List<SecondaryIndex> out = new ArrayList<>();
-        for (int i = 0; i < table.def().indexes().size(); i++) {
-            out.add(BTreeIndex.PLUGIN.create(table.indexIds().get(i), table.def().indexes().get(i), table.def(),
+        List<IndexDef> all = table.def().allIndexes();
+        for (int i = 0; i < all.size(); i++) {
+            out.add(BTreeIndex.PLUGIN.create(table.indexIds().get(i), all.get(i), table.def(),
                     sequencer::appliedWatermark));
         }
         return out;
@@ -249,9 +436,16 @@ public final class Shard implements AutoCloseable {
     /** Names a key for a conflict: a table and a row's ID where it is one. */
     String describe(int objectId, byte[] key) {
         try {
-            Catalog.Table t = catalog.at(store, Timestamp.MAX).byId().get(objectId);
+            Catalog.Schema s = catalog.at(store, Timestamp.MAX);
+            Catalog.Table t = s.byId().get(objectId);
             if (t != null) {
                 return t.def().name() + " " + Keys.decode(key).getFirst();
+            }
+            for (Catalog.Table table : s.byName().values()) {
+                int i = table.indexIds().indexOf(objectId);
+                if (i >= 0) {
+                    return "index " + table.def().allIndexes().get(i).name() + " " + Keys.decode(key);
+                }
             }
         } catch (IOException | RuntimeException e) {
             // fall through to the raw form

@@ -257,6 +257,37 @@ public final class VersionStore implements Closeable {
         return v == null ? null : v.ts();
     }
 
+    /**
+     * The commit timestamp of the newest version of any key of {@code objectId} in {@code [from, to)}, tombstones
+     * included; {@code null} if there is none. What a range guard asks (slice 2 plan §7.4): was anything in this
+     * range written after a snapshot? GC keeps every version above the horizon, which is at or below every open
+     * snapshot, so a write after a snapshot still being validated is never collected away.
+     *
+     * @param to the exclusive end; {@code null} for the end of the object
+     */
+    public Timestamp newestTimestampIn(int objectId, byte[] from, byte[] to) throws IOException {
+        try (Held held = hold()) {
+            List<Iterator<Version>> its = new ArrayList<>();
+            Version start = Version.seek(objectId, from, Timestamp.MAX);
+            for (VersionSource s : held.sources()) {
+                its.add(s.from(start));
+            }
+            Timestamp newest = null;
+            for (MergeIterator m = new MergeIterator(its); m.hasNext(); ) {
+                Version v = m.next();
+                if (v.objectId() != objectId || (to != null && Arrays.compareUnsigned(v.key(), to) >= 0)) {
+                    break;
+                }
+                if (newest == null || v.ts().isAfter(newest)) {
+                    newest = v.ts();
+                }
+            }
+            return newest;
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
     /** The newest version of {@code key} at or below {@code at}, a tombstone included; {@code null} if none. */
     public Version version(int objectId, byte[] key, Timestamp at) throws IOException {
         try (Held held = hold()) {

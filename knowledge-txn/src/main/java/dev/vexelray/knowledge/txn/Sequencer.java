@@ -42,7 +42,7 @@ import java.util.concurrent.locks.ReentrantLock;
  *       commit timestamp (a trusted one clamped to {@code max(stamp, now − δ)}), a trusted client over an untrusted
  *       one, the lower transaction id;</li>
  *   <li>validates in rank order: a commit conflicts with any version committed after its snapshot on a key it writes
- *       or guards, including versions in flight and accepted earlier in the batch;</li>
+ *       or guards, or in a range it guards, including versions in flight and accepted earlier in the batch;</li>
  *   <li>stamps each accepted commit above the clock, the trusted client's stamp, and the timestamp cache of every key
  *       it writes, so every commit timestamp is above the clock and the log stays in timestamp order;</li>
  *   <li>appends the accepted commits to the log and forces once (group commit), applies them, and only then answers,
@@ -264,12 +264,29 @@ public final class Sequencer {
         for (CommitRecord.Write w : c.writes()) {
             keys.add(new CommitRequest.ObjectKey(w.objectId(), w.key()));
         }
-        keys.addAll(c.guards());
+        List<CommitRequest.RangeRead> ranges = new ArrayList<>();
+        for (CommitRequest.ReadItem g : c.guards()) {
+            switch (g) {
+                case CommitRequest.KeyRead(int o, byte[] k) -> keys.add(new CommitRequest.ObjectKey(o, k));
+                case CommitRequest.RangeRead r -> ranges.add(r);
+            }
+        }
         for (CommitRequest.ObjectKey k : keys) {
             Timestamp newest = latest(store.newestTimestamp(k.objectId(), k.key()),
                     latest(inFlightKeys.get(k), accepted.get(k)));
             if (newest != null && newest.isAfter(c.snapshot())) {
                 rows.add(describer.describe(k.objectId(), k.key()));
+                winner = latest(winner, newest);
+            }
+        }
+        // A range guard (the model's guarded): any version in the range after the snapshot, committed, in flight or
+        // accepted earlier in the batch.
+        for (CommitRequest.RangeRead r : ranges) {
+            Timestamp newest = store.newestTimestampIn(r.objectId(), r.from(), r.to());
+            newest = latest(newest, newestIn(inFlightKeys, r));
+            newest = latest(newest, newestIn(accepted, r));
+            if (newest != null && newest.isAfter(c.snapshot())) {
+                rows.add("the range from " + describer.describe(r.objectId(), r.from()));
                 winner = latest(winner, newest);
             }
         }
@@ -589,6 +606,16 @@ public final class Sequencer {
                     new String(in.readBytes(Varint.readLength(in, in.remaining())), StandardCharsets.UTF_8));
             default -> throw new MalformedException("outcome tag " + tag);
         };
+    }
+
+    private static Timestamp newestIn(Map<CommitRequest.ObjectKey, Timestamp> written, CommitRequest.RangeRead r) {
+        Timestamp newest = null;
+        for (Map.Entry<CommitRequest.ObjectKey, Timestamp> e : written.entrySet()) {
+            if (r.covers(e.getKey().objectId(), e.getKey().key())) {
+                newest = latest(newest, e.getValue());
+            }
+        }
+        return newest;
     }
 
     private static Timestamp latest(Timestamp a, Timestamp b) {

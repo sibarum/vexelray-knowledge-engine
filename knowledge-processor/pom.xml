@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>dev.vexelray.knowledge</groupId>
+        <artifactId>vexelray-knowledge-engine</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>knowledge-processor</artifactId>
+
+    <description>
+        The annotation processor (slice 2 plan §7.2): per @Entity record, a metamodel class holding its EntityType
+        (table definition and straight-line codec) and its columns; per package, a Schema. On the annotation-processor
+        path only, never a runtime dependency. It uses knowledge-expr at compile time to parse and type @Check
+        expressions, so a bad check fails the build.
+    </description>
+
+    <dependencies>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-expr</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <!-- Its own services file must not make it process itself. -->
+                    <proc>none</proc>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

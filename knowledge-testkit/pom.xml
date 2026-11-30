@@ -22,5 +22,24 @@
             <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-shard</artifactId>
         </dependency>
+        <!-- On the test classpath only, so it compiles the test entities (slice 2 §7.2); never a runtime dependency. -->
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-processor</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <!-- JDK 23+ runs processors found on the class path only when asked. -->
+                    <proc>full</proc>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
 </project>

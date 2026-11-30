@@ -6,27 +6,38 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * A table: its columns, in order, and its secondary indexes. Every row also has an entity ID ({@link Id}), which is
- * not a column: it is the row's identity and its storage key.
+ * A table: its columns, in order, its secondary indexes, its references and its check constraints. Every row also
+ * has an entity ID ({@link Id}), which is not a column: it is the row's identity and its storage key.
  *
  * <pre>{@code
  * TableDef person = TableDef.builder("person")
  *         .column("name", ColumnType.TEXT).notNull()
  *         .column("email", ColumnType.TEXT)
+ *         .column("age", ColumnType.INT4)
+ *         .column("team", ColumnType.ID).references("team", DeleteRule.SET_NULL)
  *         .uniqueIndex("person_email", "email")
+ *         .check("adult", "(>= age 18)")
  *         .build();
  * }</pre>
  *
- * @param name    the table's name, unique in the database
- * @param columns its columns in order; at least one, names unique
- * @param indexes its secondary indexes; each names only its table's columns
+ * <p>Each reference gets a reverse index ({@link #reverseIndex}), named {@code <table>__<column>}, which the engine
+ * maintains like any other: {@link #allIndexes} lists the declared indexes, then the reverse ones.
+ *
+ * @param name       the table's name, unique in the database
+ * @param columns    its columns in order; at least one, names unique
+ * @param indexes    its declared secondary indexes; each names only its table's columns
+ * @param references its references, at most one per column, each on an {@code id} column
+ * @param checks     its check constraints, names unique
  */
-public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> indexes) {
+public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> indexes, List<RefDef> references,
+                       List<CheckDef> checks) {
 
     public TableDef {
         Names.check("table", name);
         columns = List.copyOf(columns);
         indexes = List.copyOf(indexes);
+        references = List.copyOf(references);
+        checks = List.copyOf(checks);
         if (columns.isEmpty()) {
             throw new IllegalArgumentException("table " + name + " has no columns");
         }
@@ -36,8 +47,29 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
                 throw new IllegalArgumentException("table " + name + " has two columns named " + c.name());
             }
         }
+        Set<String> referring = new HashSet<>();
+        for (RefDef r : references) {
+            ColumnDef c = columns.stream().filter(d -> d.name().equals(r.column())).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException(
+                            "reference " + r.column() + " names no column of " + name));
+            if (c.type() != ColumnType.ID) {
+                throw new IllegalArgumentException("reference " + name + "." + r.column() + " is of type "
+                        + c.type() + ", not id");
+            }
+            if (!referring.add(r.column())) {
+                throw new IllegalArgumentException("column " + name + "." + r.column() + " has two references");
+            }
+            if (r.onDelete() == DeleteRule.SET_NULL && c.notNull()) {
+                throw new IllegalArgumentException("reference " + name + "." + r.column()
+                        + " is SET_NULL on delete but NOT NULL");
+            }
+        }
         Set<String> indexNames = new HashSet<>();
-        for (IndexDef i : indexes) {
+        List<IndexDef> all = new ArrayList<>(indexes);
+        for (RefDef r : references) {
+            all.add(reverseIndexOf(name, r));
+        }
+        for (IndexDef i : all) {
             if (!indexNames.add(i.name())) {
                 throw new IllegalArgumentException("table " + name + " has two indexes named " + i.name());
             }
@@ -50,6 +82,17 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
                 }
             }
         }
+        Set<String> checkNames = new HashSet<>();
+        for (CheckDef k : checks) {
+            if (!checkNames.add(k.name())) {
+                throw new IllegalArgumentException("table " + name + " has two checks named " + k.name());
+            }
+        }
+    }
+
+    /** A table with no references or checks, as slice 1 has them. */
+    public TableDef(String name, List<ColumnDef> columns, List<IndexDef> indexes) {
+        this(name, columns, indexes, List.of(), List.of());
     }
 
     /** A table definition built column by column. */
@@ -67,14 +110,37 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
         throw new IllegalArgumentException("table " + name + " has no column " + column);
     }
 
+    /** Whether it has a column named {@code column}. */
+    public boolean hasColumn(String column) {
+        return columns.stream().anyMatch(c -> c.name().equals(column));
+    }
+
     /** The columns' types, in order: what the row codec needs. */
     public List<ColumnType> types() {
         return columns.stream().map(ColumnDef::type).toList();
     }
 
+    /** The reverse index of reference {@code r}: non-unique, on its column, named {@code <table>__<column>}. */
+    public IndexDef reverseIndex(RefDef r) {
+        return reverseIndexOf(name, r);
+    }
+
+    private static IndexDef reverseIndexOf(String table, RefDef r) {
+        return new IndexDef(table + "__" + r.column(), List.of(r.column()), false);
+    }
+
+    /** Every index the engine maintains for the table: the declared ones, then one reverse index per reference. */
+    public List<IndexDef> allIndexes() {
+        List<IndexDef> all = new ArrayList<>(indexes);
+        for (RefDef r : references) {
+            all.add(reverseIndex(r));
+        }
+        return List.copyOf(all);
+    }
+
     /**
      * Checks that {@code row} may be stored in this table: one value per column, each of its column's type, and no
-     * {@code null} in a {@code NOT NULL} column.
+     * {@code null} in a {@code NOT NULL} column. References and checks are the engine's, at commit.
      *
      * @return {@code row}
      * @throws IllegalArgumentException if it may not
@@ -97,7 +163,7 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
     public TableDef withColumn(String column, ColumnType type) {
         List<ColumnDef> more = new ArrayList<>(columns);
         more.add(new ColumnDef(column, type, false));
-        return new TableDef(name, more, indexes);
+        return new TableDef(name, more, indexes, references, checks);
     }
 
     /** Builds a {@link TableDef}. */
@@ -106,6 +172,8 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
         private final String name;
         private final List<ColumnDef> columns = new ArrayList<>();
         private final List<IndexDef> indexes = new ArrayList<>();
+        private final List<RefDef> references = new ArrayList<>();
+        private final List<CheckDef> checks = new ArrayList<>();
 
         private Builder(String name) {
             Names.check("table", name);
@@ -120,12 +188,23 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
 
         /** Makes the column added last {@code NOT NULL}. */
         public Builder notNull() {
-            if (columns.isEmpty()) {
-                throw new IllegalStateException("notNull() before any column");
-            }
-            ColumnDef last = columns.removeLast();
+            ColumnDef last = last("notNull()");
+            columns.removeLast();
             columns.add(new ColumnDef(last.name(), last.type(), true));
             return this;
+        }
+
+        /** Makes the column added last, an {@code id} column, a reference to {@code target}. */
+        public Builder references(String target, DeleteRule onDelete) {
+            references.add(new RefDef(last("references()").name(), target, onDelete));
+            return this;
+        }
+
+        private ColumnDef last(String what) {
+            if (columns.isEmpty()) {
+                throw new IllegalStateException(what + " before any column");
+            }
+            return columns.getLast();
         }
 
         /** Adds a unique index over {@code columns}. */
@@ -140,8 +219,14 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
             return this;
         }
 
+        /** Adds a check constraint, an expression in the IR's text form. */
+        public Builder check(String check, String expr) {
+            checks.add(new CheckDef(check, expr));
+            return this;
+        }
+
         public TableDef build() {
-            return new TableDef(name, columns, indexes);
+            return new TableDef(name, columns, indexes, references, checks);
         }
     }
 }

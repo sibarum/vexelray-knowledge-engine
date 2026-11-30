@@ -7,6 +7,7 @@ import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.api.entity.Schema;
 import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.txn.Shard;
@@ -45,6 +46,11 @@ public final class ShardEngine implements Engine {
     @Override
     public Outcome ddl(Ddl ddl) {
         return shard.ddl(ddl);
+    }
+
+    @Override
+    public Outcome register(Schema schema) {
+        return shard.register(schema);
     }
 
     @Override

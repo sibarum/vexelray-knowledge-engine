@@ -17,13 +17,15 @@ import java.util.List;
  * @param trusted        whether the client holds {@code TRUSTED_CLOCK}
  * @param priority       whether it holds {@code COMMIT_PRIORITY}
  * @param writes         what it writes
- * @param guards         keys it does not write but that must not have changed since its snapshot, such as the
- *                       definitions of the tables it writes; validated like writes
+ * @param guards         keys and ranges it does not write but that must not have changed since its snapshot: the
+ *                       definitions of the tables it writes, the rows it references, the reverse-index ranges of
+ *                       the rows it deletes (slice 2 plan §7.4); validated like writes, as the model's
+ *                       {@code guards}
  * @param reads          what it read, as {@link ReadItem}s: recorded for {@code SERIALIZABLE}, not validated yet
  * @param unique         the unique indexes its rows must not collide in, checked at validation
  */
 public record CommitRequest(long txnId, byte[] idempotencyKey, Timestamp snapshot, Timestamp stamp, boolean trusted,
-                            boolean priority, List<CommitRecord.Write> writes, List<ObjectKey> guards,
+                            boolean priority, List<CommitRecord.Write> writes, List<ReadItem> guards,
                             List<ReadItem> reads, List<UniqueCheck> unique) {
 
     public CommitRequest {
@@ -62,5 +64,11 @@ public record CommitRequest(long txnId, byte[] idempotencyKey, Timestamp snapsho
 
     /** A scan of {@code [from, to)}; {@code to == null} for the end of the object. */
     public record RangeRead(int objectId, byte[] from, byte[] to) implements ReadItem {
+
+        /** Whether {@code key} of object {@code object} is in the range. */
+        public boolean covers(int object, byte[] key) {
+            return object == objectId && Arrays.compareUnsigned(key, from) >= 0
+                    && (to == null || Arrays.compareUnsigned(key, to) < 0);
+        }
     }
 }

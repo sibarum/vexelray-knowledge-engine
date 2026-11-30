@@ -5,6 +5,7 @@ import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.index.BTreeIndex;
+import dev.vexelray.knowledge.processor.EntityProcessor;
 import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.testkit.LocalDriver;
@@ -57,18 +58,21 @@ final class GuardsTest {
             new Module("knowledge-api", Id.class, Set.of("api")),
             new Module("knowledge-encoding", Keys.class, Set.of("encoding", "api")),
             new Module("knowledge-expr", Compiler.class, Set.of("expr", "encoding", "api")),
+            // Compile time only: no other module may name it (guard 7 of slice 2 §9 at the class level).
+            new Module("knowledge-processor", EntityProcessor.class, Set.of("processor", "expr", "encoding", "api")),
             new Module("knowledge-time", Hlc.class, Set.of("time", "api")),
             new Module("knowledge-storage", FileIO.class, Set.of("storage", "encoding", "time", "api")),
             new Module("knowledge-index", BTreeIndex.class,
                     Set.of("index", "storage", "encoding", "time", "api")),
             new Module("knowledge-txn", Sequencer.class,
-                    Set.of("txn", "index", "storage", "encoding", "time", "api")),
+                    Set.of("txn", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-shard", ShardEngine.class,
-                    Set.of("shard", "txn", "index", "storage", "encoding", "time", "api")),
+                    Set.of("shard", "txn", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-testkit", LocalDriver.class,
-                    Set.of("testkit", "shard", "txn", "index", "storage", "encoding", "time", "api")),
+                    Set.of("testkit", "shard", "txn", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-acceptance", Workload.class,
-                    Set.of("acceptance", "testkit", "shard", "txn", "index", "storage", "encoding", "time", "api")));
+                    Set.of("acceptance", "testkit", "shard", "txn", "index", "expr", "storage", "encoding", "time",
+                            "api")));
 
     static final String ENGINE = "dev/vexelray/knowledge/";
 

@@ -1,6 +1,6 @@
 # Slice 2: objects and queries
 
-Status: **in progress**: T0, T1 and T2 done (2026-11-29). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
+Status: **in progress**: T0 to T4 done (2026-11-29). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
 [slice 1](slice-1-single-node-core.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -125,7 +125,7 @@ New modules, and what changes in slice 1's:
 | Module | Contents | Depends on |
 |---|---|---|
 | `knowledge-api` | Adds: `@Entity`, `@Id`, `@Parent`, `@Nullable`, `@OnDelete`, `@Check`, `@Index`, `@Decimal`; `Ref<T>`, `Extension<B>`, `Json`; the `EntityType<T>` interface the processor implements; the typed `Txn` methods (§6); the query IR (`dev.vexelray.knowledge.api.query`) and the typed query builder | JDK only |
-| `knowledge-processor` *(new)* | The annotation processor: per entity, a codec, a `TableDef`, a metamodel class (`Person_`); per module, a `Schema` listing its types | `-api` (compile time only) |
+| `knowledge-processor` *(new)* | The annotation processor: per entity, a codec, a `TableDef`, a metamodel class (`Person_`); per module, a `Schema` listing its types | `-api`, `-expr` (compile time only) |
 | `knowledge-expr` *(new)* | Typing and evaluation of the IR's scalar expressions; the IR's binary and text forms | `-api`, `-encoding` (varints, the row codec for literals) |
 | `knowledge-encoding` | Adds key and row encodings for `decimal`, arrays and `json` | `-api` |
 | `knowledge-txn` | Adds range guards, reference and delete-rule maintenance, check constraints, hierarchy keys and the ID index, extension tables, online index builds, schema registration | `-index`, `-expr` |
@@ -238,6 +238,29 @@ extension of a non-entity; a check that does not parse or type (§7.5); a cycle 
 The emitter is plain string building, as `intrabuf-processor` and `vexelray-runtime-processor` do; no code
 generation library.
 
+As built in T3:
+
+- **One generated class per entity, `<Type>_`**, holding the metamodel fields and `TYPE`, whose private nested class
+  implements `EntityType<T>`; there is no separate `<Type>Entity`. A nested record `Outer.Person` gets `Outer_Person_`.
+  `EntityType` also gives `javaType()`, which `Txn.put(entity)` finds the type by (`getClass()`, not reflection).
+- **`RefColumn<E, T>` names its target by table**, not by the target's `EntityType`, so two metamodels referring to
+  each other never wait on each other's class initialisation. `Column<E, V>` and `RefColumn` carry no query methods
+  yet; T8 adds them.
+- **Names:** the table is `@Entity(table)` or the record's simple name in snake case (`OrderLine` is `order_line`);
+  columns are component names, embedded ones `<component>_<field>`. The schema is named after the package's last
+  segment, written in the round that found the package's entities.
+- **The processor depends on `knowledge-expr`** (not on `-api` alone, as §5 had it), to parse and type `@Check` at
+  compile time. Generated code references only `knowledge-api` and the JDK; its helpers are in
+  `dev.vexelray.knowledge.api.entity.Codecs`. The annotations are in that package too, so `@Id` does not clash with
+  the `Id` value type.
+- **Refused besides §7.2's list:** a generic or private entity, one with no column besides its `@Id`, `@Nullable` on a
+  primitive, `SET_NULL` on a reference that is not `@Nullable`, `@OnDelete` off a `Ref`, `@Decimal` off a
+  `BigDecimal`, an index over a missing or `json` column, a `List` of `Json`, an entity as a component (use `Ref`),
+  and **a `@Nullable` embedded record**, for now: its null and a record of nulls would store alike.
+- **`@Decimal` is checked in the generated `toRow`**, so only typed writes enforce it; the bound is not in the
+  catalog. A value is never rounded.
+- `@Parent` and `Extension<B>` are T5's and T6's.
+
 ### 7.3 Registration and schema evolution (`knowledge-txn`)
 
 `engine.register(schema)` is one DDL transaction. For each type it compares the generated `TableDef` with the
@@ -250,6 +273,24 @@ generation library.
 
 A table's classifier is its catalog id, assigned on creation; generated code never knows it. The registered schema
 keeps the map from `EntityType` to classifier, which is what checks a `Ref<T>`'s classifier on every write and read.
+
+As built in T3:
+
+- **New indexes and checks on a populated table are built in the registering commit**, not online: the commit scans
+  the table at its snapshot, writes the new indexes' entries or checks the rows, and carries a **range guard over the
+  whole table**, so a row written after the snapshot refuses it (a `Conflict`; retry) and none is left out. A unique
+  index or a check the stored rows break makes the outcome `ConstraintViolated`, and nothing is applied. T7 replaces
+  this with the online build of §7.7.
+- **Stored column order is kept**: a new column goes at the end of the `$table` row whatever its place in the record,
+  and the shard maps between the generated order and the stored one by name.
+- **Refused:** a removed, retyped or renamed component, a nullability change, a new `NOT NULL` component, a removed or
+  changed index or check, a changed reference (target or rule), a column becoming a reference, two types of one
+  table. A new nullable reference column is compatible: its rows are all null, so its reverse index starts empty.
+- Registration is held by the engine in memory, by record class and by table, until it closes; the catalog is what
+  persists. A type whose columns no longer match its table (an older version after a newer one registered) is
+  refused at `put` and `get`.
+- `Ddl.createTable` takes references and checks too (`TableDef.Builder.references`, `.check`), validated the same
+  way; `Ddl.dropTable` refuses a table another table refers to.
 
 ### 7.4 References (`knowledge-txn`)
 
@@ -273,6 +314,24 @@ A check is a boolean IR expression over one entity's own columns, stored in its 
 It is evaluated at write time on the new row, like `NOT NULL`; `NULL` passes, as in SQL. Its source in `@Check` is
 the IR's text form (§7.8), parsed and typed by the processor so a bad check fails the build, and again by the engine
 when it registers the type.
+
+As built in T4 (§7.4 and §7.5):
+
+- **References and checks are checked at commit, against the transaction's final writes**, not at each write, so
+  entities may be written in any order (a person before its team) and a row broken only on the way passes. A
+  reference's classifier is checked at write time. Each written reference adds a key guard on its target; each
+  deleted row adds a range guard over the reverse-index range of every reference to its table, whatever the rule.
+  `CASCADE` and `SET_NULL` are applied when the delete is written, through the reverse index in the transaction's
+  view; `RESTRICT` is the commit-time check that no referrer is left. A violation is `ConstraintViolated`, naming it.
+- **A reverse index is an ordinary B-tree index** named `<table>__<column>`, derived by `TableDef` from each
+  `RefDef` (`allIndexes()` lists the declared indexes, then the reverse ones). Its entries are maintained with the
+  row like any index's.
+- **Guards are `ReadItem`s** in `CommitRequest.guards`, as in the model: a key guard is a `KeyRead`, a range guard a
+  `RangeRead`. A range guard conflicts with any version in the range after the snapshot, tombstones included
+  (`VersionStore.newestTimestampIn`), in flight or accepted earlier in the batch.
+- **`$table` format 3** adds references and checks (as IR bytes, `IrCodec`); format 2 rows still read.
+- **The check's text is canonical once stored**: the catalog gives back `IrText.print` of its IR, and registration
+  compares checks in that form.
 
 ### 7.6 Hierarchies and extensions (`knowledge-txn`)
 
@@ -444,6 +503,11 @@ Slice 1's four guards hold, with the new modules placed in the dependency order 
    only).
 
 Each is shown red on a planted violation.
+
+So far (T3): `knowledge-processor` is in the guards' module list, so guards 1–4 cover it and no other module may name
+it, which is guard 7 at the class level. Guard 6 and the POM-level check of guard 7 come with T10, when
+`knowledge-acceptance` has generated code to scan. Until then it holds by construction: the emitter writes only
+`knowledge-api` and JDK names.
 
 ---
 

@@ -60,12 +60,23 @@ final class Bench implements AutoCloseable {
     /** The model's {@code Commit}: id, idempotency key, snapshot, stamp, trusted, priority, keys written. */
     static CommitRequest commit(long id, long idem, long snapshot, long stamp, boolean trusted, boolean priority,
                                 long... writes) {
+        return commit(id, idem, snapshot, stamp, trusted, priority, List.of(), writes);
+    }
+
+    /** The same with guards: {@code {k}} guards key {@code k}, {@code {lo, hi}} the keys {@code lo..hi}. */
+    static CommitRequest commit(long id, long idem, long snapshot, long stamp, boolean trusted, boolean priority,
+                                List<long[]> guards, long... writes) {
         List<CommitRecord.Write> ws = new ArrayList<>();
         for (long k : writes) {
             ws.add(new CommitRecord.Write(OBJECT, key(k), key(id)));
         }
+        List<CommitRequest.ReadItem> gs = new ArrayList<>();
+        for (long[] g : guards) {
+            gs.add(g.length == 1 ? new CommitRequest.KeyRead(OBJECT, key(g[0]))
+                    : new CommitRequest.RangeRead(OBJECT, key(g[0]), key(g[1] + 1)));
+        }
         return new CommitRequest(id, key(idem), NatClock.ts(snapshot), NatClock.ts(stamp), trusted, priority, ws,
-                List.of(), List.of(), List.of());
+                gs, List.of(), List.of());
     }
 
     /** Decides a batch and publishes it: the model's {@code step}. Outcomes by commit id. */

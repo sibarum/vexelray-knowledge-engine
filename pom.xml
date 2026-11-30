@@ -29,6 +29,8 @@
         <module>knowledge-encoding</module>
         <!-- The plan IR's expressions typed and evaluated; the IR's binary and text forms. -->
         <module>knowledge-expr</module>
+        <!-- The annotation processor: @Entity records to metamodels, codecs and schemas. Compile time only. -->
+        <module>knowledge-processor</module>
         <!-- Hlc, Timestamp, PhysicalClock, TimestampCache. -->
         <module>knowledge-time</module>
         <!-- FileIO, the log, memtable, segments, manifest, merge, flusher and compactor (step-driven), recovery. -->
@@ -85,6 +87,11 @@
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-expr</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-processor</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

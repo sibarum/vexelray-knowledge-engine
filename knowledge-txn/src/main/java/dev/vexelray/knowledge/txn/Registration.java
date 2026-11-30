@@ -1,0 +1,176 @@
+package dev.vexelray.knowledge.txn;
+
+import dev.vexelray.knowledge.api.CheckDef;
+import dev.vexelray.knowledge.api.ColumnDef;
+import dev.vexelray.knowledge.api.IndexDef;
+import dev.vexelray.knowledge.api.RefDef;
+import dev.vexelray.knowledge.api.TableDef;
+import dev.vexelray.knowledge.expr.Compiler;
+import dev.vexelray.knowledge.expr.ExprException;
+import dev.vexelray.knowledge.expr.IrText;
+import dev.vexelray.knowledge.expr.Scope;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.function.Predicate;
+
+/**
+ * Schema compatibility (slice 2 plan §4, §7.3): what registering a generated table definition over a stored one
+ * changes, or why it may not. Components are matched by name. Compatible: a new nullable column (a new reference
+ * column among them), a new index, a new check. Anything else is refused, each difference described.
+ */
+final class Registration {
+
+    private Registration() {
+    }
+
+    /**
+     * The stored table with the generated one's compatible additions: its columns where they were and new ones at the
+     * end, its indexes, references and checks and the new ones after them.
+     *
+     * @param problems where each incompatible difference is added
+     * @return the merged definition, equal to {@code stored} if nothing changes
+     */
+    static TableDef merge(TableDef stored, TableDef generated, List<String> problems) {
+        String t = stored.name();
+        List<ColumnDef> columns = new ArrayList<>(stored.columns());
+        for (ColumnDef c : stored.columns()) {
+            Optional<ColumnDef> g = column(generated, c.name());
+            if (g.isEmpty()) {
+                problems.add(t + "." + c.name() + ": removed");
+            } else if (g.get().type() != c.type()) {
+                problems.add(t + "." + c.name() + ": " + name(c) + " → " + name(g.get()));
+            } else if (g.get().notNull() != c.notNull()) {
+                problems.add(t + "." + c.name() + ": " + nullability(c) + " → " + nullability(g.get()));
+            }
+        }
+        List<String> added = new ArrayList<>();
+        for (ColumnDef g : generated.columns()) {
+            if (!stored.hasColumn(g.name())) {
+                if (g.notNull()) {
+                    problems.add(t + "." + g.name() + ": added, but not nullable");
+                }
+                columns.add(g);
+                added.add(g.name());
+            }
+        }
+        List<RefDef> references = new ArrayList<>(stored.references());
+        for (RefDef r : stored.references()) {
+            Optional<RefDef> g = generated.references().stream().filter(x -> x.column().equals(r.column())).findFirst();
+            if (g.isEmpty()) {
+                if (generated.hasColumn(r.column())) {
+                    problems.add(t + "." + r.column() + ": no longer a reference to " + r.target());
+                }
+            } else if (!g.get().equals(r)) {
+                problems.add(t + "." + r.column() + ": " + describe(r) + " → " + describe(g.get()));
+            }
+        }
+        for (RefDef g : generated.references()) {
+            if (stored.references().stream().noneMatch(r -> r.column().equals(g.column()))) {
+                if (added.contains(g.column())) {
+                    references.add(g);
+                } else if (stored.hasColumn(g.column())) {
+                    problems.add(t + "." + g.column() + ": became " + describe(g));
+                }
+            }
+        }
+        List<IndexDef> indexes = new ArrayList<>(stored.indexes());
+        for (IndexDef i : stored.indexes()) {
+            Optional<IndexDef> g = generated.indexes().stream().filter(x -> x.name().equals(i.name())).findFirst();
+            if (g.isEmpty()) {
+                problems.add("index " + i.name() + ": removed");
+            } else if (!g.get().equals(i)) {
+                problems.add("index " + i.name() + ": " + describe(i) + " → " + describe(g.get()));
+            }
+        }
+        for (IndexDef g : generated.indexes()) {
+            if (stored.indexes().stream().noneMatch(i -> i.name().equals(g.name()))) {
+                indexes.add(g);
+            }
+        }
+        List<CheckDef> checks = new ArrayList<>(stored.checks());
+        for (CheckDef k : stored.checks()) {
+            Optional<CheckDef> g = generated.checks().stream().filter(x -> x.name().equals(k.name())).findFirst();
+            if (g.isEmpty()) {
+                problems.add("check " + t + "." + k.name() + ": removed");
+            } else if (!canonical(g.get()).equals(canonical(k))) {
+                problems.add("check " + t + "." + k.name() + ": " + canonical(k) + " → " + canonical(g.get()));
+            }
+        }
+        for (CheckDef g : generated.checks()) {
+            if (stored.checks().stream().noneMatch(k -> k.name().equals(g.name()))) {
+                checks.add(g);
+            }
+        }
+        try {
+            return new TableDef(t, columns, indexes, references, checks);
+        } catch (IllegalArgumentException e) {
+            problems.add(e.getMessage());
+            return stored;
+        }
+    }
+
+    /**
+     * What is wrong with a table's references and checks: a reference to a table that does not exist, a check that
+     * does not parse, type or yield {@code bool}.
+     *
+     * @param exists whether a table of that name exists, or is being created with this one
+     */
+    static List<String> validate(TableDef def, Predicate<String> exists) {
+        List<String> problems = new ArrayList<>();
+        for (RefDef r : def.references()) {
+            if (!r.target().equals(def.name()) && !exists.test(r.target())) {
+                problems.add(def.name() + "." + r.column() + " references " + r.target() + ", which does not exist");
+            }
+        }
+        for (CheckDef k : def.checks()) {
+            try {
+                Compiler.predicate(Catalog.checkExpr(k), scope(def));
+            } catch (ExprException | IllegalArgumentException e) {
+                problems.add("check " + def.name() + "." + k.name() + ": " + e.getMessage());
+            }
+        }
+        return problems;
+    }
+
+    /** The columns of one row of {@code def}, named without a source, as a check sees them. */
+    static Scope scope(TableDef def) {
+        return (source, column) -> {
+            if (source.isEmpty() && def.hasColumn(column)) {
+                return def.columns().get(def.columnIndex(column)).type();
+            }
+            throw new ExprException("table " + def.name() + " has no column " + (source.isEmpty() ? "" : source + ".")
+                    + column);
+        };
+    }
+
+    private static String canonical(CheckDef k) {
+        try {
+            return IrText.print(Catalog.checkExpr(k));
+        } catch (IllegalArgumentException e) {
+            return k.expr();
+        }
+    }
+
+    private static Optional<ColumnDef> column(TableDef def, String name) {
+        return def.columns().stream().filter(c -> c.name().equals(name)).findFirst();
+    }
+
+    private static String name(ColumnDef c) {
+        return c.type().name().toLowerCase(Locale.ROOT);
+    }
+
+    private static String nullability(ColumnDef c) {
+        return c.notNull() ? "not null" : "nullable";
+    }
+
+    private static String describe(RefDef r) {
+        return "a reference to " + r.target() + " on delete " + r.onDelete();
+    }
+
+    private static String describe(IndexDef i) {
+        return (i.unique() ? "unique on " : "on ") + i.columns();
+    }
+}

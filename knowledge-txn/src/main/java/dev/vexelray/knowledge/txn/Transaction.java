@@ -2,16 +2,20 @@ package dev.vexelray.knowledge.txn;
 
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
+import dev.vexelray.knowledge.api.DeleteRule;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Isolation;
 import dev.vexelray.knowledge.api.KeyRange;
 import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.RowCursor;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.api.entity.EntityType;
+import dev.vexelray.knowledge.api.entity.Ref;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.encoding.MalformedException;
 import dev.vexelray.knowledge.encoding.RowCodec;
@@ -42,6 +46,16 @@ import java.util.concurrent.CompletableFuture;
  * the row as it was at the snapshot (or as this transaction last wrote it). If the row changed after the snapshot the
  * row write conflicts, so the entries are right for every commit that is accepted. Unique indexes are checked by the
  * sequencer, against the latest state.
+ *
+ * <p><b>References</b> (slice 2 plan §7.4). A reference's classifier is checked at write time. Deleting a row applies
+ * the {@code CASCADE} and {@code SET_NULL} rules of the references to it at once, through their reverse indexes. The
+ * rest waits for commit, when the transaction's writes are final, so entities may be written in any order: every
+ * reference in a row it writes must name a row that exists in its own view, and that row's key becomes a <em>key
+ * guard</em>; every row it deletes must have no referrer left in its view, and the reverse-index range of each
+ * reference to its table becomes a <em>range guard</em>. The sequencer refuses the commit if anything was written
+ * under a guard after the snapshot. This is the well-formedness {@code proofs/KnowledgeProofs/References.lean}
+ * assumes of each commit, from which no committed state has a dangling reference. Check constraints are evaluated
+ * at commit on the final rows too.
  */
 final class Transaction implements Txn {
 
@@ -100,13 +114,22 @@ final class Transaction implements Txn {
         return Shard.table(schema(at), name);
     }
 
+    /** The table whose rows have {@code id}'s classifier. */
+    private Catalog.Table tableOf(Id id, Timestamp at) {
+        Catalog.Table t = schema(at).byId().get(id.classifier());
+        if (t == null) {
+            throw new EngineException("no table has classifier " + id.classifier() + ", as " + id + " does");
+        }
+        return t;
+    }
+
     // ---- writes ----
 
     @Override
     public Id insert(String table, Row row) {
         Timestamp at = statement();
         Catalog.Table t = table(table, at);
-        check(t, row);
+        check(t, row, at);
         Id id = shard.generator.next(t.id());
         write(t, id, null, row, at);                    // a fresh ID: there is no row before it
         return id;
@@ -116,22 +139,32 @@ final class Transaction implements Txn {
     public void update(String table, Id id, Row row) {
         Timestamp at = statement();
         Catalog.Table t = table(table, at);
-        check(t, row);
+        check(t, row, at);
         write(t, id, current(t, id, at), row, at);
     }
 
     @Override
     public void delete(String table, Id id) {
         Timestamp at = statement();
-        Catalog.Table t = table(table, at);
-        write(t, id, current(t, id, at), null, at);
+        deleteRow(table(table, at), id, at);
     }
 
-    private static void check(Catalog.Table t, Row row) {
+    /** Checks a row's types, {@code NOT NULL} and its references' classifiers. */
+    private void check(Catalog.Table t, Row row, Timestamp at) {
         try {
             t.def().check(row);
         } catch (IllegalArgumentException e) {
             throw new EngineException(e.getMessage(), e);
+        }
+        for (RefDef r : t.def().references()) {
+            if (row.get(t.def().columnIndex(r.column())) instanceof Id v) {
+                Catalog.Table target = table(r.target(), at);
+                if (v.classifier() != target.id()) {
+                    throw new EngineException(t.def().name() + "." + r.column() + " references " + r.target()
+                            + ", whose classifier is " + target.id() + ", but " + v + " has classifier "
+                            + v.classifier());
+                }
+            }
         }
     }
 
@@ -151,8 +184,115 @@ final class Transaction implements Txn {
         }
     }
 
+    /**
+     * Deletes row {@code id} of {@code t} and applies the {@code CASCADE} and {@code SET_NULL} rules of the references
+     * to it, recursively. {@code RESTRICT} is checked at commit, against the final writes.
+     */
+    private void deleteRow(Catalog.Table t, Id id, Timestamp at) {
+        Row before = current(t, id, at);
+        write(t, id, before, null, at);
+        if (before == null) {
+            return;                                     // nothing was there, so nothing refers to it
+        }
+        for (Map.Entry<Catalog.Table, RefDef> e : schema(at).referencesTo(t.def().name())) {
+            Catalog.Table referrer = e.getKey();
+            RefDef r = e.getValue();
+            if (r.onDelete() == DeleteRule.RESTRICT) {
+                continue;
+            }
+            for (Id rid : referrers(referrer, r, id, at)) {
+                if (r.onDelete() == DeleteRule.CASCADE) {
+                    deleteRow(referrer, rid, at);
+                } else {
+                    Row row = current(referrer, rid, at);
+                    if (row != null) {
+                        List<Object> values = new ArrayList<>(row.size());
+                        for (int i = 0; i < row.size(); i++) {
+                            values.add(row.get(i));
+                        }
+                        values.set(referrer.def().columnIndex(r.column()), null);
+                        write(referrer, rid, row, Row.of(values), at);
+                    }
+                }
+            }
+        }
+    }
+
+    /** The IDs of the rows of {@code referrer} whose reference {@code r} names {@code id}, in this transaction's view. */
+    private List<Id> referrers(Catalog.Table referrer, RefDef r, Id id, Timestamp at) {
+        SecondaryIndex idx = reverseIndex(referrer, r);
+        SecondaryIndex.Bounds b = idx.bounds(KeyRange.equal(id));
+        List<Id> out = new ArrayList<>();
+        for (byte[] entry : range(idx.objectId(), b.from(), b.to(), at).keySet()) {
+            out.add(idx.id(entry));
+        }
+        return out;
+    }
+
+    private SecondaryIndex reverseIndex(Catalog.Table referrer, RefDef r) {
+        String name = referrer.def().reverseIndex(r).name();
+        for (SecondaryIndex idx : shard.indexes(referrer)) {
+            if (idx.def().name().equals(name)) {
+                return idx;
+            }
+        }
+        throw new IllegalStateException("no reverse index " + name);
+    }
+
     private void buffer(CommitRecord.Write w) {
         writes.put(new CommitRequest.ObjectKey(w.objectId(), w.key()), w);
+    }
+
+    // ---- entities ----
+
+    @Override
+    public <T> Ref<T> newRef(EntityType<T> type) {
+        Timestamp at = statement();
+        shard.registry.require(type);
+        return Ref.of(shard.generator.next(table(type.table().name(), at).id()));
+    }
+
+    @Override
+    public <T> void put(T entity) {
+        if (entity == null) {
+            throw new EngineException("put(null)");
+        }
+        Timestamp at = statement();
+        EntityType<T> type = shard.registry.typeOf(entity);
+        Catalog.Table t = table(type.table().name(), at);
+        Ref<T> ref = type.id(entity);
+        if (ref == null) {
+            throw new EngineException(type.javaType().getSimpleName() + " has a null @Id");
+        }
+        Id id = ref.id();
+        if (id.classifier() != t.id()) {
+            throw new EngineException(id + " has classifier " + id.classifier() + ", not " + t.def().name() + "'s "
+                    + t.id());
+        }
+        Row row;
+        try {
+            row = shard.registry.mapping(t, type).toStored(type.toRow(entity));
+        } catch (IllegalArgumentException e) {
+            throw new EngineException(type.javaType().getSimpleName() + ": " + e.getMessage(), e);
+        }
+        check(t, row, at);
+        write(t, id, current(t, id, at), row, at);
+    }
+
+    @Override
+    public <T> Optional<T> get(Ref<T> ref) {
+        Timestamp at = statement();
+        Catalog.Table t = tableOf(ref.id(), at);
+        EntityType<T> type = shard.registry.typeOf(t);
+        Row row = current(t, ref.id(), at);
+        return row == null ? Optional.empty()
+                : Optional.of(type.fromRow(ref.id(), shard.registry.mapping(t, type).fromStored(row)));
+    }
+
+    @Override
+    public void delete(Ref<?> ref) {
+        Timestamp at = statement();
+        deleteRow(tableOf(ref.id(), at), ref.id(), at);
     }
 
     // ---- reads ----
@@ -233,13 +373,11 @@ final class Transaction implements Txn {
             throw new EngineException("scanning object " + objectId, e);
         }
         for (CommitRecord.Write w : writes.values()) {
-            byte[] k = w.key();
-            if (w.objectId() == objectId && Arrays.compareUnsigned(k, from) >= 0
-                    && (to == null || Arrays.compareUnsigned(k, to) < 0)) {
+            if (read.covers(w.objectId(), w.key())) {
                 if (w.isTombstone()) {
-                    found.remove(k);
+                    found.remove(w.key());
                 } else {
-                    found.put(k, w.value());
+                    found.put(w.key(), w.value());
                 }
             }
         }
@@ -306,11 +444,23 @@ final class Transaction implements Txn {
             }
             stamp = commit.stamp();
         }
-        Timestamp snapshot = options.isolation() == Isolation.READ_COMMITTED ? firstWrite : begun;
-        List<CommitRequest.ObjectKey> guardKeys = new ArrayList<>();
-        for (byte[] g : guards.values()) {
-            guardKeys.add(new CommitRequest.ObjectKey(SystemObjects.TABLE, g));
+        Map<CommitRequest.ObjectKey, CommitRequest.ReadItem> guardItems = new LinkedHashMap<>();
+        for (Map.Entry<Integer, byte[]> g : guards.entrySet()) {
+            guardItems.put(new CommitRequest.ObjectKey(SystemObjects.TABLE, g.getValue()),
+                    new CommitRequest.KeyRead(SystemObjects.TABLE, g.getValue()));
         }
+        String violated;
+        try {
+            violated = constraints(guardItems);
+        } catch (RuntimeException e) {
+            shard.closed(begun);
+            throw e;
+        }
+        if (violated != null) {
+            shard.closed(begun);
+            return CompletableFuture.completedFuture(new Outcome.ConstraintViolated(violated));
+        }
+        Timestamp snapshot = options.isolation() == Isolation.READ_COMMITTED ? firstWrite : begun;
         List<UniqueCheck> unique = new ArrayList<>();
         for (Written w : rows.values()) {
             if (w.row() != null) {
@@ -320,8 +470,67 @@ final class Transaction implements Txn {
             }
         }
         CommitRequest request = new CommitRequest(shard.nextTxnId(), commit.idempotencyKey(), snapshot, stamp,
-                options.trusted(), options.priority(), List.copyOf(writes.values()), guardKeys, reads, unique);
+                options.trusted(), options.priority(), List.copyOf(writes.values()), List.copyOf(guardItems.values()),
+                reads, unique);
         return shard.sequencer.submit(request).whenComplete((o, e) -> shard.closed(begun));
+    }
+
+    /**
+     * Checks the final writes against the checks and references of their tables, adding the guards references need
+     * (slice 2 plan §7.4, §7.5).
+     *
+     * @return the first constraint violated, described; {@code null} if none
+     */
+    private String constraints(Map<CommitRequest.ObjectKey, CommitRequest.ReadItem> guardItems) {
+        Timestamp at = statement;
+        Catalog.Schema s = schema(at);
+        String violated = null;
+        for (Written w : List.copyOf(rows.values())) {
+            Catalog.Table t = w.table();
+            String name = t.def().name();
+            if (w.row() != null) {
+                for (Shard.NamedCheck k : shard.checks(t)) {
+                    if (violated == null && k.check().violated((source, column) ->
+                            w.row().get(t.def().columnIndex(column)))) {
+                        violated = "check " + name + "." + k.name() + " fails for " + w.id();
+                    }
+                }
+                for (RefDef r : t.def().references()) {
+                    if (!(w.row().get(t.def().columnIndex(r.column())) instanceof Id v)) {
+                        continue;
+                    }
+                    Catalog.Table target = s.table(r.target()).orElse(null);
+                    if (target == null) {
+                        violated = violated != null ? violated : name + "." + r.column() + " references " + r.target()
+                                + ", which does not exist";
+                        continue;
+                    }
+                    byte[] key = key(v);
+                    if (violated == null && current(target, v, at) == null) {
+                        violated = "reference " + name + "." + r.column() + " of " + w.id() + " names " + r.target()
+                                + " " + v + ", which does not exist";
+                    }
+                    guardItems.putIfAbsent(new CommitRequest.ObjectKey(target.id(), key),
+                            new CommitRequest.KeyRead(target.id(), key));
+                }
+            } else {
+                for (Map.Entry<Catalog.Table, RefDef> e : s.referencesTo(name)) {
+                    Catalog.Table referrer = e.getKey();
+                    RefDef r = e.getValue();
+                    SecondaryIndex idx = reverseIndex(referrer, r);
+                    SecondaryIndex.Bounds b = idx.bounds(KeyRange.equal(w.id()));
+                    TreeMap<byte[], byte[]> left = range(idx.objectId(), b.from(), b.to(), at);
+                    if (violated == null && !left.isEmpty()) {
+                        violated = "delete of " + name + " " + w.id() + " is restricted: "
+                                + referrer.def().name() + "." + r.column() + " of " + idx.id(left.firstKey())
+                                + " refers to it";
+                    }
+                    guardItems.putIfAbsent(new CommitRequest.ObjectKey(idx.objectId(), b.from()),
+                            new CommitRequest.RangeRead(idx.objectId(), b.from(), b.to()));
+                }
+            }
+        }
+        return violated;
     }
 
     @Override

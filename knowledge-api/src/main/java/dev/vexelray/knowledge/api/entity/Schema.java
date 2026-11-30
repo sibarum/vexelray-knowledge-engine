@@ -1,0 +1,15 @@
+package dev.vexelray.knowledge.api.entity;
+
+import java.util.List;
+
+/**
+ * The entity types an application registers with {@code Engine.register} (slice 2 plan §7.3). The processor
+ * generates one per package that has entities, named after the package's last segment ({@code ShopSchema} for
+ * {@code com.example.shop}), with an {@code INSTANCE}. Registration is explicit: the engine never looks for schemas.
+ */
+@FunctionalInterface
+public interface Schema {
+
+    /** The types, in no particular order. */
+    List<EntityType<?>> types();
+}

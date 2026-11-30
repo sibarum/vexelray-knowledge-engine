@@ -235,4 +235,51 @@ final class SequencerTest {
             assertEquals(Map.of(7L, 1L), b.visible(7, 7, before.wallMicros()));
         }
     }
+
+    /**
+     * Slice 2 plan §7.4: a guarded key or range conflicts like a written key with any version after the snapshot,
+     * committed, in flight or accepted earlier in the batch, and with nothing else.
+     */
+    @Test
+    void guardsConflictLikeWrites() throws IOException {
+        try (Bench b = bench()) {
+            assertEquals(committed(1), b.step(commit(1, 1, 0, 0, false, false, 7)).get(1L));
+            b.clock.advance(2);
+            // Committed after the snapshot: a key guard and a covering range guard conflict, a missing range does not.
+            assertInstanceOf(Outcome.Conflict.class,
+                    b.step(commit(2, 2, 0, 2, false, false, List.of(new long[] {7}), 8)).get(2L));
+            assertInstanceOf(Outcome.Conflict.class,
+                    b.step(commit(3, 3, 0, 2, false, false, List.of(new long[] {5, 7}), 8)).get(3L));
+            assertTrue(b.step(commit(4, 4, 0, 2, false, false, List.of(new long[] {8, 9}, new long[] {6}), 3))
+                    .get(4L).committed(), "nothing in the guarded range or key was written");
+            assertTrue(b.step(commit(5, 5, 1, 2, false, false, List.of(new long[] {7}), 9)).get(5L).committed(),
+                    "a snapshot at the version is not after it");
+            // Accepted earlier in the same batch: the guard of the lower-ranked commit sees it.
+            b.clock.advance(5);
+            long now = b.clock.value();
+            Map<Long, Outcome> o = b.step(commit(6, 6, now, now, false, false, 20),
+                    commit(7, 7, now - 1, now, false, false, List.of(new long[] {18, 22}), 30));
+            assertTrue(o.get(6L).committed(), o.toString());
+            assertInstanceOf(Outcome.Conflict.class, o.get(7L), "a write accepted earlier in the batch: " + o);
+            // In flight from an earlier, unpublished batch.
+            b.clock.advance(5);
+            now = b.clock.value();
+            List<Sequencer.Decided> first = b.sequencer.prepare(List.of(commit(8, 8, now, now, false, false, 40)));
+            assertTrue(first.getFirst().outcome().committed());
+            List<Sequencer.Decided> second = b.sequencer.prepare(
+                    List.of(commit(9, 9, now, now, false, false, List.of(new long[] {40}), 41)));
+            assertInstanceOf(Outcome.Conflict.class, second.getFirst().outcome(), "a write in flight");
+            b.sequencer.publish();
+            // A tombstone counts: a delete in the range is a write after the snapshot.
+            b.clock.advance(5);
+            Timestamp snap = b.clock.current();
+            CommitRequest delete = new CommitRequest(10, Bench.key(10), snap, snap, false, false,
+                    List.of(dev.vexelray.knowledge.storage.log.CommitRecord.Write.delete(Bench.OBJECT, Bench.key(50))),
+                    List.of(), List.of(), List.of());
+            assertTrue(b.step(delete).get(10L).committed());
+            b.clock.advance(1);
+            assertInstanceOf(Outcome.Conflict.class, b.step(commit(11, 11, snap.wallMicros(), snap.wallMicros(),
+                    false, false, List.of(new long[] {49, 51}), 60)).get(11L));
+        }
+    }
 }

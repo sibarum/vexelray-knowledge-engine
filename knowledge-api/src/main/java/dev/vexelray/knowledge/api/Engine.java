@@ -1,5 +1,7 @@
 package dev.vexelray.knowledge.api;
 
+import dev.vexelray.knowledge.api.entity.Schema;
+
 import java.util.Optional;
 
 /**
@@ -25,6 +27,18 @@ public interface Engine extends AutoCloseable {
      * @throws EngineException if it is invalid: a table that exists, or does not
      */
     Outcome ddl(Ddl ddl);
+
+    /**
+     * Registers entity types (slice 2 plan §7.3), in one schema transaction: creates the table of each new type,
+     * applies each compatible change to an existing one (a new {@code @Nullable} component, index, reference column or
+     * check), and from then on lets transactions read and write the types. Registering the same types again is
+     * harmless. Registration lasts until the engine closes; the tables last.
+     *
+     * @return how it ended: committed (or nothing to change), a conflict with a concurrent write or schema change,
+     *         or a constraint violated by the rows already stored (a new unique index or check they break)
+     * @throws EngineException if a change is incompatible, naming each difference; nothing is applied
+     */
+    Outcome register(Schema schema);
 
     /**
      * Begins a transaction.

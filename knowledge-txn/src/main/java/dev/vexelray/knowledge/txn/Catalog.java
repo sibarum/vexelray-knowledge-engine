@@ -1,10 +1,17 @@
 package dev.vexelray.knowledge.txn;
 
+import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnDef;
 import dev.vexelray.knowledge.api.ColumnType;
+import dev.vexelray.knowledge.api.DeleteRule;
 import dev.vexelray.knowledge.api.IndexDef;
+import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.api.query.Expr;
+import dev.vexelray.knowledge.expr.ExprException;
+import dev.vexelray.knowledge.expr.IrCodec;
+import dev.vexelray.knowledge.expr.IrText;
 import dev.vexelray.knowledge.encoding.ByteReader;
 import dev.vexelray.knowledge.encoding.ByteWriter;
 import dev.vexelray.knowledge.encoding.Keys;
@@ -33,14 +40,30 @@ import java.util.Optional;
  */
 public final class Catalog {
 
-    /** A table as the catalog holds it. */
+    /**
+     * A table as the catalog holds it.
+     *
+     * @param indexIds the object id of each of {@link TableDef#allIndexes}: the declared indexes, then the reverse
+     *                 indexes of its references
+     */
     public record Table(int id, TableDef def, List<Integer> indexIds) {
 
         public Table {
             indexIds = List.copyOf(indexIds);
-            if (indexIds.size() != def.indexes().size()) {
+            if (indexIds.size() != def.allIndexes().size()) {
                 throw new IllegalArgumentException("one object id per index");
             }
+        }
+
+        /** The object id of the index named {@code index}, or -1. */
+        public int indexId(String index) {
+            List<IndexDef> all = def.allIndexes();
+            for (int i = 0; i < all.size(); i++) {
+                if (all.get(i).name().equals(index)) {
+                    return indexIds.get(i);
+                }
+            }
+            return -1;
         }
 
         /** Its row in {@code $table}: what a write to the table guards against concurrent schema changes. */
@@ -56,22 +79,41 @@ public final class Catalog {
             return Optional.ofNullable(byName.get(name));
         }
 
-        /** The table holding the index named {@code index}, and the index's position in it. */
+        /**
+         * The table holding the index named {@code index}, and the index's position in its
+         * {@link TableDef#allIndexes}.
+         */
         public Optional<Map.Entry<Table, Integer>> index(String index) {
             for (Table t : byName.values()) {
-                for (int i = 0; i < t.def().indexes().size(); i++) {
-                    if (t.def().indexes().get(i).name().equals(index)) {
+                List<IndexDef> all = t.def().allIndexes();
+                for (int i = 0; i < all.size(); i++) {
+                    if (all.get(i).name().equals(index)) {
                         return Optional.of(Map.entry(t, i));
                     }
                 }
             }
             return Optional.empty();
         }
+
+        /** Every reference to the table named {@code target}: each referring table with its reference. */
+        public List<Map.Entry<Table, RefDef>> referencesTo(String target) {
+            List<Map.Entry<Table, RefDef>> out = new ArrayList<>();
+            for (Table t : byName.values()) {
+                for (RefDef r : t.def().references()) {
+                    if (r.target().equals(target)) {
+                        out.add(Map.entry(t, r));
+                    }
+                }
+            }
+            out.sort(java.util.Comparator.comparingInt((Map.Entry<Table, RefDef> e) -> e.getKey().id())
+                    .thenComparing(e -> e.getValue().column()));
+            return out;
+        }
     }
 
     static final byte[] SEQUENCE_ROW = Keys.encode(List.of(ColumnType.INT4), List.of(0));
-    /** Format 2 adds each index's object id. */
-    private static final int FORMAT = 2;
+    /** Format 2 adds each index's object id; format 3 references, their reverse indexes' ids, and checks as IR. */
+    private static final int FORMAT = 3;
 
     /** Decoded schemas by their version: the commit timestamp of every visible $table row, in key order. */
     private final Map<List<Timestamp>, Schema> cache = new LinkedHashMap<>(16, 0.75f, true) {
@@ -155,17 +197,48 @@ public final class Catalog {
                 text(out, c);
             }
         }
+        Varint.write(out, d.references().size());
+        for (RefDef r : d.references()) {
+            text(out, r.column());
+            text(out, r.target());
+            out.writeByte(r.onDelete().code());
+        }
+        Varint.write(out, d.checks().size());
+        for (CheckDef k : d.checks()) {
+            text(out, k.name());
+            byte[] ir = IrCodec.encode(checkExpr(k));
+            Varint.write(out, ir.length);
+            out.writeBytes(ir);
+        }
         for (int indexId : t.indexIds) {
             Varint.write(out, indexId);
         }
         return out.toByteArray();
     }
 
+    /**
+     * A check's expression, parsed from its text form.
+     *
+     * @throws IllegalArgumentException if it does not parse
+     */
+    static Expr checkExpr(CheckDef k) {
+        try {
+            return IrText.parseExpr(k.expr());
+        } catch (ExprException e) {
+            throw new IllegalArgumentException("check " + k.name() + ": " + e.getMessage(), e);
+        }
+    }
+
+    /** A check with its expression in canonical text form, as the catalog gives it back. */
+    static CheckDef canonical(CheckDef k) {
+        return new CheckDef(k.name(), IrText.print(checkExpr(k)));
+    }
+
     static Table decode(byte[] row) throws StoreCorruptedException {
         try {
             ByteReader in = new ByteReader(row);
             long format = Varint.read(in);
-            if (format != FORMAT) {
+            if (format != FORMAT && format != 2) {
                 throw new StoreCorruptedException("a $table row has format " + format);
             }
             int id = Varint.readLength(in, Integer.MAX_VALUE);
@@ -184,14 +257,27 @@ public final class Catalog {
                 }
                 indexes.add(new IndexDef(index, cols, unique));
             }
+            List<RefDef> references = new ArrayList<>();
+            List<CheckDef> checks = new ArrayList<>();
+            if (format >= 3) {
+                for (int n = Varint.readLength(in, in.remaining()); n > 0; n--) {
+                    references.add(new RefDef(text(in), text(in), DeleteRule.ofCode(in.readByte())));
+                }
+                for (int n = Varint.readLength(in, in.remaining()); n > 0; n--) {
+                    String check = text(in);
+                    Expr expr = IrCodec.decodeExpr(in.readBytes(Varint.readLength(in, in.remaining())));
+                    checks.add(new CheckDef(check, IrText.print(expr)));
+                }
+            }
+            TableDef def = new TableDef(name, columns, indexes, references, checks);
             List<Integer> indexIds = new ArrayList<>();
-            for (int k = 0; k < indexes.size(); k++) {
+            for (int k = 0; k < def.allIndexes().size(); k++) {
                 indexIds.add(Varint.readLength(in, Integer.MAX_VALUE));
             }
             if (in.hasRemaining()) {
                 throw new StoreCorruptedException("bytes after a $table row");
             }
-            return new Table(id, new TableDef(name, columns, indexes), indexIds);
+            return new Table(id, def, indexIds);
         } catch (MalformedException | IllegalArgumentException e) {
             throw new StoreCorruptedException("a $table row: " + e.getMessage());
         }
