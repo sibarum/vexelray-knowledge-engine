@@ -110,6 +110,32 @@ public final class Sequencer {
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition published = lock.newCondition();
     private final ConcurrentLinkedQueue<Submitted> queue = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<Backfill> backfills = new ConcurrentLinkedQueue<>();
+
+    /** A batch of an online build's entries, stamped {@code at}, and its progress row. */
+    private record Backfill(List<CommitRecord.Write> entries, Timestamp at, CommitRecord.Write progress,
+                            CompletableFuture<Void> durable) {
+    }
+
+    /**
+     * Queues a batch of an online index build's entries (slice 2 plan §7.7) for the next step's force. The entries are
+     * stamped {@code at}, the build's snapshot B, below the applied watermark: the one write that is not a commit, and
+     * not validated. It is safe because no read below the index's publication reads it, and every row version after
+     * B has its entries written by its own commit ({@code proofs/KnowledgeProofs/Backfill.lean}). The progress row,
+     * one of the engine's own, is written at a fresh tick after them in the same force, so it is durable only if they
+     * are; written again after a crash, the same entries at the same timestamp are the same versions.
+     *
+     * @return completes once both are durable and applied
+     */
+    public CompletableFuture<Void> backfill(List<CommitRecord.Write> entries, Timestamp at, CommitRecord.Write progress) {
+        CompletableFuture<Void> durable = new CompletableFuture<>();
+        if (failed) {
+            durable.completeExceptionally(new IOException("the sequencer has failed; reopen the shard"));
+        } else {
+            backfills.add(new Backfill(List.copyOf(entries), at, progress, durable));
+        }
+        return durable;
+    }
     private final Map<String, Seen> seen = new HashMap<>();
     private final List<InFlight> inFlight = new ArrayList<>();
     private final Map<CommitRequest.ObjectKey, Timestamp> inFlightKeys = new HashMap<>();
@@ -184,6 +210,7 @@ public final class Sequencer {
         }
         SystemWriter w = systemWriter;
         pending |= w != null && w.wants();
+        pending |= !backfills.isEmpty();
         if (batch.isEmpty() && !pending) {
             return false;
         }
@@ -205,6 +232,9 @@ public final class Sequencer {
             }
             for (Submitted s; (s = queue.poll()) != null; ) {
                 s.answer.completeExceptionally(e);
+            }
+            for (Backfill b; (b = backfills.poll()) != null; ) {
+                b.durable().completeExceptionally(e);
             }
             throw e;
         }
@@ -415,6 +445,14 @@ public final class Sequencer {
             }
             records.add(new CommitRecord(0, at, null, same));
         }
+        List<Backfill> filled = new ArrayList<>();
+        for (Backfill b; (b = backfills.poll()) != null; ) {
+            filled.add(b);
+            if (!b.entries().isEmpty()) {
+                records.add(new CommitRecord(0, b.at(), null, b.entries()));
+            }
+            records.add(new CommitRecord(0, clock.tick(), null, List.of(b.progress())));
+        }
         SystemWriter writer = systemWriter;
         List<CommitRecord.Write> own = writer == null ? List.of() : writer.take();
         if (!own.isEmpty()) {
@@ -434,6 +472,9 @@ public final class Sequencer {
         }
         if (!own.isEmpty()) {
             writer.durable();
+        }
+        for (Backfill b : filled) {
+            b.durable().complete(null);
         }
         lock.lock();
         try {

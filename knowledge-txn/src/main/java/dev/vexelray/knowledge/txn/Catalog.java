@@ -47,11 +47,14 @@ public final class Catalog {
      *                 indexes of its references
      * @param idIndexId the object id of its ID index (ID to storage key, slice 2 plan §7.6) if it is hierarchical,
      *                  else 0
+     * @param building  the indexes and checks of its definition still being built (slice 2 plan §7.7): maintained and
+     *                  enforced by every write, but an index is not read until it is public
      */
-    public record Table(int id, TableDef def, List<Integer> indexIds, int idIndexId) {
+    public record Table(int id, TableDef def, List<Integer> indexIds, int idIndexId, List<String> building) {
 
         public Table {
             indexIds = List.copyOf(indexIds);
+            building = List.copyOf(building);
             if (indexIds.size() != def.allIndexes().size()) {
                 throw new IllegalArgumentException("one object id per index");
             }
@@ -60,8 +63,17 @@ public final class Catalog {
             }
         }
 
+        public Table(int id, TableDef def, List<Integer> indexIds, int idIndexId) {
+            this(id, def, indexIds, idIndexId, List.of());
+        }
+
         public Table(int id, TableDef def, List<Integer> indexIds) {
             this(id, def, indexIds, 0);
+        }
+
+        /** Whether the index or check named {@code name} is still being built. */
+        public boolean isBuilding(String name) {
+            return building.contains(name);
         }
 
         /** The object id of the index named {@code index}, or -1. */
@@ -148,9 +160,9 @@ public final class Catalog {
     static final byte[] SEQUENCE_ROW = Keys.encode(List.of(ColumnType.INT4), List.of(0));
     /**
      * Format 2 adds each index's object id; format 3 references, their reverse indexes' ids, and checks as IR; format
-     * 4 the parent, the extension's base and the ID index's object id.
+     * 4 the parent, the extension's base and the ID index's object id; format 5 the indexes and checks being built.
      */
-    private static final int FORMAT = 4;
+    private static final int FORMAT = 5;
 
     /** Decoded schemas by their version: the commit timestamp of every visible $table row, in key order. */
     private final Map<List<Timestamp>, Schema> cache = new LinkedHashMap<>(16, 0.75f, true) {
@@ -255,6 +267,10 @@ public final class Catalog {
         if (d.hierarchical()) {
             Varint.write(out, t.idIndexId);
         }
+        Varint.write(out, t.building.size());
+        for (String b : t.building) {
+            text(out, b);
+        }
         return out.toByteArray();
     }
 
@@ -325,10 +341,16 @@ public final class Catalog {
                 indexIds.add(Varint.readLength(in, Integer.MAX_VALUE));
             }
             int idIndexId = def.hierarchical() ? Varint.readLength(in, Integer.MAX_VALUE) : 0;
+            List<String> building = new ArrayList<>();
+            if (format >= 5) {
+                for (int n = Varint.readLength(in, in.remaining()); n > 0; n--) {
+                    building.add(text(in));
+                }
+            }
             if (in.hasRemaining()) {
                 throw new StoreCorruptedException("bytes after a $table row");
             }
-            return new Table(id, def, indexIds, idIndexId);
+            return new Table(id, def, indexIds, idIndexId, building);
         } catch (MalformedException | IllegalArgumentException e) {
             throw new StoreCorruptedException("a $table row: " + e.getMessage());
         }

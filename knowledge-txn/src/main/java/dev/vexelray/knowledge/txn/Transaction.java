@@ -586,6 +586,9 @@ final class Transaction implements Txn {
         Map.Entry<Catalog.Table, Integer> where = schema(at).index(index)
                 .orElseThrow(() -> new EngineException("no index " + index));
         Catalog.Table t = where.getKey();
+        if (t.isBuilding(index)) {
+            throw new EngineException("index " + index + " is being built, and is not read until it is public");
+        }
         SecondaryIndex idx = shard.indexes(t).get(where.getValue());
         SecondaryIndex.Bounds bounds;
         try {

@@ -213,6 +213,26 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
         return new TableDef(name, more, indexes, references, checks, parent, extensionOf);
     }
 
+    /** The same table with {@code index} added to its declared indexes. */
+    public TableDef withIndex(IndexDef index) {
+        List<IndexDef> more = new ArrayList<>(indexes);
+        more.add(index);
+        return new TableDef(name, columns, more, references, checks, parent, extensionOf);
+    }
+
+    /** The same table with {@code check} added. */
+    public TableDef withCheck(CheckDef check) {
+        List<CheckDef> more = new ArrayList<>(checks);
+        more.add(check);
+        return new TableDef(name, columns, indexes, references, more, parent, extensionOf);
+    }
+
+    /** The same table without the declared index or check named {@code name}. */
+    public TableDef without(String name) {
+        return new TableDef(this.name, columns, indexes.stream().filter(i -> !i.name().equals(name)).toList(),
+                references, checks.stream().filter(k -> !k.name().equals(name)).toList(), parent, extensionOf);
+    }
+
     /** Builds a {@link TableDef}. */
     public static final class Builder {
 

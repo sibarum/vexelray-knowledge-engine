@@ -19,6 +19,9 @@ public final class SystemObjects {
     /** {@code $generator}: the ID generator's id and how far ahead it has reserved timestamps. */
     public static final int GENERATOR = 6;
 
+    /** {@code $build}: each online index or check build in progress, its snapshot and how far it has got. */
+    public static final int BUILD = 7;
+
     /** The first id a user table or index gets. */
     public static final int FIRST_USER = 16;
 

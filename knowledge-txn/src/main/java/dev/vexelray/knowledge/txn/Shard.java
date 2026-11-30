@@ -8,7 +8,6 @@ import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.RefDef;
-import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
@@ -17,13 +16,11 @@ import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Schema;
 import dev.vexelray.knowledge.encoding.Keys;
-import dev.vexelray.knowledge.encoding.RowCodec;
 import dev.vexelray.knowledge.expr.Compiled;
 import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.expr.ExprException;
 import dev.vexelray.knowledge.index.BTreeIndex;
 import dev.vexelray.knowledge.index.SecondaryIndex;
-import dev.vexelray.knowledge.index.UniqueCheck;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
 import dev.vexelray.knowledge.storage.store.VersionStore;
@@ -36,6 +33,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutionException;
@@ -57,6 +55,7 @@ public final class Shard implements AutoCloseable {
     final Hlc hlc;
     final ShardSettings settings;
     final Registry registry = new Registry();
+    final IndexBuilder builder = new IndexBuilder(this);
     private final Map<TableDef, List<NamedCheck>> compiledChecks = new ConcurrentHashMap<>();
     private final AtomicLong txnIds;
     /** Open snapshots and how many transactions hold each: what holds back the GC horizon. */
@@ -106,6 +105,7 @@ public final class Shard implements AutoCloseable {
                     settings.waitMillis());
             sequencer.systemWriter(generator);
             self[0] = new Shard(store, sequencer, generator, hlc, settings);
+            self[0].builder.recover();
             return self[0];
         } catch (IOException | RuntimeException e) {
             store.close();
@@ -118,7 +118,8 @@ public final class Shard implements AutoCloseable {
         return List.of(
                 new Step("sequencer", sequencer::step),
                 new Step("flusher", store::flushStep),
-                new Step("compactor", () -> store.compactStep(horizon())));
+                new Step("compactor", () -> store.compactStep(horizon())),
+                new Step("builder", builder::step));
     }
 
     /** The GC horizon: min(oldest open snapshot, now − R). Nothing at or above it is collected. */
@@ -151,6 +152,7 @@ public final class Shard implements AutoCloseable {
         Timestamp at = hlc.now();
         Catalog.Schema schema = schema(at);
         List<CommitRecord.Write> writes = new ArrayList<>();
+        List<CompletableFuture<String>> builds = new ArrayList<>();
         switch (ddl) {
             case Ddl.CreateTable(TableDef def) -> {
                 if (schema.table(def.name()).isPresent()) {
@@ -189,11 +191,54 @@ public final class Shard implements AutoCloseable {
                 Catalog.Table t = table(schema, name);
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
                         Catalog.encode(new Catalog.Table(t.id(), t.def().withColumn(column, type), t.indexIds(),
-                                t.idIndexId()))));
+                                t.idIndexId(), t.building()))));
+            }
+            case Ddl.AddIndex(String name, IndexDef index) -> {
+                Catalog.Table t = table(schema, name);
+                if (schema.index(index.name()).isPresent()) {
+                    throw new EngineException("an index named " + index.name() + " exists");
+                }
+                TableDef def;
+                try {
+                    def = t.def().withIndex(index);
+                } catch (IllegalArgumentException e) {
+                    throw new EngineException(e.getMessage(), e);
+                }
+                int id = nextId(at);
+                List<Integer> ids = new ArrayList<>();
+                for (IndexDef i : def.allIndexes()) {
+                    ids.add(i.name().equals(index.name()) ? id : t.indexId(i.name()));
+                }
+                List<String> building = new ArrayList<>(t.building());
+                building.add(index.name());
+                writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
+                        Catalog.encode(new Catalog.Table(t.id(), def, ids, t.idIndexId(), building))));
+                writes.add(new CommitRecord.Write(SystemObjects.SEQUENCE, Catalog.SEQUENCE_ROW,
+                        Catalog.sequenceValue(id + 1)));
+                builds.add(builder.expect(t.id(), index.name()));
+            }
+            case Ddl.AddCheck(String name, CheckDef check) -> {
+                Catalog.Table t = table(schema, name);
+                TableDef def;
+                try {
+                    def = t.def().withCheck(check);
+                } catch (IllegalArgumentException e) {
+                    throw new EngineException(e.getMessage(), e);
+                }
+                List<String> problems = Registration.validate(def, n -> schema.table(n).map(Catalog.Table::def)
+                        .orElse(null));
+                if (!problems.isEmpty()) {
+                    throw new EngineException(String.join("; ", problems));
+                }
+                List<String> building = new ArrayList<>(t.building());
+                building.add(check.name());
+                writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
+                        Catalog.encode(new Catalog.Table(t.id(), def, t.indexIds(), t.idIndexId(), building))));
+                builds.add(builder.expect(t.id(), check.name()));
             }
         }
-        return await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
-                List.of(), List.of(), List.of())));
+        return built(await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
+                writes, List.of(), List.of(), List.of()))), builds);
     }
 
     private int nextId(Timestamp at) {
@@ -227,11 +272,11 @@ public final class Shard implements AutoCloseable {
     }
 
     /**
-     * Registers entity types (slice 2 plan §7.3) in one schema transaction. New tables are created; a compatible change
-     * to an existing one is applied, and a new index or check on it is built or checked over its rows at the
-     * transaction's snapshot, in the same commit. That commit guards the table's whole row range, so a row written
-     * after the snapshot refuses it and none is left out; writers whose snapshot is before it conflict on its
-     * catalog row, as with any schema change. Slice 2's T7 replaces this with online builds.
+     * Registers entity types (slice 2 plan §7.3) in one schema transaction. New tables are created with their indexes
+     * public, since they are empty. A compatible change to an existing table is applied; a new index or check on it is
+     * added as building and built online by the {@link IndexBuilder} (§7.7), and this waits for those builds. A build
+     * the stored rows fail (a unique index they break, a check they fail) is dropped again, and the registration ends
+     * {@code ConstraintViolated}, with the types not registered.
      */
     public Outcome register(Schema schema) {
         List<EntityType<?>> types = List.copyOf(schema.types());
@@ -272,7 +317,7 @@ public final class Shard implements AutoCloseable {
             throw new EngineException("cannot register: " + String.join("; ", problems));
         }
         List<CommitRecord.Write> writes = new ArrayList<>();
-        List<CommitRequest.ReadItem> guards = new ArrayList<>();
+        List<CompletableFuture<String>> builds = new ArrayList<>();
         int first = changed.isEmpty() ? 0 : nextId(at);
         int next = first;
         for (TableDef def : changed.values()) {
@@ -288,14 +333,27 @@ public final class Shard implements AutoCloseable {
                     int id = old.indexId(i.name());
                     ids.add(id >= 0 ? id : next++);
                 }
-                t = new Catalog.Table(old.id(), def, ids, old.idIndexId());
-                Optional<String> violated = fill(old, t, at, writes);
-                if (violated.isPresent()) {
-                    return new Outcome.ConstraintViolated(violated.get());
+                // New declared indexes and checks are built online; a new reverse index is of a new column, all null.
+                List<String> building = new ArrayList<>(old.building());
+                for (IndexDef i : def.indexes()) {
+                    if (old.indexId(i.name()) < 0) {
+                        building.add(i.name());
+                    }
                 }
-                guards.add(new CommitRequest.RangeRead(old.id(), new byte[0], null));
+                for (CheckDef k : def.checks()) {
+                    if (old.def().checks().stream().noneMatch(o -> o.name().equals(k.name()))) {
+                        building.add(k.name());
+                    }
+                }
+                t = new Catalog.Table(old.id(), def, ids, old.idIndexId(), building);
+                for (String name : building) {
+                    if (!old.isBuilding(name)) {
+                        builds.add(builder.expect(old.id(), name));
+                    }
+                }
             }
             if (next > Id.MAX_CLASSIFIER) {
+                builder.forget(builds);
                 throw new EngineException("no catalog ids left");
             }
             writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(), Catalog.encode(t)));
@@ -306,7 +364,8 @@ public final class Shard implements AutoCloseable {
         }
         Outcome outcome = writes.isEmpty() ? new Outcome.Committed(at)
                 : await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
-                        guards, List.of(), List.of())));
+                        List.of(), List.of(), List.of())));
+        outcome = built(outcome, builds);
         if (outcome.committed()) {
             registry.add(types, extensions);
         }
@@ -314,47 +373,29 @@ public final class Shard implements AutoCloseable {
     }
 
     /**
-     * Builds the indexes {@code now} adds to {@code old} over its rows at {@code at}, into {@code writes}, and checks
-     * those rows against the checks it adds.
-     *
-     * @return the constraint a row breaks, if one does
+     * {@code outcome}, the schema change that started {@code builds}, once they have finished: the first failure if one
+     * failed.
      */
-    private Optional<String> fill(Catalog.Table old, Catalog.Table now, Timestamp at, List<CommitRecord.Write> writes) {
-        List<String> oldIndexes = old.def().allIndexes().stream().map(IndexDef::name).toList();
-        List<SecondaryIndex> added = indexes(now).stream().filter(i -> !oldIndexes.contains(i.def().name())).toList();
-        List<String> oldChecks = old.def().checks().stream().map(CheckDef::name).toList();
-        List<NamedCheck> checks = checks(now).stream().filter(k -> !oldChecks.contains(k.name())).toList();
-        if (added.isEmpty() && checks.isEmpty()) {
-            return Optional.empty();
+    private Outcome built(Outcome outcome, List<CompletableFuture<String>> builds) {
+        if (!outcome.committed()) {
+            builder.forget(builds);
+            return outcome;
         }
-        List<Map.Entry<Id, Row>> rows = new ArrayList<>();
-        try (VersionStore.Cursor c = store.scan(old.id(), new byte[0], null, at)) {
-            while (c.next()) {
-                rows.add(Map.entry((Id) Keys.decode(c.key()).getLast(),
-                        RowCodec.decode(now.def().types(), c.value())));
+        for (CompletableFuture<String> b : builds) {
+            String failure;
+            try {
+                failure = b.get(settings.waitMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new EngineException("interrupted waiting for an online build", e);
+            } catch (ExecutionException | TimeoutException e) {
+                throw new EngineException("an online build has not finished: " + e, e);
             }
-        } catch (IOException e) {
-            throw new EngineException("scanning " + old.def().name(), e);
-        }
-        TableDef def = now.def();
-        for (Map.Entry<Id, Row> r : rows) {
-            for (NamedCheck k : checks) {
-                if (k.check().violated((source, column) -> r.getValue().get(def.columnIndex(column)))) {
-                    return Optional.of("check " + def.name() + "." + k.name() + " fails for " + r.getKey());
-                }
+            if (failure != null) {
+                return new Outcome.ConstraintViolated(failure);
             }
         }
-        for (SecondaryIndex index : added) {
-            java.util.Set<String> seen = new java.util.HashSet<>();
-            for (Map.Entry<Id, Row> r : rows) {
-                Optional<UniqueCheck> u = index.uniqueCheck(r.getKey(), r.getValue());
-                if (u.isPresent() && !seen.add(java.util.HexFormat.of().formatHex(u.get().prefix()))) {
-                    return Optional.of(u.get().description() + " is not unique in the rows already stored");
-                }
-            }
-            writes.addAll(index.rebuild(rows.iterator()));
-        }
-        return Optional.empty();
+        return outcome;
     }
 
     /** A table's check constraint, compiled. */

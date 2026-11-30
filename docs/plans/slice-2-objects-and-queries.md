@@ -1,6 +1,6 @@
 # Slice 2: objects and queries
 
-Status: **in progress**: T0 to T6 done (2026-11-29). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
+Status: **in progress**: T0 to T7 done (2026-11-30). Planned 2026-11-29. This is the second slice of [architecture.md](../architecture.md), after
 [slice 1](slice-1-single-node-core.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -276,11 +276,10 @@ keeps the map from `EntityType` to classifier, which is what checks a `Ref<T>`'s
 
 As built in T3:
 
-- **New indexes and checks on a populated table are built in the registering commit**, not online: the commit scans
-  the table at its snapshot, writes the new indexes' entries or checks the rows, and carries a **range guard over the
-  whole table**, so a row written after the snapshot refuses it (a `Conflict`; retry) and none is left out. A unique
-  index or a check the stored rows break makes the outcome `ConstraintViolated`, and nothing is applied. T7 replaces
-  this with the online build of §7.7.
+- **New indexes and checks on an existing table are built online** (§7.7, since T7; in T3 they were built inside the
+  registering commit under a range guard over the whole table). `register` waits for the builds. A unique index or a
+  check the stored rows break is dropped again, the outcome is `ConstraintViolated`, and the types are not
+  registered; the registration's other changes stay.
 - **Stored column order is kept**: a new column goes at the end of the `$table` row whatever its place in the record,
   and the shard maps between the generated order and the stored one by name.
 - **Refused:** a removed, retyped or renamed component, a nullability change, a new `NOT NULL` component, a removed or
@@ -397,6 +396,32 @@ build is a snapshot holder for the horizon, slice 1 §7.3).
 
 Adding a check to a populated table is the same without the backfill: enforced from B, then the rows at B are
 checked; any failure fails the change.
+
+As built in T7:
+
+- **"Building" is per table in the catalog** (`$table` format 5 lists the indexes and checks being built). A building
+  index is maintained and, if unique, enforced by every commit; a building check is enforced; `scanIndex` refuses a
+  building index, so nothing reads it below its publication. New tables' indexes are public at once.
+- **B is the builder's own snapshot**, taken when it first sees the build in the catalog, not the change's commit
+  timestamp: any B at or after that change works, since every later commit maintains the index. So a build whose
+  first batch was never written simply starts again after a crash with a new B, and the change needs no timestamp
+  recorded. The builder holds B against GC, and again after a restart from its `$build` row.
+- **Backfill batches go through the sequencer** (`Sequencer.backfill`): the entries stamped B, then the `$build`
+  progress row at a fresh tick, appended in the same force. A crash can keep the entries and lose the row, never the
+  reverse; the batch is then written again, as the same versions, which the store's merge already de-duplicates.
+- **Validation** of a unique index scans the whole index once the last batch is applied. A commit judged before that
+  batch was applied is applied with it, so the scan sees it; one judged after checked itself against the complete
+  index. A failed build is dropped by the same kind of schema change that publishes a good one, which also deletes
+  the `$build` row. Its entries stay under the dropped index's object id (as a dropped table's do; slice 1 §13).
+- **`Ddl.addIndex` and `Ddl.addCheck`** add them by hand, built the same way. They and `register` wait for the builds,
+  up to the shard's wait limit; a longer build carries on, and the caller gets an `EngineException`.
+- **The builder is one more `Step`** (`IndexBuilder`, owning no thread), advancing one build by one batch or phase per
+  step and never blocking: it waits for the watermark and its batches by returning "nothing to do".
+- Tested (`BuildTest`): builds over several batches; a unique build the rows break, dropped; checks; a building index
+  never read; writers updating, deleting and inserting throughout a build, with the index exact at snapshots after
+  it; a duplicate inserted during a unique build failing the build or the insert; and crashes at random points of a
+  build, after which it resumes and ends exact, or the change was lost and the table is as it was. The crash suite
+  with DDL (§8.2) is still T10's.
 
 ### 7.8 The plan IR (`knowledge-api`, `knowledge-expr`)
 
