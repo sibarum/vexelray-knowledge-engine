@@ -1,0 +1,260 @@
+# Slice R: the shard on `vexelray-runtime`
+
+Status: **drafted for ruling** (2026-11-30). This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
+the shard hosted by `vexelray-runtime` daemons. It is also where the runtime's own milestone R6
+([clean-slate.md](../../../vexelray-runtime/docs/plans/clean-slate.md) §4.1) starts. What is built, the decisions it
+needs, the order to build it in, and how each step is shown to be done.
+
+Slices 1 to 3 built a single-node engine as libraries that own no threads. Its long-running work is four
+`Step`s that something else calls: the **sequencer**, **flusher**, **compactor** and **builder**
+(`Shard.steps()`). Today the testkit's `LocalDriver` calls them, polling on plain threads, and so does the acceptance
+binary. This slice hands those steps to daemons. A shard becomes a **shard-replica runtime**. A **server runtime**
+spawns it, either in its own JVM or as a child process, chosen by a setting. The native binary runs on daemons with
+empty reachability config.
+
+The runtime finished R5 on 2026-11-30: daemons, settings, `All<T>`, providers that close, lifecycle hooks, spawning
+in-JVM and as a child process from the same binary (`--runtime`), restarts, and Q7's rule for what a link carries.
+That is everything this slice needs from it, and §5 lists the few places where it is thin.
+
+It needs no protocol change, so there is no proof step: no commit, read or recovery rule changes, only which thread
+calls the steps.
+
+---
+
+## 1. Done when
+
+All of these are green, checked by tests, not by eye:
+
+1. **The bar.** `mvn verify` on `develop` passes, including the architecture guards with this slice's changed rules
+   (§9), each shown red on a planted violation.
+2. **No polling.** Every step runs on a daemon that is parked on its mailbox while the step has no work. A shard that
+   is idle for ten seconds calls no step, shown by counting step calls.
+3. **The same answers.** The slice 1–3 suites that run on `LocalDriver` (the engine, entity, index, query, anomaly
+   and integrity tests) pass again with the shard hosted by daemons, through the two-runtime harness (`Runtimes`). The
+   history checkers find no anomaly.
+4. **Commit latency holds.** A lone synchronous commit on daemons is within 1 ms of the same commit on `LocalDriver`
+   (median over 1,000, same machine), and a commit storm's throughput is within 10%. Measured and recorded here,
+   not just asserted.
+5. **Native, both placements.** `mvn -Pnative verify` builds one binary, with empty reachability config, holding the
+   server and shard-replica runtimes (§4, R-3). Its workload passes with the shard in the server's process
+   (`spawn.shard.in=same`) and as a child process (`spawn.shard.in=child`).
+6. **Killed and restarted.** Slice 1's kill test, made to drive the runtime: the shard runs as a child process with
+   restarts. The test kills the child's process mid-workload. The server reports the loss and restarts it. The
+   restarted shard recovers, its status reaches the server, and every acknowledged row is there. The test reads the
+   acknowledgements from the child's output, which the parent relays.
+
+---
+
+## 2. Scope
+
+**In:**
+
+- `knowledge-shard-runtime`: the daemons that host the four steps, the providers that open and close the shard, the
+  settings, and the status a shard reports upward. A library of parts with no entry of its own.
+- A wake signal in the libraries (§6.1). This is the only library change: work queued for a step tells whoever
+  runs the step. `LocalDriver` and `ManualDriver` keep working unchanged.
+- `knowledge-server`: the server runtime's entry, which spawns one shard-replica runtime and hears its status.
+- The shard-replica runtime's entry and its status record, the first engine messages to cross a link.
+- `All<IndexPlugin>`: the index registry, contributed by starters instead of the code in `Shard` that names
+  `BTreeIndex.PLUGIN` (architecture.md §10).
+- The acceptance binary on daemons instead of `LocalDriver`.
+
+**Out, and where it goes:**
+
+| Not in slice R | Where |
+|---|---|
+| An application talking to the engine over a link (`knowledge-wire`, `knowledge-client`) | M7. Until then, code that uses the `Engine` runs inside the shard-replica runtime (R-2) |
+| `knowledge-embedded` as a library an application calls | M7, as the client over the in-VM transport. Slice R's in-JVM placement is the same runtime with `spawn.shard.in=same` (R-2) |
+| The gateway and index-node runtimes | M7 and M10 |
+| Several shard replicas per machine | M9; it needs a spawn count the runtime does not have yet (§5, G2) |
+| Raft, a three-node cluster, replication | M8 (R-1) |
+| The daemons talking only by messages inside a shard | M8. In slice R the four step daemons share one `Shard` object, as `LocalDriver`'s threads do today (R-4) |
+| The diagnostics link (ottermate, the Inspector) | Later. It waits on the split of `vexelray-gui-automation` (CLAUDE.md, *The siblings*) |
+
+---
+
+## 3. Rules that hold for the whole slice
+
+The earlier slices' rules hold unchanged: libraries own no threads, there is no reflection or runtime discovery, the
+outside is behind interfaces, and every file format is versioned and checksummed. In addition:
+
+- **Only the daemon and deployable modules know the runtime.** `knowledge-shard-runtime`, `knowledge-server` and
+  `knowledge-acceptance` may reference `dev.vexelray.runtime`; no library may. No engine module names elektro-Q:
+  links are the runtime's, in its `-link` module.
+- **No daemon polls.** A daemon parks on its mailbox until something has work for it (the runtime's Q17), so a step
+  is called only after a wake or a timer message.
+- **What crosses a link is an intrabuf record with a declared compatibility mode** (architecture.md §13). Everything
+  else a daemon takes, such as the `Shard` and the `FileIO`, is `@Local`.
+
+---
+
+## 4. Decisions for this slice
+
+All are drafts for the author's ruling. Each has a recommendation, and the build starts on the recommendations once
+they are ruled.
+
+| | Question | Recommendation |
+|---|---|---|
+| **R-1** | The runtime's R6 asks for *"a three-node cluster on loopback, three replica runtimes and a gateway"* passing *"the engine's first replication test"*. Replication is M8, after the MVP. | **Split R6.** Slice R is R6's first half: the shard on daemons, spawned in-JVM and as a child process, native. The cluster test moves to M8 and becomes R6's second half. The runtime's plan records the split, and clean-slate.md's R6 row is updated when this is ruled. |
+| **R-2** | How code that uses the `Engine` reaches it before there is a wire protocol. | **Inside the shard-replica runtime, as a `@Local` value.** The engine is a provided value of that runtime. A daemon in the same runtime may take it, and the acceptance workload is such a daemon. Nothing outside the runtime reaches it until M7's client, so no handle to it escapes its runtime. *Rejected:* handing the in-JVM child's `Engine` back to whatever spawned it. That would make the in-JVM placement behave differently from a child process, which Q7 and §2.5 of the runtime's plan rule out. |
+| **R-3** | One binary or one per runtime kind (the runtime's Q13). | **One binary**, holding the server and shard-replica runtimes and dispatched by `--runtime`. A child process is the same binary run again, as in the runtime's `-acceptance-spawn`. |
+| **R-4** | Whether the four steps become four daemons sharing the `Shard`, or one daemon calling all four. | **Four daemons sharing the `Shard`** as a `@Local` value. The `Shard` is already safe for four threads, because `LocalDriver` runs it that way. Compaction cannot then hold up a commit. One thread per daemon costs nothing while it is parked (the runtime's Q17). Splitting a shard into daemons that share nothing is M8's job, when Raft divides the log writer from the version store. |
+| **R-5** | How a step's work reaches its daemon (§6.1). | **A wake signal in `-txn`.** The work is queued where it is today. The queueing call also tells a `Wakeup`, which is a JDK-only interface the library declares and a driver supplies. The runtime's `Wakeup` publishes a `@Local` state record per step. Being a state, a burst of wakes collapses into the latest one, so the mailbox never fills. |
+| **R-6** | Pacing (the runtime's Q20): a headless daemon's default frame is 30 Hz, so a commit arriving while the sequencer is busy would wait up to 33 ms. | **The sequencer declares a short frame on its `@Daemon`.** The other three keep the default. A step called on a wake runs once. If it reports more work, the daemon wakes itself again for its next frame instead of looping, so no step holds its thread for longer than one step. The frame value comes out of the latency measurement (§1, item 4), measured first in W2. |
+| **R-7** | What wakes the compactor when nothing is written. Its horizon moves with time, not with writes. | **The runtime's `Timer`**, which every part may take: a `@Local` compaction tick every `knowledge.compact.every` (default 10 s, matching X). Flushes wake it too. |
+| **R-8** | Where the shard is opened and closed. architecture.md §11.0 says its *started* hook opens and replays the log, and *stopping* flushes. | **A provider that closes, not hooks.** A `@Provides @Local Shard` recipe opens and recovers the shard before any daemon is built. A failed recovery is then a failed start (status 70, and a child process the parent sees fail). The runtime closes the shard after every daemon has stopped. *Started* sends the status. architecture.md §11.0's sentence is updated to match. |
+| **R-9** | What crosses the server–shard link. | **One state, `ShardStatus`** (shard name, the opening's recovered-to timestamp, the generator id, and `OPEN` or `CLOSING`), sent up. The server owns nothing the shard reads, and the shard is not marked `spawned`: it runs alone too, which the tests use. |
+| **R-10** | Settings. | **`knowledge.dir`, `knowledge.maxOffset`, `knowledge.retention`, `knowledge.compact.every`**, plus `StoreConfig` and `SequencerConfig` under `knowledge.store.*` and `knowledge.sequencer.*`, each with today's default. A server passes the ones the shard declares to its child, as the runtime's child settings do. |
+
+---
+
+## 5. What the runtime does not have yet
+
+Found while drafting this slice. None blocks it. Each is recorded in the runtime's plan when this draft is ruled.
+
+| | Gap | For slice R |
+|---|---|---|
+| **G1** | **A daemon's long step.** A merge in the compactor can run for seconds, so the watchdog's default `busy` would report it. | The compactor sets `busy` on its `@Daemon`, and its step is bounded by `StoreConfig` as today. Nothing to build. |
+| **G2** | **A spawn count chosen at launch.** `@Spawn` is fixed at compile time, but architecture.md §11.0 has "eight shard replicas" as eight runtimes on one machine. | One shard per server. The runtime needs a ruling before M9: a count from a setting on `@Spawn`, or the hand-written `Link` API in a server daemon. |
+| **G3** | **The engine needs the runtime installed locally.** The runtime and atchung are unpushed snapshots: the runtime's link depends on elektro-Q's fix in atchung `eab9c31`. | W0 builds both with `mvn install` before the engine takes a dependency on them, as CLAUDE.md says for cross-repo work. |
+| **G4** | **One library of parts, two entries** (the runtime's Q9, still open). `knowledge-shard-runtime` has no entry, and the shard replica's and the acceptance binary's runtimes each list its starter. | This slice is the first real use of Q9's shape, and confirms it or finds what is wrong with it. |
+
+This slice raises neither of the runtime's Q18 (quiescence over daemons) nor Q19 (snapshot reads across daemons).
+Its daemons share one `Shard`, and its snapshots are the shard's own. Both arrive with M8 and M9.
+
+---
+
+## 6. Design, by component
+
+### 6.1 The wake signal (`knowledge-txn`, `knowledge-storage`)
+
+- `Wakeup` is one method, `wake(String step)`, declared in `-txn`. `Shard.open` takes one, and the existing overloads
+  pass a no-op.
+- Each place that queues work for a step calls it after queueing:
+  - **sequencer:** a commit handed in;
+  - **flusher:** a memtable frozen;
+  - **compactor:** a segment written;
+  - **builder:** an index build registered.
+- A wake that comes too early does no harm, because the step answers *no work*. A missed wake would strand work, so a
+  test calls every queueing path with a recording `Wakeup` and checks each one wakes.
+- `LocalDriver` is unchanged: it polls, so it may ignore wakes. It can later park on them, which slice R does not
+  need.
+
+### 6.2 The step daemons (`knowledge-shard-runtime`)
+
+- One `@Daemon` per step: `Sequencer`, `Flusher`, `Compactor` and `Builder`. Each takes the `@Local Shard`, picks its
+  step out of `steps()` by name, and hears a `@Local` state topic of `Wake` records keyed by step name.
+- On a wake, the daemon calls the step once. If the step reports more work, it sends itself another wake, which the
+  frame gap turns into the next frame's batch (R-6).
+- A step that throws stops the runtime with the runtime's fault handling, as a lane does. For a child process the
+  parent then sees an exit, and restarts it if allowed. That is today's `LocalDriver` behaviour ("the first failure
+  stops every step"), now with a supervisor.
+- The `Wakeup` given to `Shard.open` publishes those wakes through a sender. It is safe from any thread: a commit
+  arrives from whatever thread calls it.
+
+### 6.3 The shard-replica runtime
+
+- `@VexelRuntime(name = "shard", starters = ShardStarter.class)`, where `ShardStarter` provides the `Shard`, the
+  `Engine` over it, the `Wakeup`, the settings and `All<IndexPlugin>` (with `BTreeIndex.PLUGIN`, and slice 3's
+  adjacency, if it has its own plugin by then).
+- `ShardEngine` stays for the drivers. On the runtime, the `Engine` is a `ShardEngine` built over the provided
+  `Shard` with no driver, so it gets a constructor that takes an open `Shard`.
+
+### 6.4 The server runtime (`knowledge-server`)
+
+- `@VexelRuntime(name = "server")` with `@Spawn(runtime = ShardReplica.class, name = "shard", in = CHILD_PROCESS,
+  over = UDS, restarts = 3)`. The placement is overridable by `spawn.shard.in=same`.
+- A `Supervisor` daemon hears `ShardStatus` and the link's state, and logs both. A lost shard that has used up its
+  restarts stops the server with the runtime's `required` rule.
+
+### 6.5 The acceptance binary
+
+- Its `Workload` and `EntityWorkload` become daemons of a runtime of their own. That runtime lists `ShardStarter` and
+  the workload, and an acceptance server spawns it, so the kill test (§1, item 6) kills a child the server restarts.
+- The binary stops depending on `knowledge-testkit`. Today it uses `LocalDriver` in main code, which only the testkit
+  should.
+- The workload still prints `acked <n>`, and the child's output reaches the test through the parent, prefixed
+  `[shard]`.
+
+---
+
+## 7. Modules
+
+| Module | Changes |
+|---|---|
+| `knowledge-txn` | `Wakeup`; `Shard.open` takes one; the four queueing paths wake |
+| `knowledge-storage` | The flusher's and compactor's queueing paths wake (through the `Wakeup` `Shard` hands down) |
+| `knowledge-shard` | `ShardEngine` over an open `Shard`, without a driver |
+| `knowledge-index` | `IndexPlugin`s reach `Shard` as a list instead of being named in its code |
+| **`knowledge-shard-runtime`** (new) | The step daemons, `ShardStarter`, `Wake`, `ShardStatus`, the shard-replica entry, settings |
+| **`knowledge-server`** (new) | The server entry, its `@Spawn`, `Supervisor`; the native binary |
+| `knowledge-acceptance` | The workloads as daemons; the acceptance server; no `knowledge-testkit` in main code |
+| `knowledge-architecture` | The guards of §9 |
+
+---
+
+## 8. Tests
+
+- **Unit, deterministic:** each queueing path wakes (§6.1). A step daemon calls its step once per wake and re-wakes
+  itself while the step reports work. Idle means no step calls (§1, item 2).
+- **The suites again:** the engine, entity, index, query, anomaly and integrity suites. Each is parameterised over a
+  `LocalDriver` shard and a runtime-hosted one through `Runtimes`, without copying them.
+- **Latency:** a lone commit and a commit storm, on each host, with the numbers recorded in this plan at W2 (§1, item 4).
+- **Spawn:** the server with the shard in-JVM and as a child; the shard's status reaches the server; a recovery that
+  fails is a failed start, seen by the parent.
+- **Native:** §1, items 5 and 6, in `knowledge-acceptance` with `-Pnative`.
+
+---
+
+## 9. Architecture guards (`knowledge-architecture`)
+
+1. **Slice 1's rule 4 changes, as slice 1 §9 said it would.** Only `knowledge-shard-runtime`, `knowledge-server` and
+   `knowledge-acceptance` reference `dev.vexelray.runtime`.
+2. **No engine module references `sibarum.elektroq`.** The links belong to the runtime.
+3. **No main code outside `knowledge-testkit` references `knowledge-testkit`.** This catches the acceptance binary's
+   `LocalDriver` today.
+4. **"Libraries own no threads" stays,** and now names the daemon modules as the place threads come from, by the
+   runtime, never by constructing one.
+
+Each is shown red on a planted violation, as before.
+
+---
+
+## 10. Work order
+
+Each step ends with `mvn verify` green and a commit on `develop`. Slice R starts **after slice 3**, since W1 touches
+`Shard` and the catalog work of slice 3 is in progress there.
+
+| Step | What | Shown by |
+|---|---|---|
+| **W0** | `mvn install` atchung and the runtime; the new modules, empty, depending on the runtime; guards 1–3 | The bar; each guard red on a planted violation |
+| **W1** | The wake signal (§6.1); `ShardEngine` over an open `Shard`; the index plugins as a list | Every queueing path wakes; the slice 1–3 suites unchanged |
+| **W2** | The step daemons and `ShardStarter`; the shard-replica runtime on its own | Idle calls nothing; the latency numbers, which set R-6's frame |
+| **W3** | The suites through `Runtimes` | §1, item 3 |
+| **W4** | The server runtime; `ShardStatus`; the placement setting | Status reaches the server both ways round; a failed recovery is a failed start |
+| **W5** | The acceptance binary on daemons, native; the kill test through a restart | §1, items 5 and 6 |
+| **W6** | architecture.md §11.0 and §15 updated; the runtime's plan: R6 split (R-1), G2 recorded | The docs say what was built |
+
+---
+
+## 11. Risks
+
+- **Pacing costs latency.** The frame gap is right for most daemons and wrong for a group-commit sequencer. If one
+  short frame does not bring the sequencer within §1's bound, the fallback is the `@Daemon` opt-out to back-to-back
+  batches, which Q20 allows when written down. W2 measures before anything else is built on it.
+- **Wakes missed under a race.** A step that decides *no work* just as work is queued, then parks, strands it. The
+  wake is sent after the queueing, and a wake that finds no work costs one step call, so a wake can arrive early but
+  is never lost. The concurrency tests run with a step delayed between its check and its return to look for it.
+- **Restart and the log.** A child killed between the log's force and its acknowledgement restarts with a commit the
+  workload never saw acknowledged. That is allowed, and is what slice 1's kill test already checks: every
+  acknowledged row is present, and rows are whole batches.
+- **Windows' `force`** was slice 1's known latency risk. It now sits inside a daemon's batch, which could hide it in
+  the frame. The latency numbers are taken on Windows first.
+
+---
+
+## 12. After this slice
+
+M7's wire protocol and client come next. With them, an application talks to a shard-replica runtime over a link,
+in-JVM or not, and `knowledge-embedded` becomes that client over the in-VM transport. R6's second half, the cluster
+and its replication test, waits for M8.
