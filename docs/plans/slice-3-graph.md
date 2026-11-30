@@ -1,6 +1,6 @@
 # Slice 3: the graph
 
-Status: **in progress**: G1 to G5 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
+Status: **in progress**: G1 to G6 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
 [slice 2](slice-2-objects-and-queries.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -330,6 +330,21 @@ As built in G5:
 and `reach(EdgeLabel<A, A>, direction, min, max)` give a `Query<B>` (or `Query<A>`) over the far nodes; later `where`,
 `orderBy` and `fetch` apply to them. `distinct()` keeps each far node once. Results stay `Result<T>` of the far node
 type; the edge's properties and the depth are in the IR form until typed tuples exist.
+
+As built in G6:
+
+- **Four typed traversals, one label each.** Java cannot type "out or in" as one signature, so `hop(EdgeLabel<T, B>)`
+  goes out to `Query<B>`, `hopIn(EdgeLabel<A, T>)` comes back to `Query<A>`, and `hop(EdgeLabel<T, T>, direction)` and
+  `reach(EdgeLabel<T, T>, direction, min, max)` take any direction along a label from a type back to it. Several
+  labels at one step remain the IR's.
+- **A typed query is a chain of stages**, one per traversal. `where`, `with` and `without` apply to the stage they
+  follow; `distinct()` keeps each entity of the stage once (a `Distinct` on its ID); `under` is for the start only;
+  `orderBy`, `limit`, `offset` and `fetch` are of the result, so a traversal after them is refused while building.
+- **Bindings:** metamodel columns name their table, so the last stage is bound under its table's name and every earlier
+  one as `hop<i>_<table>`, its predicates renamed to it. A hop from people to people is therefore well formed, each
+  `where` on its own stage. Without traversals a typed query builds exactly the IR it did in slice 2.
+- **`EdgeLabel` carries its ends' entity types**, so the generated metamodel names each end's metamodel
+  (`new EdgeLabel<>(TYPE, "authored", Person_.TYPE, Report_.TYPE)`) and a hop knows the type of what it reaches.
 
 ---
 

@@ -654,9 +654,21 @@ public final class EntityProcessor extends AbstractProcessor {
      *
      * @param key    how the annotation names it: an edge type's simple name, or {@code <Type>.<component>}
      * @param field  its field in the metamodel
+     * @param source the source end's entity type, qualified, and its metamodel's
+     * @param target the target end's, likewise
      */
     private record LabelModel(String key, String name, String field, String table, String column, String source,
-                              String target) {
+                              String target, String sourceMeta, String targetMeta) {
+
+        LabelModel as(String alias) {
+            return new LabelModel(key, alias, alias, table, column, source, target, sourceMeta, targetMeta);
+        }
+    }
+
+    /** The qualified name of a type's metamodel class. */
+    private String metaOf(TypeElement type) {
+        String pkg = packageOf(type);
+        return pkg.isEmpty() ? metaName(type) : pkg + "." + metaName(type);
     }
 
     /**
@@ -721,7 +733,7 @@ public final class EntityProcessor extends AbstractProcessor {
             ok &= endsAreNodes(e, g + ": edge " + key, source, target, nodes);
             String table = tableName(x);
             labels.add(new LabelModel(key, table, table, table, null, source.getQualifiedName().toString(),
-                    target.getQualifiedName().toString()));
+                    target.getQualifiedName().toString(), metaOf(source), metaOf(target)));
         }
         for (AnnotationValue v : list(values.get("references"))) {
             String key = (String) v.getValue();
@@ -759,7 +771,8 @@ public final class EntityProcessor extends AbstractProcessor {
             ok &= endsAreNodes(e, r, owner, target, nodes);
             String table = tableName(owner);
             labels.add(new LabelModel(key, table + "." + component, table + "_" + component, table, component,
-                    owner.getQualifiedName().toString(), target.getQualifiedName().toString()));
+                    owner.getQualifiedName().toString(), target.getQualifiedName().toString(), metaOf(owner),
+                    metaOf(target)));
         }
         for (AnnotationValue v : list(values.get("aliases"))) {
             Map<String, AnnotationValue> alias = values((AnnotationMirror) v.getValue());
@@ -779,7 +792,7 @@ public final class EntityProcessor extends AbstractProcessor {
                 ok = false;
             } else {
                 LabelModel l = labels.get(at);
-                labels.set(at, new LabelModel(l.key(), as, as, l.table(), l.column(), l.source(), l.target()));
+                labels.set(at, l.as(as));
             }
         }
         Set<String> names = new HashSet<>();
@@ -836,7 +849,8 @@ public final class EntityProcessor extends AbstractProcessor {
             s.append("\n    /** Label ").append(l.name()).append(". */\n");
             s.append("    public static final ").append(ENTITY).append("EdgeLabel<").append(l.source()).append(", ")
                     .append(l.target()).append("> ").append(l.field()).append(" =\n            new ").append(ENTITY)
-                    .append("EdgeLabel<>(TYPE, ").append(literal(l.name())).append(");\n");
+                    .append("EdgeLabel<>(TYPE, ").append(literal(l.name())).append(", ").append(l.sourceMeta())
+                    .append(".TYPE, ").append(l.targetMeta()).append(".TYPE);\n");
         }
         s.append("\n    private static final class Type implements ").append(ENTITY).append("GraphType {\n\n");
         s.append("        private static final ").append(API).append("GraphDef GRAPH = new ").append(API)
