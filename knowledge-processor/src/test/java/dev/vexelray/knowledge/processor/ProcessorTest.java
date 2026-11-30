@@ -89,7 +89,8 @@ final class ProcessorTest {
         List<JavaFileObject> units = new ArrayList<>();
         for (int i = 0; i < sources.length; i++) {
             String src = sources[i];
-            String name = "p/Src" + i + ".java";
+            // A source may name its file in a first line "// file: q/Name.java", for a public type.
+            String name = src.startsWith("// file: ") ? src.substring(9, src.indexOf('\n')) : "p/Src" + i + ".java";
             units.add(new SimpleJavaFileObject(URI.create("mem:///" + name), JavaFileObject.Kind.SOURCE) {
                 @Override
                 public CharSequence getCharContent(boolean ignoreEncodingErrors) {
@@ -299,6 +300,98 @@ final class ProcessorTest {
         refused("@Edge class NotARecord {}", "@Edge is for records");
         refused(nodes + "record Plain(int z) {} @Edge record ToPlain(@Id Ref<ToPlain> id, @Source Ref<N> a, "
                 + "@Target Ref<Plain> b) {}", "a Ref must name an @Entity or @Edge type");
+    }
+
+    static final String ORG = """
+            @Entity record Person(@Id Ref<Person> id, String name,
+                                  @OnDelete(DeleteRule.SET_NULL) @Nullable Ref<Team> team) {}
+            @Entity record Team(@Id Ref<Team> id, String name) {}
+            @Entity record Report(@Id Ref<Report> id, String title) {}
+            @Edge record Authored(@Id Ref<Authored> id, @Source @Parent @OnDelete(DeleteRule.CASCADE) Ref<Person> author,
+                                  @Target @OnDelete(DeleteRule.CASCADE) Ref<Report> report) {}
+            @Edge record Knows(@Id Ref<Knows> id, @Source Ref<Person> from, @Target Ref<Person> to, int since) {}
+            """;
+
+    @Test
+    void graphsCompileIntoTypedMetamodels() {
+        Result r = entity(ORG + """
+                @Graph(nodes = {Person.class, Team.class, Report.class}, edges = {Authored.class, Knows.class},
+                       references = "Person.team", aliases = @Graph.Alias(label = "Knows", as = "acquainted"))
+                interface Org {}
+                @Graph(name = "people", nodes = Person.class, edges = Knows.class) interface Small {}
+                class Use {
+                    static dev.vexelray.knowledge.api.entity.EdgeLabel<Person, Report> a = Org_.authored;
+                    static dev.vexelray.knowledge.api.entity.EdgeLabel<Person, Team> t = Org_.person_team;
+                    static dev.vexelray.knowledge.api.entity.EdgeLabel<Person, Person> k = Org_.acquainted;
+                }
+                """);
+        assertEquals(List.of(), r.errors(), () -> String.join("\n\n", r.generated().values()));
+        String org = r.generated().get("p.Org_");
+        assertTrue(org.contains("GraphDef(\"org\",\n                java.util.List.of(\"person\", \"team\", \"report\")"),
+                org);
+        assertTrue(org.contains("GraphDef.Label(\"authored\", \"authored\", null)"), org);
+        assertTrue(org.contains("GraphDef.Label(\"acquainted\", \"knows\", null)"), org);
+        assertTrue(org.contains("GraphDef.Label(\"person.team\", \"person\", \"team\")"), org);
+        assertTrue(r.generated().get("p.Small_").contains("GraphDef(\"people\""));
+        String schema = r.generated().get("p.PSchema");
+        assertTrue(schema.contains("graphs()") && schema.contains("Org_.TYPE") && schema.contains("Small_.TYPE"),
+                schema);
+        // A package of graphs alone still gets a schema.
+        Result alone = compile("""
+                // file: p/Person.java
+                package p;
+                import dev.vexelray.knowledge.api.entity.*;
+                @Entity public record Person(@Id Ref<Person> id, String name) {}
+                """, """
+                // file: p/Knows.java
+                package p;
+                import dev.vexelray.knowledge.api.entity.*;
+                @Edge public record Knows(@Id Ref<Knows> id, @Source Ref<Person> from, @Target Ref<Person> to) {}
+                """, """
+                // file: q/Friends.java
+                package q;
+                import dev.vexelray.knowledge.api.entity.Graph;
+                @Graph(nodes = p.Person.class, edges = p.Knows.class) interface Friends {}
+                """);
+        assertEquals(List.of(), alone.errors(), () -> String.join("\n\n", alone.generated().values()));
+        assertTrue(alone.generated().get("q.QSchema").contains("Friends_.TYPE"), alone.generated().keySet().toString());
+    }
+
+    @Test
+    void graphRefusalsAreCompileErrors() {
+        refused("@Graph(nodes = {}) interface Empty {}", "graph empty has no nodes");
+        refused(ORG + "@Graph(nodes = Person.class) class NotIface {}", "@Graph is for interfaces");
+        refused(ORG + "record Plain(int x) {} @Graph(nodes = Plain.class) interface G {}",
+                "node Plain is not an @Entity or @Edge type");
+        refused(ORG + "@Graph(nodes = {Person.class, Person.class}) interface G {}", "node Person is named twice");
+        refused(ORG + "@Graph(nodes = {Person.class, Report.class}, edges = Report.class) interface G {}",
+                "edge Report is not an @Edge type");
+        refused(ORG + "@Graph(nodes = Person.class, edges = Authored.class) interface G {}",
+                "edge Authored: target Report is not a node of the graph");
+        refused(ORG + "@Graph(nodes = Person.class, references = \"Person.team\") interface G {}",
+                "reference Person.team: target Team is not a node of the graph");
+        refused(ORG + "@Graph(nodes = Person.class, references = \"Person.nosuch\") interface G {}",
+                "reference Person.nosuch does not exist");
+        refused(ORG + "@Graph(nodes = Person.class, references = \"Person.name\") interface G {}",
+                "reference Person.name is not a Ref");
+        refused(ORG + "@Graph(nodes = Person.class, references = \"Person.id\") interface G {}",
+                "reference Person.id is not a Ref");
+        refused(ORG + "@Graph(nodes = Person.class, references = \"Team.name\") interface G {}",
+                "Team is not a node of the graph");
+        refused(ORG + "@Graph(nodes = Person.class, references = \"team\") interface G {}",
+                "is not <NodeType>.<component>");
+        refused(ORG + "@Graph(nodes = Person.class, edges = {Knows.class, Knows.class}) interface G {}",
+                "names Knows twice");
+        refused(ORG + "@Graph(nodes = {Person.class, Report.class}, edges = {Knows.class, Authored.class}, "
+                + "aliases = @Graph.Alias(label = \"Knows\", as = \"authored\")) interface G {}",
+                "two labels named authored");
+        refused(ORG + "@Graph(nodes = Person.class, edges = Knows.class, aliases = @Graph.Alias(label = \"Nope\", "
+                + "as = \"x\")) interface G {}", "an alias names no label of the graph: Nope");
+        refused(ORG + "@Graph(nodes = Person.class, edges = Knows.class, aliases = @Graph.Alias(label = \"Knows\", "
+                + "as = \"class\")) interface G {}", "the alias class of Knows is not a name");
+        refused(ORG + "@Graph(nodes = Person.class, edges = Knows.class, aliases = @Graph.Alias(label = \"Knows\", "
+                + "as = \"TYPE\")) interface G {}", "would be field TYPE");
+        refused(ORG + "@Graph(name = \"9x\", nodes = Person.class) interface G {}", "the graph name 9x is not a name");
     }
 
     @Test

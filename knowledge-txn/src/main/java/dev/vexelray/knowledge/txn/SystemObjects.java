@@ -22,6 +22,9 @@ public final class SystemObjects {
     /** {@code $build}: each online index or check build in progress, its snapshot and how far it has got. */
     public static final int BUILD = 7;
 
+    /** {@code $graph}: each graph's definition, keyed by its name (slice 3 plan §7.3). */
+    public static final int GRAPH = 8;
+
     /** The first id a user table or index gets. */
     public static final int FIRST_USER = 16;
 

@@ -1,6 +1,6 @@
 # Slice 3: the graph
 
-Status: **in progress**: G1 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
+Status: **in progress**: G1 and G2 done (2026-11-30). Planned 2026-11-30. This is the third slice of [architecture.md](../architecture.md), after
 [slice 2](slice-2-objects-and-queries.md): what is built, the decisions taken for it, the order to build it in, and how
 each step is shown to be done.
 
@@ -209,6 +209,30 @@ A graph is a row of `$graph`, keyed by name, holding its `GraphDef` (format 1). 
 schema's graphs in its schema commit; `Ddl.createGraph` and `dropGraph` write one. The analyser reads the graph at the
 query's snapshot, like a table. Any change to a graph registers (§4). A table a graph names cannot be dropped, and a
 graph naming a table that does not exist, or a column that is not a reference, is refused.
+
+As built in G2 (§7.2, §7.3):
+
+- **A label is a name, a table and a column**: `GraphDef.Label(name, table, column)`, the column `null` for an edge
+  table. The ends are not stored in the graph; they are the edge table's `EdgeDef` or the reference's own row and
+  target, read from the tables at the same snapshot, so a graph cannot disagree with its tables. A label's default
+  name is its table's, or `<table>.<column>` for a reference; an alias is a plain name.
+- **The annotation names types, not tables**: `nodes` and `edges` are class literals, `references` are
+  `"<NodeType>.<component>"` by the node's simple name, and `@Graph.Alias(label, as)` names a label the same way (an
+  edge type's simple name, or the reference string). An edge type is a node only if `nodes` lists it, as it must be
+  when another edge targets it. The graph's name defaults to the interface's in snake case.
+- **The metamodel** `<Interface>_` holds `TYPE`, a `GraphType`, and an `EdgeLabel<A, B>` per label, its field named
+  after the label (`person_team` for `person.team` without an alias). A label whose field would clash with another or
+  with `TYPE`, or is not a Java name, is refused with a hint to alias it. A package with graphs and no entities gets
+  a schema too.
+- **`$graph` is system object 8**, rows of format 1 keyed by name. The catalog's schema at a snapshot includes the
+  graphs; its cache key is the versions of the `$table` and the `$graph` rows. `Engine.graph(name)` gives a graph's
+  definition now.
+- **A graph and the tables it names cannot change under each other**: a DDL commit was a write set alone, so
+  `createGraph`, and a registration writing a graph, guard the `$table` rows of the stored tables the graph names, and
+  `dropTable` guards the whole of `$graph`. A graph created while a table it names is dropped ends one of them in a
+  conflict (tested by racing them).
+- Registration writes a graph only if it is new or differs from the stored one, and leaves stored graphs a schema does
+  not list; `dropGraph` is the way to remove one. `createGraph` refuses a name that exists.
 
 ### 7.4 Traversal in the IR (`knowledge-api`, `knowledge-expr`)
 

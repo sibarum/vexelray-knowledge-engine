@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.Outcome;
@@ -14,6 +15,7 @@ import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
+import dev.vexelray.knowledge.api.entity.GraphType;
 import dev.vexelray.knowledge.api.entity.Schema;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.expr.Compiled;
@@ -166,6 +168,8 @@ public final class Shard implements AutoCloseable {
         Catalog.Schema schema = schema(at);
         List<CommitRecord.Write> writes = new ArrayList<>();
         List<CompletableFuture<String>> builds = new ArrayList<>();
+        // A graph and the tables it names must not change under each other: a drop guards $graph, a graph its tables.
+        List<CommitRequest.ReadItem> guards = new ArrayList<>();
         switch (ddl) {
             case Ddl.CreateTable(TableDef def) -> {
                 if (schema.table(def.name()).isPresent()) {
@@ -197,6 +201,11 @@ public final class Shard implements AutoCloseable {
                 }
                 for (Catalog.Table x : schema.extensionsOf(name)) {
                     throw new EngineException("table " + name + " has extension " + x.def().name());
+                }
+                guards.add(new CommitRequest.RangeRead(SystemObjects.GRAPH, new byte[0], null));
+                List<String> graphs = schema.graphsNaming(name);
+                if (!graphs.isEmpty()) {
+                    throw new EngineException("table " + name + " is named by graph " + String.join(", ", graphs));
                 }
                 writes.add(CommitRecord.Write.delete(SystemObjects.TABLE, t.catalogKey()));
             }
@@ -249,9 +258,42 @@ public final class Shard implements AutoCloseable {
                         Catalog.encode(new Catalog.Table(t.id(), def, t.indexIds(), t.idIndexId(), building))));
                 builds.add(builder.expect(t.id(), check.name()));
             }
+            case Ddl.CreateGraph(GraphDef graph) -> {
+                if (schema.graph(graph.name()).isPresent()) {
+                    throw new EngineException("graph " + graph.name() + " exists");
+                }
+                List<String> problems = Registration.validate(graph, n -> schema.table(n).map(Catalog.Table::def)
+                        .orElse(null));
+                if (!problems.isEmpty()) {
+                    throw new EngineException(String.join("; ", problems));
+                }
+                writes.add(new CommitRecord.Write(SystemObjects.GRAPH, Catalog.graphKey(graph.name()),
+                        Catalog.encodeGraph(graph)));
+                guards.addAll(tableGuards(graph, schema, Map.of()));
+            }
+            case Ddl.DropGraph(String name) -> {
+                if (schema.graph(name).isEmpty()) {
+                    throw new EngineException("no graph " + name);
+                }
+                writes.add(CommitRecord.Write.delete(SystemObjects.GRAPH, Catalog.graphKey(name)));
+            }
         }
         return built(await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
-                writes, List.of(), List.of(), List.of()))), builds);
+                writes, guards, List.of(), List.of()))), builds);
+    }
+
+    /** Guards on the {@code $table} rows of the stored tables a graph names, except those being written. */
+    private static List<CommitRequest.ReadItem> tableGuards(GraphDef graph, Catalog.Schema schema,
+                                                            Map<String, TableDef> writing) {
+        java.util.Set<String> tables = new java.util.TreeSet<>(graph.nodes());
+        graph.labels().forEach(l -> tables.add(l.table()));
+        List<CommitRequest.ReadItem> out = new ArrayList<>();
+        for (String t : tables) {
+            if (!writing.containsKey(t)) {
+                schema.table(t).ifPresent(x -> out.add(new CommitRequest.KeyRead(SystemObjects.TABLE, x.catalogKey())));
+            }
+        }
+        return out;
     }
 
     private int nextId(Timestamp at) {
@@ -285,7 +327,7 @@ public final class Shard implements AutoCloseable {
     }
 
     /**
-     * Registers entity types (slice 2 plan §7.3) in one schema transaction. New tables are created with their indexes
+     * Registers entity types (slice 2 plan §7.3), and graphs (slice 3 plan §7.3), in one schema transaction. New tables are created with their indexes
      * public, since they are empty. A compatible change to an existing table is applied; a new index or check on it is
      * added as building and built online by the {@link IndexBuilder} (§7.7), and this waits for those builds. A build
      * the stored rows fail (a unique index they break, a check they fail) is dropped again, and the registration ends
@@ -294,6 +336,7 @@ public final class Shard implements AutoCloseable {
     public Outcome register(Schema schema) {
         List<EntityType<?>> types = List.copyOf(schema.types());
         List<ExtensionType<?, ?>> extensions = List.copyOf(schema.extensions());
+        List<GraphDef> graphs = schema.graphs().stream().map(GraphType::graph).toList();
         List<TableDef> defs = new ArrayList<>();
         types.forEach(x -> defs.add(x.table()));
         extensions.forEach(x -> defs.add(x.table()));
@@ -326,10 +369,29 @@ public final class Shard implements AutoCloseable {
                                 + " has an index of that name"));
             }
         }
+        // Graphs hold no data: a new or changed one is written whole (slice 3 plan §4).
+        List<GraphDef> changedGraphs = new ArrayList<>();
+        java.util.Set<String> graphNames = new java.util.HashSet<>();
+        for (GraphDef g : graphs) {
+            if (!graphNames.add(g.name())) {
+                problems.add("two graphs are named " + g.name());
+                continue;
+            }
+            problems.addAll(Registration.validate(g, n -> changed.containsKey(n) ? changed.get(n)
+                    : s.table(n).map(Catalog.Table::def).orElse(null)));
+            if (!s.graph(g.name()).equals(Optional.of(g))) {
+                changedGraphs.add(g);
+            }
+        }
         if (!problems.isEmpty()) {
             throw new EngineException("cannot register: " + String.join("; ", problems));
         }
         List<CommitRecord.Write> writes = new ArrayList<>();
+        List<CommitRequest.ReadItem> guards = new ArrayList<>();
+        for (GraphDef g : changedGraphs) {
+            writes.add(new CommitRecord.Write(SystemObjects.GRAPH, Catalog.graphKey(g.name()), Catalog.encodeGraph(g)));
+            guards.addAll(tableGuards(g, s, changed));
+        }
         List<CompletableFuture<String>> builds = new ArrayList<>();
         int first = changed.isEmpty() ? 0 : nextId(at);
         int next = first;
@@ -377,7 +439,7 @@ public final class Shard implements AutoCloseable {
         }
         Outcome outcome = writes.isEmpty() ? new Outcome.Committed(at)
                 : await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
-                        List.of(), List.of(), List.of())));
+                        guards, List.of(), List.of())));
         outcome = built(outcome, builds);
         if (outcome.committed()) {
             registry.add(types, extensions);
@@ -444,6 +506,11 @@ public final class Shard implements AutoCloseable {
         return out;
     }
 
+    /** The graph's definition now. */
+    public Optional<GraphDef> graph(String name) {
+        return schema(hlc.now()).graph(name);
+    }
+
     /** The table's definition now. */
     public Optional<TableDef> table(String name) {
         return schema(hlc.now()).table(name).map(Catalog.Table::def);
@@ -470,6 +537,7 @@ public final class Shard implements AutoCloseable {
     /** The schema at {@code at}, waiting for the watermark. */
     Catalog.Schema schema(Timestamp at) {
         serve(new CommitRequest.RangeRead(SystemObjects.TABLE, new byte[0], null), at);
+        serve(new CommitRequest.RangeRead(SystemObjects.GRAPH, new byte[0], null), at);
         try {
             return catalog.at(store, at);
         } catch (IOException e) {

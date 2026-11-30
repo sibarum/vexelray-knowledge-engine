@@ -6,6 +6,7 @@ import dev.vexelray.knowledge.api.entity.Check;
 import dev.vexelray.knowledge.api.entity.Decimal;
 import dev.vexelray.knowledge.api.entity.Edge;
 import dev.vexelray.knowledge.api.entity.Entity;
+import dev.vexelray.knowledge.api.entity.Graph;
 import dev.vexelray.knowledge.api.entity.Id;
 import dev.vexelray.knowledge.api.entity.Index;
 import dev.vexelray.knowledge.api.entity.Nullable;
@@ -21,7 +22,10 @@ import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.RoundEnvironment;
 import javax.annotation.processing.SupportedAnnotationTypes;
 import javax.lang.model.SourceVersion;
+import javax.lang.model.element.AnnotationMirror;
+import javax.lang.model.element.AnnotationValue;
 import javax.lang.model.element.Element;
+import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.PackageElement;
@@ -112,6 +116,7 @@ public final class EntityProcessor extends AbstractProcessor {
 
     private final Map<String, List<String>> schemas = new LinkedHashMap<>();
     private final Map<String, List<String>> extensionSchemas = new LinkedHashMap<>();
+    private final Map<String, List<String>> graphSchemas = new LinkedHashMap<>();
     private final Set<String> schemasWritten = new HashSet<>();
 
     @Override
@@ -148,6 +153,15 @@ public final class EntityProcessor extends AbstractProcessor {
                 foundExtensions.computeIfAbsent(m.pkg(), k -> new ArrayList<>()).add(m.metaName());
             }
         }
+        Map<String, List<String>> foundGraphs = new LinkedHashMap<>();
+        for (Element e : round.getElementsAnnotatedWith(Graph.class)) {
+            String meta = graph(e);
+            if (meta != null) {
+                String pkg = packageOf((TypeElement) e);
+                found.computeIfAbsent(pkg, k -> new ArrayList<>());
+                foundGraphs.computeIfAbsent(pkg, k -> new ArrayList<>()).add(meta);
+            }
+        }
         for (Map.Entry<String, List<String>> p : found.entrySet()) {
             if (schemasWritten.contains(p.getKey())) {
                 error(null, "entities of package " + p.getKey() + " appeared in a later round; its schema is written");
@@ -156,7 +170,10 @@ public final class EntityProcessor extends AbstractProcessor {
             schemas.computeIfAbsent(p.getKey(), k -> new ArrayList<>()).addAll(p.getValue());
             extensionSchemas.computeIfAbsent(p.getKey(), k -> new ArrayList<>())
                     .addAll(foundExtensions.getOrDefault(p.getKey(), List.of()));
-            writeSchema(p.getKey(), schemas.get(p.getKey()), extensionSchemas.get(p.getKey()));
+            graphSchemas.computeIfAbsent(p.getKey(), k -> new ArrayList<>())
+                    .addAll(foundGraphs.getOrDefault(p.getKey(), List.of()));
+            writeSchema(p.getKey(), schemas.get(p.getKey()), extensionSchemas.get(p.getKey()),
+                    graphSchemas.get(p.getKey()));
             schemasWritten.add(p.getKey());
         }
         return true;
@@ -630,6 +647,252 @@ public final class EntityProcessor extends AbstractProcessor {
         return name.toString();
     }
 
+    // ---- graphs ----
+
+    /**
+     * A label of a graph being read.
+     *
+     * @param key    how the annotation names it: an edge type's simple name, or {@code <Type>.<component>}
+     * @param field  its field in the metamodel
+     */
+    private record LabelModel(String key, String name, String field, String table, String column, String source,
+                              String target) {
+    }
+
+    /**
+     * Checks a {@link Graph @Graph} interface and writes its metamodel; answers the metamodel's simple name, or null
+     * after reporting why it cannot be a graph (slice 3 plan §7.2).
+     */
+    private String graph(Element e) {
+        if (e.getKind() != ElementKind.INTERFACE) {
+            error(e, "@Graph is for interfaces");
+            return null;
+        }
+        TypeElement type = (TypeElement) e;
+        if (!type.getTypeParameters().isEmpty()) {
+            error(e, "a graph may not be generic");
+            return null;
+        }
+        Map<String, AnnotationValue> values = values(mirror(e, ENTITY + "Graph"));
+        String declared = (String) values.get("name").getValue();
+        String name = declared.isEmpty() ? snake(type.getSimpleName().toString()) : declared;
+        boolean ok = true;
+        if (!validName(name)) {
+            error(e, "the graph name " + name + " is not a name");
+            ok = false;
+        }
+        String g = "graph " + name;
+        Map<String, TypeElement> nodes = new LinkedHashMap<>();       // by qualified name
+        for (TypeElement n : classes(values.get("nodes"))) {
+            if (!isEntity(n)) {
+                error(e, g + ": node " + n.getSimpleName() + " is not an @Entity or @Edge type");
+                ok = false;
+            } else if (nodes.put(n.getQualifiedName().toString(), n) != null) {
+                error(e, g + ": node " + n.getSimpleName() + " is named twice");
+                ok = false;
+            }
+        }
+        if (nodes.isEmpty() && ok) {
+            error(e, g + " has no nodes");
+            ok = false;
+        }
+        List<LabelModel> labels = new ArrayList<>();
+        for (TypeElement x : classes(values.get("edges"))) {
+            String key = x.getSimpleName().toString();
+            if (x.getAnnotation(Edge.class) == null) {
+                error(e, g + ": edge " + key + " is not an @Edge type");
+                ok = false;
+                continue;
+            }
+            TypeElement source = null;
+            TypeElement target = null;
+            for (RecordComponentElement c : x.getRecordComponents()) {
+                if (isRef(c.asType()) && c.getAnnotation(Source.class) != null) {
+                    source = refTarget((DeclaredType) c.asType());
+                }
+                if (isRef(c.asType()) && c.getAnnotation(Target.class) != null) {
+                    target = refTarget((DeclaredType) c.asType());
+                }
+            }
+            if (source == null || target == null) {
+                ok = false;                                           // reported on the edge type itself
+                continue;
+            }
+            ok &= endsAreNodes(e, g + ": edge " + key, source, target, nodes);
+            String table = tableName(x);
+            labels.add(new LabelModel(key, table, table, table, null, source.getQualifiedName().toString(),
+                    target.getQualifiedName().toString()));
+        }
+        for (AnnotationValue v : list(values.get("references"))) {
+            String key = (String) v.getValue();
+            String r = g + ": reference " + key;
+            int dot = key.indexOf('.');
+            if (dot < 1 || dot != key.lastIndexOf('.') || dot == key.length() - 1) {
+                error(e, r + " is not <NodeType>.<component>");
+                ok = false;
+                continue;
+            }
+            String typeName = key.substring(0, dot);
+            String component = key.substring(dot + 1);
+            List<TypeElement> owners = nodes.values().stream()
+                    .filter(n -> n.getSimpleName().contentEquals(typeName)).toList();
+            if (owners.size() != 1) {
+                error(e, r + ": " + (owners.isEmpty() ? typeName + " is not a node of the graph"
+                        : "two nodes are named " + typeName));
+                ok = false;
+                continue;
+            }
+            TypeElement owner = owners.getFirst();
+            RecordComponentElement c = owner.getRecordComponents().stream()
+                    .filter(x -> x.getSimpleName().contentEquals(component)).findFirst().orElse(null);
+            if (c == null) {
+                error(e, r + " does not exist");
+                ok = false;
+                continue;
+            }
+            if (!isRef(c.asType()) || c.getAnnotation(Id.class) != null || refTarget((DeclaredType) c.asType()) == null) {
+                error(e, r + " is not a Ref");
+                ok = false;
+                continue;
+            }
+            TypeElement target = refTarget((DeclaredType) c.asType());
+            ok &= endsAreNodes(e, r, owner, target, nodes);
+            String table = tableName(owner);
+            labels.add(new LabelModel(key, table + "." + component, table + "_" + component, table, component,
+                    owner.getQualifiedName().toString(), target.getQualifiedName().toString()));
+        }
+        for (AnnotationValue v : list(values.get("aliases"))) {
+            Map<String, AnnotationValue> alias = values((AnnotationMirror) v.getValue());
+            String key = (String) alias.get("label").getValue();
+            String as = (String) alias.get("as").getValue();
+            int at = -1;
+            for (int i = 0; i < labels.size(); i++) {
+                if (labels.get(i).key().equals(key)) {
+                    at = i;
+                }
+            }
+            if (at < 0) {
+                error(e, g + ": an alias names no label of the graph: " + key);
+                ok = false;
+            } else if (!validName(as) || !SourceVersion.isName(as)) {
+                error(e, g + ": the alias " + as + " of " + key + " is not a name");
+                ok = false;
+            } else {
+                LabelModel l = labels.get(at);
+                labels.set(at, new LabelModel(l.key(), as, as, l.table(), l.column(), l.source(), l.target()));
+            }
+        }
+        Set<String> names = new HashSet<>();
+        Set<String> fields = new HashSet<>();
+        Set<String> keys = new HashSet<>();
+        for (LabelModel l : labels) {
+            if (!keys.add(l.key())) {
+                error(e, g + " names " + l.key() + " twice");
+                ok = false;
+            } else if (!names.add(l.name())) {
+                error(e, g + " has two labels named " + l.name());
+                ok = false;
+            } else if (!fields.add(l.field()) || l.field().equals("TYPE") || !SourceVersion.isName(l.field())) {
+                error(e, g + ": label " + l.name() + " would be field " + l.field()
+                        + ", which is taken or not a Java name; give it an alias");
+                ok = false;
+            }
+        }
+        if (!ok) {
+            return null;
+        }
+        writeGraph(type, name, nodes.values().stream().map(EntityProcessor::tableName).toList(), labels);
+        return metaName(type);
+    }
+
+    private boolean endsAreNodes(Element e, String what, TypeElement source, TypeElement target,
+                                 Map<String, TypeElement> nodes) {
+        boolean ok = true;
+        for (TypeElement end : List.of(source, target)) {
+            if (!nodes.containsKey(end.getQualifiedName().toString())) {
+                error(e, what + ": " + (end == source ? "source " : "target ") + end.getSimpleName()
+                        + " is not a node of the graph");
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    private void writeGraph(TypeElement type, String name, List<String> nodes, List<LabelModel> labels) {
+        String pkg = packageOf(type);
+        String meta = metaName(type);
+        StringBuilder s = new StringBuilder();
+        if (!pkg.isEmpty()) {
+            s.append("package ").append(pkg).append(";\n\n");
+        }
+        s.append("/** The metamodel of graph {@link ").append(type.getQualifiedName())
+                .append("}, generated by knowledge-processor. */\n");
+        s.append("@javax.annotation.processing.Generated(\"").append(EntityProcessor.class.getName()).append("\")\n");
+        s.append("public final class ").append(meta).append(" {\n\n");
+        s.append("    private ").append(meta).append("() {\n    }\n\n");
+        s.append("    /** The graph type: its definition. */\n");
+        s.append("    public static final ").append(ENTITY).append("GraphType TYPE = new Type();\n");
+        for (LabelModel l : labels) {
+            s.append("\n    /** Label ").append(l.name()).append(". */\n");
+            s.append("    public static final ").append(ENTITY).append("EdgeLabel<").append(l.source()).append(", ")
+                    .append(l.target()).append("> ").append(l.field()).append(" =\n            new ").append(ENTITY)
+                    .append("EdgeLabel<>(TYPE, ").append(literal(l.name())).append(");\n");
+        }
+        s.append("\n    private static final class Type implements ").append(ENTITY).append("GraphType {\n\n");
+        s.append("        private static final ").append(API).append("GraphDef GRAPH = new ").append(API)
+                .append("GraphDef(").append(literal(name)).append(",\n                java.util.List.of(");
+        for (int i = 0; i < nodes.size(); i++) {
+            s.append(i == 0 ? "" : ", ").append(literal(nodes.get(i)));
+        }
+        s.append("),\n                java.util.List.of(");
+        for (int i = 0; i < labels.size(); i++) {
+            LabelModel l = labels.get(i);
+            s.append(i == 0 ? "\n" : ",\n").append("                        new ").append(API)
+                    .append("GraphDef.Label(").append(literal(l.name())).append(", ").append(literal(l.table()))
+                    .append(", ").append(l.column() == null ? "null" : literal(l.column())).append(')');
+        }
+        s.append("));\n\n");
+        s.append("        @Override\n        public ").append(API).append("GraphDef graph() {\n")
+                .append("            return GRAPH;\n        }\n    }\n}\n");
+        writeFile(pkg.isEmpty() ? meta : pkg + "." + meta, s.toString(), type);
+    }
+
+    /** The annotation named {@code name} on {@code e}. */
+    private static AnnotationMirror mirror(Element e, String name) {
+        for (AnnotationMirror m : e.getAnnotationMirrors()) {
+            if (((TypeElement) m.getAnnotationType().asElement()).getQualifiedName().contentEquals(name)) {
+                return m;
+            }
+        }
+        throw new IllegalStateException("no @" + name + " on " + e);
+    }
+
+    /** An annotation's values, defaults included, by element name. */
+    private Map<String, AnnotationValue> values(AnnotationMirror m) {
+        Map<String, AnnotationValue> out = new HashMap<>();
+        for (Map.Entry<? extends ExecutableElement, ? extends AnnotationValue> v
+                : processingEnv.getElementUtils().getElementValuesWithDefaults(m).entrySet()) {
+            out.put(v.getKey().getSimpleName().toString(), v.getValue());
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<? extends AnnotationValue> list(AnnotationValue v) {
+        return v.getValue() instanceof List<?> l ? (List<? extends AnnotationValue>) l : List.of(v);
+    }
+
+    /** The types an array of class literals names; one that does not resolve is left to javac to report. */
+    private static List<TypeElement> classes(AnnotationValue v) {
+        List<TypeElement> out = new ArrayList<>();
+        for (AnnotationValue x : list(v)) {
+            if (x.getValue() instanceof DeclaredType d && d.asElement() instanceof TypeElement t) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
     // ---- writing ----
 
     private void write(Model m) {
@@ -798,14 +1061,14 @@ public final class EntityProcessor extends AbstractProcessor {
         }
     }
 
-    private void writeSchema(String pkg, List<String> metas, List<String> extensions) {
+    private void writeSchema(String pkg, List<String> metas, List<String> extensions, List<String> graphs) {
         String last = pkg.isEmpty() ? "Default" : pkg.substring(pkg.lastIndexOf('.') + 1);
         String name = Character.toUpperCase(last.charAt(0)) + last.substring(1) + "Schema";
         StringBuilder s = new StringBuilder();
         if (!pkg.isEmpty()) {
             s.append("package ").append(pkg).append(";\n\n");
         }
-        s.append("/** The entity types of this package, for Engine.register; generated by knowledge-processor. */\n");
+        s.append("/** The entity types and graphs of this package, for Engine.register; generated by knowledge-processor. */\n");
         s.append("@javax.annotation.processing.Generated(\"").append(EntityProcessor.class.getName()).append("\")\n");
         s.append("public final class ").append(name).append(" implements ").append(ENTITY).append("Schema {\n\n");
         s.append("    public static final ").append(name).append(" INSTANCE = new ").append(name).append("();\n\n");
@@ -821,6 +1084,14 @@ public final class EntityProcessor extends AbstractProcessor {
                     .append("ExtensionType<?, ?>> extensions() {\n        return java.util.List.of(");
             for (int i = 0; i < extensions.size(); i++) {
                 s.append(i == 0 ? "" : ", ").append(extensions.get(i)).append(".TYPE");
+            }
+            s.append(");\n    }\n");
+        }
+        if (!graphs.isEmpty()) {
+            s.append("\n    @Override\n    public java.util.List<").append(ENTITY)
+                    .append("GraphType> graphs() {\n        return java.util.List.of(");
+            for (int i = 0; i < graphs.size(); i++) {
+                s.append(i == 0 ? "" : ", ").append(graphs.get(i)).append(".TYPE");
             }
             s.append(");\n    }\n");
         }

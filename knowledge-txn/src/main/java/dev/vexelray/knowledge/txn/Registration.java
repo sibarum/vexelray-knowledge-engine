@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.txn;
 import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnDef;
 import dev.vexelray.knowledge.api.EdgeDef;
+import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.TableDef;
@@ -164,6 +165,59 @@ final class Registration {
                 Compiler.predicate(Catalog.checkExpr(k), scope(def));
             } catch (ExprException | IllegalArgumentException e) {
                 problems.add("check " + def.name() + "." + k.name() + ": " + e.getMessage());
+            }
+        }
+        return problems;
+    }
+
+    /**
+     * What is wrong with a graph over the tables as they will be (slice 3 plan §7.3): a node table that does not exist
+     * or is an extension; a label whose table does not exist, an edge label whose table is not an edge table, a
+     * reference label whose column is not a reference or whose table is not a node; an edge or reference whose end is
+     * not a node.
+     *
+     * @param lookup the table of that name as it will be, or null if there is none
+     */
+    static List<String> validate(GraphDef graph, Function<String, TableDef> lookup) {
+        List<String> problems = new ArrayList<>();
+        String g = "graph " + graph.name();
+        for (String n : graph.nodes()) {
+            TableDef t = lookup.apply(n);
+            if (t == null) {
+                problems.add(g + ": node " + n + " does not exist");
+            } else if (t.extensionOf() != null) {
+                problems.add(g + ": node " + n + " is an extension");
+            }
+        }
+        for (GraphDef.Label l : graph.labels()) {
+            String label = g + ": label " + l.name();
+            TableDef t = lookup.apply(l.table());
+            if (t == null) {
+                problems.add(label + ": table " + l.table() + " does not exist");
+                continue;
+            }
+            List<String> ends = new ArrayList<>();
+            if (l.isReference()) {
+                Optional<RefDef> r = t.references().stream().filter(x -> x.column().equals(l.column())).findFirst();
+                if (r.isEmpty()) {
+                    problems.add(label + ": " + l.defaultName() + " is not a reference");
+                    continue;
+                }
+                ends.add(l.table());
+                ends.add(r.get().target());
+            } else if (!t.isEdge()) {
+                problems.add(label + ": " + l.table() + " is not an edge table");
+                continue;
+            } else {
+                for (String column : List.of(t.edge().source(), t.edge().target())) {
+                    t.references().stream().filter(x -> x.column().equals(column)).findFirst()
+                            .ifPresent(x -> ends.add(x.target()));
+                }
+            }
+            for (String end : ends) {
+                if (!graph.nodes().contains(end)) {
+                    problems.add(label + ": " + end + " is not a node of the graph");
+                }
             }
         }
         return problems;

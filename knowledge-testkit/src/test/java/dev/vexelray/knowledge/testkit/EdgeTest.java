@@ -98,8 +98,8 @@ final class EdgeTest {
             t.put(new Person(cy, "cy"));
             Ref<Report> r1 = t.newRef(Report_.TYPE);
             Ref<Report> r2 = t.newRef(Report_.TYPE);
-            t.put(new Report(r1, "r1"));
-            t.put(new Report(r2, "r2"));
+            t.put(new Report(r1, "r1", null));
+            t.put(new Report(r2, "r2", r1));
             List<Ref<Authored>> authored = new ArrayList<>();
             for (Object[] a : new Object[][] {{ada, r1}, {ada, r2}, {bob, r2}}) {
                 Ref<Authored> ref = t.newRef(Authored_.TYPE);

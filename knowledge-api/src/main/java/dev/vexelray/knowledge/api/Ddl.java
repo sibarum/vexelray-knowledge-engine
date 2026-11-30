@@ -2,7 +2,8 @@ package dev.vexelray.knowledge.api;
 
 /**
  * A schema change (slice 1 plan §2): create a table with its indexes, drop one, add a nullable column; and (slice 2
- * plan §7.7) add an index or a check to a table that may already hold rows, built online.
+ * plan §7.7) add an index or a check to a table that may already hold rows, built online; and (slice 3 plan §7.3)
+ * create or drop a graph, which holds no data.
  */
 public sealed interface Ddl {
 
@@ -26,6 +27,14 @@ public sealed interface Ddl {
         return new AddCheck(table, check);
     }
 
+    static Ddl createGraph(GraphDef graph) {
+        return new CreateGraph(graph);
+    }
+
+    static Ddl dropGraph(String graph) {
+        return new DropGraph(graph);
+    }
+
     record CreateTable(TableDef table) implements Ddl {
     }
 
@@ -45,5 +54,13 @@ public sealed interface Ddl {
 
     /** Adds a check, enforced from the change on and then checked over the rows already there. */
     record AddCheck(String table, CheckDef check) implements Ddl {
+    }
+
+    /** Creates a graph over tables that exist; a table it names cannot be dropped while it does. */
+    record CreateGraph(GraphDef graph) implements Ddl {
+    }
+
+    /** Drops a graph; no rows change. */
+    record DropGraph(String graph) implements Ddl {
     }
 }

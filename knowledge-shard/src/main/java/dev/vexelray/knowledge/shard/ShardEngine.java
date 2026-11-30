@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
@@ -72,6 +73,11 @@ public final class ShardEngine implements Engine {
     @Override
     public Optional<TableDef> table(String name) {
         return shard.table(name);
+    }
+
+    @Override
+    public Optional<GraphDef> graph(String name) {
+        return shard.graph(name);
     }
 
     /** The shard beneath, for tests and diagnostics. */

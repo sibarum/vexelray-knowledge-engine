@@ -5,6 +5,7 @@ import dev.vexelray.knowledge.api.ColumnDef;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.DeleteRule;
 import dev.vexelray.knowledge.api.EdgeDef;
+import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.TableDef;
@@ -35,6 +36,9 @@ import java.util.Optional;
  * its catalog id, which is also its object id in the store and the classifier in its rows' entity IDs; the next id
  * is the one row of {@code $sequence}. DDL commits are ordinary writes to those rows, so a schema change is a
  * transaction like any other, and the schema at snapshot S is read like any data at S.
+ *
+ * <p>Graphs (slice 3 plan §7.3) are rows of {@code $graph}, keyed by name: a graph holds no data, so it has no
+ * object id.
  *
  * <p>Slice 1 keeps a table's whole definition in its {@code $table} row, rather than splitting columns and indexes
  * into {@code $column} and {@code $index}: the definition is only ever read and written whole.
@@ -94,11 +98,25 @@ public final class Catalog {
         }
     }
 
-    /** The schema at one moment. */
-    public record Schema(Map<String, Table> byName, Map<Integer, Table> byId) {
+    /** The schema at one moment: its tables, and its graphs by name. */
+    public record Schema(Map<String, Table> byName, Map<Integer, Table> byId, Map<String, GraphDef> graphs) {
+
+        /** A schema without graphs. */
+        public Schema(Map<String, Table> byName, Map<Integer, Table> byId) {
+            this(byName, byId, Map.of());
+        }
 
         public Optional<Table> table(String name) {
             return Optional.ofNullable(byName.get(name));
+        }
+
+        public Optional<GraphDef> graph(String name) {
+            return Optional.ofNullable(graphs.get(name));
+        }
+
+        /** The names of the graphs naming the table {@code table}, sorted. */
+        public List<String> graphsNaming(String table) {
+            return graphs.values().stream().filter(g -> g.names(table)).map(GraphDef::name).sorted().toList();
         }
 
         /**
@@ -165,11 +183,16 @@ public final class Catalog {
      * format 6 an edge's source and target.
      */
     private static final int FORMAT = 6;
+    /** The format of a {@code $graph} row. */
+    private static final int GRAPH_FORMAT = 1;
 
-    /** Decoded schemas by their version: the commit timestamp of every visible $table row, in key order. */
-    private final Map<List<Timestamp>, Schema> cache = new LinkedHashMap<>(16, 0.75f, true) {
+    /**
+     * Decoded schemas by their version: the commit timestamp of every visible $table row, in key order, then of every
+     * visible $graph row.
+     */
+    private final Map<List<List<Timestamp>>, Schema> cache = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<List<Timestamp>, Schema> e) {
+        protected boolean removeEldestEntry(Map.Entry<List<List<Timestamp>>, Schema> e) {
             return size() > 32;
         }
     };
@@ -186,8 +209,17 @@ public final class Catalog {
                 version.add(c.ts());
             }
         }
+        List<byte[]> graphRows = new ArrayList<>();
+        List<Timestamp> graphVersion = new ArrayList<>();
+        try (VersionStore.Cursor c = store.scan(SystemObjects.GRAPH, new byte[0], null, at)) {
+            while (c.next()) {
+                graphRows.add(c.value());
+                graphVersion.add(c.ts());
+            }
+        }
+        List<List<Timestamp>> key = List.of(version, graphVersion);
         synchronized (cache) {
-            Schema cached = cache.get(version);
+            Schema cached = cache.get(key);
             if (cached != null) {
                 return cached;
             }
@@ -199,9 +231,14 @@ public final class Catalog {
             byName.put(t.def.name(), t);
             byId.put(t.id, t);
         }
-        Schema s = new Schema(Map.copyOf(byName), Map.copyOf(byId));
+        Map<String, GraphDef> graphs = new HashMap<>();
+        for (byte[] row : graphRows) {
+            GraphDef g = decodeGraph(row);
+            graphs.put(g.name(), g);
+        }
+        Schema s = new Schema(Map.copyOf(byName), Map.copyOf(byId), Map.copyOf(graphs));
         synchronized (cache) {
-            cache.put(version, s);
+            cache.put(key, s);
         }
         return s;
     }
@@ -363,6 +400,57 @@ public final class Catalog {
             return new Table(id, def, indexIds, idIndexId, building);
         } catch (MalformedException | IllegalArgumentException e) {
             throw new StoreCorruptedException("a $table row: " + e.getMessage());
+        }
+    }
+
+    /** A graph's key in {@code $graph}: its name. */
+    static byte[] graphKey(String name) {
+        return Keys.encode(List.of(ColumnType.TEXT), List.of(name));
+    }
+
+    /** A graph's {@code $graph} row, format 1: its name, its nodes, and each label's name, table and column. */
+    static byte[] encodeGraph(GraphDef g) {
+        ByteWriter out = new ByteWriter();
+        Varint.write(out, GRAPH_FORMAT);
+        text(out, g.name());
+        Varint.write(out, g.nodes().size());
+        for (String n : g.nodes()) {
+            text(out, n);
+        }
+        Varint.write(out, g.labels().size());
+        for (GraphDef.Label l : g.labels()) {
+            text(out, l.name());
+            text(out, l.table());
+            text(out, l.column() == null ? "" : l.column());
+        }
+        return out.toByteArray();
+    }
+
+    static GraphDef decodeGraph(byte[] row) throws StoreCorruptedException {
+        try {
+            ByteReader in = new ByteReader(row);
+            long format = Varint.read(in);
+            if (format != GRAPH_FORMAT) {
+                throw new StoreCorruptedException("a $graph row has format " + format);
+            }
+            String name = text(in);
+            List<String> nodes = new ArrayList<>();
+            for (int n = Varint.readLength(in, in.remaining()); n > 0; n--) {
+                nodes.add(text(in));
+            }
+            List<GraphDef.Label> labels = new ArrayList<>();
+            for (int n = Varint.readLength(in, in.remaining()); n > 0; n--) {
+                String label = text(in);
+                String table = text(in);
+                String column = text(in);
+                labels.add(new GraphDef.Label(label, table, column.isEmpty() ? null : column));
+            }
+            if (in.hasRemaining()) {
+                throw new StoreCorruptedException("bytes after a $graph row");
+            }
+            return new GraphDef(name, nodes, labels);
+        } catch (MalformedException | IllegalArgumentException e) {
+            throw new StoreCorruptedException("a $graph row: " + e.getMessage());
         }
     }
 

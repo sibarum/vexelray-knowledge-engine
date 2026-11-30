@@ -50,6 +50,9 @@ public interface Engine extends AutoCloseable {
     /** The table's definition now, if it exists. */
     Optional<TableDef> table(String name);
 
+    /** The graph's definition now, if it exists. */
+    Optional<GraphDef> graph(String name);
+
     @Override
     void close();
 }
