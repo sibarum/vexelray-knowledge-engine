@@ -1,0 +1,296 @@
+
+=== uniform, continuous (200000 points) ===
+r=0.001 s=5r pairs=63212  [FAREY(n=25,200)]
+  split alone: SQ=0.1622 SQhalf=0.1644 SQphi=0.1651 HEX=0.1571 FAREY=0.1636 SQthird=0.1646 SQ2third=0.1623 HEXrot30=0.1541 HEXhole=0.1545 HEXhole*=0.1521
+  SQ+SQhalf                  missed by all=0.01242  routed miss=0.03950
+  SQ+SQphi                   missed by all=0.01272  routed miss=0.03952
+  SQ+HEX                     missed by all=0.02791  routed miss=0.06205
+  FAREY+HEX                  missed by all=0.02727  routed miss=0.06121
+  FAREY+SQphi                missed by all=0.02848  routed miss=0.06306
+  HEX+HEXrot30               missed by all=0.02691  routed miss=0.05961
+  HEX+HEXhole                missed by all=0.01743  routed miss=0.04368
+  HEX+HEXhole*               missed by all=0.01816  routed miss=0.04430
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00207
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00005
+r=0.001 s=10r pairs=63212  [FAREY(n=18,102)]
+  split alone: SQ=0.0827 SQhalf=0.0823 SQphi=0.0842 HEX=0.0772 FAREY=0.0850 SQthird=0.0839 SQ2third=0.0841 HEXrot30=0.0799 HEXhole=0.0779 HEXhole*=0.0794
+  SQ+SQhalf                  missed by all=0.00286  routed miss=0.00952
+  SQ+SQphi                   missed by all=0.00323  routed miss=0.01020
+  SQ+HEX                     missed by all=0.00693  routed miss=0.01596
+  FAREY+HEX                  missed by all=0.00668  routed miss=0.01712
+  FAREY+SQphi                missed by all=0.00745  routed miss=0.01864
+  HEX+HEXrot30               missed by all=0.00682  routed miss=0.01500
+  HEX+HEXhole                missed by all=0.00418  routed miss=0.01068
+  HEX+HEXhole*               missed by all=0.00443  routed miss=0.01128
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.001 s=20r pairs=63212  [FAREY(n=13,58)]
+  split alone: SQ=0.0411 SQhalf=0.0426 SQphi=0.0427 HEX=0.0383 FAREY=0.0485 SQthird=0.0421 SQ2third=0.0423 HEXrot30=0.0384 HEXhole=0.0383 HEXhole*=0.0397
+  SQ+SQhalf                  missed by all=0.00095  routed miss=0.00266
+  SQ+SQphi                   missed by all=0.00087  routed miss=0.00280
+  SQ+HEX                     missed by all=0.00176  routed miss=0.00443
+  FAREY+HEX                  missed by all=0.00202  routed miss=0.00492
+  FAREY+SQphi                missed by all=0.00188  routed miss=0.00462
+  HEX+HEXrot30               missed by all=0.00187  routed miss=0.00403
+  HEX+HEXhole                missed by all=0.00109  routed miss=0.00302
+  HEX+HEXhole*               missed by all=0.00111  routed miss=0.00271
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.003 s=5r pairs=564954  [FAREY(n=15,72)]
+  split alone: SQ=0.1618 SQhalf=0.1649 SQphi=0.1640 HEX=0.1555 FAREY=0.1728 SQthird=0.1619 SQ2third=0.1644 HEXrot30=0.1542 HEXhole=0.1530 HEXhole*=0.1547
+  SQ+SQhalf                  missed by all=0.01278  routed miss=0.04008
+  SQ+SQphi                   missed by all=0.01262  routed miss=0.03991
+  SQ+HEX                     missed by all=0.02851  routed miss=0.06184
+  FAREY+HEX                  missed by all=0.02919  routed miss=0.06443
+  FAREY+SQphi                missed by all=0.03319  routed miss=0.06910
+  HEX+HEXrot30               missed by all=0.02687  routed miss=0.05868
+  HEX+HEXhole                missed by all=0.01689  routed miss=0.04277
+  HEX+HEXhole*               missed by all=0.01772  routed miss=0.04407
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00215
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00006
+r=0.003 s=10r pairs=564954  [FAREY(n=11,42)]
+  split alone: SQ=0.0835 SQhalf=0.0814 SQphi=0.0833 HEX=0.0780 FAREY=0.1014 SQthird=0.0830 SQ2third=0.0831 HEXrot30=0.0794 HEXhole=0.0782 HEXhole*=0.0796
+  SQ+SQhalf                  missed by all=0.00315  routed miss=0.00991
+  SQ+SQphi                   missed by all=0.00313  routed miss=0.00999
+  SQ+HEX                     missed by all=0.00735  routed miss=0.01725
+  FAREY+HEX                  missed by all=0.00783  routed miss=0.01932
+  FAREY+SQphi                missed by all=0.00794  routed miss=0.02101
+  HEX+HEXrot30               missed by all=0.00697  routed miss=0.01602
+  HEX+HEXhole                missed by all=0.00439  routed miss=0.01105
+  HEX+HEXhole*               missed by all=0.00434  routed miss=0.01105
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.003 s=20r pairs=564954  [FAREY(n=7,18)]
+  split alone: SQ=0.0411 SQhalf=0.0433 SQphi=0.0435 HEX=0.0390 FAREY=0.0431 SQthird=0.0408 SQ2third=0.0427 HEXrot30=0.0392 HEXhole=0.0387 HEXhole*=0.0399
+  SQ+SQhalf                  missed by all=0.00085  routed miss=0.00263
+  SQ+SQphi                   missed by all=0.00078  routed miss=0.00250
+  SQ+HEX                     missed by all=0.00142  routed miss=0.00388
+  FAREY+HEX                  missed by all=0.00159  routed miss=0.00402
+  FAREY+SQphi                missed by all=0.00082  routed miss=0.00350
+  HEX+HEXrot30               missed by all=0.00184  routed miss=0.00420
+  HEX+HEXhole                missed by all=0.00103  routed miss=0.00268
+  HEX+HEXhole*               missed by all=0.00114  routed miss=0.00276
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+
+=== clustered, continuous (200000 points) ===
+r=0.001 s=5r pairs=321794  [FAREY(n=25,200)]
+  split alone: SQ=0.1629 SQhalf=0.1630 SQphi=0.1629 HEX=0.1543 FAREY=0.1666 SQthird=0.1637 SQ2third=0.1613 HEXrot30=0.1540 HEXhole=0.1530 HEXhole*=0.1548
+  SQ+SQhalf                  missed by all=0.01265  routed miss=0.03916
+  SQ+SQphi                   missed by all=0.01230  routed miss=0.03930
+  SQ+HEX                     missed by all=0.02809  routed miss=0.06111
+  FAREY+HEX                  missed by all=0.02737  routed miss=0.06182
+  FAREY+SQphi                missed by all=0.02983  routed miss=0.06430
+  HEX+HEXrot30               missed by all=0.02688  routed miss=0.05879
+  HEX+HEXhole                missed by all=0.01720  routed miss=0.04291
+  HEX+HEXhole*               missed by all=0.01791  routed miss=0.04362
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00216
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00007
+r=0.001 s=10r pairs=321794  [FAREY(n=18,102)]
+  split alone: SQ=0.0822 SQhalf=0.0841 SQphi=0.0826 HEX=0.0777 FAREY=0.0879 SQthird=0.0813 SQ2third=0.0832 HEXrot30=0.0789 HEXhole=0.0762 HEXhole*=0.0791
+  SQ+SQhalf                  missed by all=0.00328  routed miss=0.01030
+  SQ+SQphi                   missed by all=0.00284  routed miss=0.00939
+  SQ+HEX                     missed by all=0.00710  routed miss=0.01706
+  FAREY+HEX                  missed by all=0.00649  routed miss=0.01676
+  FAREY+SQphi                missed by all=0.00701  routed miss=0.01784
+  HEX+HEXrot30               missed by all=0.00694  routed miss=0.01669
+  HEX+HEXhole                missed by all=0.00428  routed miss=0.01037
+  HEX+HEXhole*               missed by all=0.00437  routed miss=0.01108
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.001 s=20r pairs=321794  [FAREY(n=13,58)]
+  split alone: SQ=0.0410 SQhalf=0.0419 SQphi=0.0419 HEX=0.0393 FAREY=0.0527 SQthird=0.0426 SQ2third=0.0412 HEXrot30=0.0387 HEXhole=0.0392 HEXhole*=0.0397
+  SQ+SQhalf                  missed by all=0.00079  routed miss=0.00252
+  SQ+SQphi                   missed by all=0.00071  routed miss=0.00220
+  SQ+HEX                     missed by all=0.00158  routed miss=0.00399
+  FAREY+HEX                  missed by all=0.00170  routed miss=0.00453
+  FAREY+SQphi                missed by all=0.00203  routed miss=0.00496
+  HEX+HEXrot30               missed by all=0.00175  routed miss=0.00423
+  HEX+HEXhole                missed by all=0.00117  routed miss=0.00297
+  HEX+HEXhole*               missed by all=0.00111  routed miss=0.00270
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.003 s=5r pairs=2891829  [FAREY(n=15,72)]
+  split alone: SQ=0.1630 SQhalf=0.1632 SQphi=0.1630 HEX=0.1555 FAREY=0.1859 SQthird=0.1629 SQ2third=0.1648 HEXrot30=0.1548 HEXhole=0.1552 HEXhole*=0.1541
+  SQ+SQhalf                  missed by all=0.01263  routed miss=0.03993
+  SQ+SQphi                   missed by all=0.01275  routed miss=0.04019
+  SQ+HEX                     missed by all=0.02706  routed miss=0.06052
+  FAREY+HEX                  missed by all=0.03124  routed miss=0.06806
+  FAREY+SQphi                missed by all=0.03268  routed miss=0.07119
+  HEX+HEXrot30               missed by all=0.02684  routed miss=0.05881
+  HEX+HEXhole                missed by all=0.01725  routed miss=0.04335
+  HEX+HEXhole*               missed by all=0.01766  routed miss=0.04379
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00218
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00008
+r=0.003 s=10r pairs=2891829  [FAREY(n=11,42)]
+  split alone: SQ=0.0819 SQhalf=0.0842 SQphi=0.0831 HEX=0.0796 FAREY=0.1176 SQthird=0.0839 SQ2third=0.0828 HEXrot30=0.0769 HEXhole=0.0793 HEXhole*=0.0761
+  SQ+SQhalf                  missed by all=0.00313  routed miss=0.00988
+  SQ+SQphi                   missed by all=0.00314  routed miss=0.00981
+  SQ+HEX                     missed by all=0.00704  routed miss=0.01700
+  FAREY+HEX                  missed by all=0.00881  routed miss=0.02186
+  FAREY+SQphi                missed by all=0.00862  routed miss=0.02383
+  HEX+HEXrot30               missed by all=0.00691  routed miss=0.01607
+  HEX+HEXhole                missed by all=0.00479  routed miss=0.01174
+  HEX+HEXhole*               missed by all=0.00423  routed miss=0.01074
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.003 s=20r pairs=2891829  [FAREY(n=7,18)]
+  split alone: SQ=0.0420 SQhalf=0.0407 SQphi=0.0422 HEX=0.0391 FAREY=0.0547 SQthird=0.0420 SQ2third=0.0414 HEXrot30=0.0391 HEXhole=0.0401 HEXhole*=0.0390
+  SQ+SQhalf                  missed by all=0.00080  routed miss=0.00249
+  SQ+SQphi                   missed by all=0.00081  routed miss=0.00255
+  SQ+HEX                     missed by all=0.00175  routed miss=0.00426
+  FAREY+HEX                  missed by all=0.00198  routed miss=0.00502
+  FAREY+SQphi                missed by all=0.00120  routed miss=0.00431
+  HEX+HEXrot30               missed by all=0.00175  routed miss=0.00422
+  HEX+HEXhole                missed by all=0.00112  routed miss=0.00274
+  HEX+HEXhole*               missed by all=0.00115  routed miss=0.00285
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+
+=== clustered, rounded 1/1000 (200000 points) ===
+r=0.001 s=5r pairs=409036  [FAREY(n=25,200)]
+  split alone: SQ=0.2011 SQhalf=0.1996 SQphi=0.2012 HEX=0.2257 FAREY=0.2043 SQthird=0.2012 SQ2third=0.1983 HEXrot30=0.2273 HEXhole=0.2255 HEXhole*=0.2268
+  SQ+SQhalf                  missed by all=0.00000  routed miss=0.07964
+  SQ+SQphi                   missed by all=0.00000  routed miss=0.12098
+  SQ+HEX                     missed by all=0.04387  routed miss=0.12829
+  FAREY+HEX                  missed by all=0.04368  routed miss=0.11979
+  FAREY+SQphi                missed by all=0.03706  routed miss=0.12380
+  HEX+HEXrot30               missed by all=0.05103  routed miss=0.11234
+  HEX+HEXhole                missed by all=0.03391  routed miss=0.08660
+  HEX+HEXhole*               missed by all=0.03525  routed miss=0.08733
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.03979
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00112
+r=0.001 s=10r pairs=409036  [FAREY(n=18,102)]
+  split alone: SQ=0.0992 SQhalf=0.1019 SQphi=0.0989 HEX=0.1146 FAREY=0.1059 SQthird=0.0989 SQ2third=0.1009 HEXrot30=0.1157 HEXhole=0.1127 HEXhole*=0.1151
+  SQ+SQhalf                  missed by all=0.00000  routed miss=0.02502
+  SQ+SQphi                   missed by all=0.00000  routed miss=0.01891
+  SQ+HEX                     missed by all=0.01162  routed miss=0.03712
+  FAREY+HEX                  missed by all=0.00992  routed miss=0.03351
+  FAREY+SQphi                missed by all=0.00952  routed miss=0.03584
+  HEX+HEXrot30               missed by all=0.01278  routed miss=0.03147
+  HEX+HEXhole                missed by all=0.00885  routed miss=0.02157
+  HEX+HEXhole*               missed by all=0.00852  routed miss=0.02210
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.001 s=20r pairs=409036  [FAREY(n=13,58)]
+  split alone: SQ=0.0495 SQhalf=0.0497 SQphi=0.0502 HEX=0.0574 FAREY=0.0634 SQthird=0.0505 SQ2third=0.0499 HEXrot30=0.0568 HEXhole=0.0582 HEXhole*=0.0581
+  SQ+SQhalf                  missed by all=0.00000  routed miss=0.00599
+  SQ+SQphi                   missed by all=0.00000  routed miss=0.00483
+  SQ+HEX                     missed by all=0.00292  routed miss=0.00907
+  FAREY+HEX                  missed by all=0.00269  routed miss=0.00982
+  FAREY+SQphi                missed by all=0.00256  routed miss=0.01117
+  HEX+HEXrot30               missed by all=0.00329  routed miss=0.00836
+  HEX+HEXhole                missed by all=0.00221  routed miss=0.00587
+  HEX+HEXhole*               missed by all=0.00237  routed miss=0.00554
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.003 s=5r pairs=2862065  [FAREY(n=15,72)]
+  split alone: SQ=0.1650 SQhalf=0.1656 SQphi=0.1650 HEX=0.1621 FAREY=0.1894 SQthird=0.1650 SQ2third=0.1670 HEXrot30=0.1610 HEXhole=0.1619 HEXhole*=0.1614
+  SQ+SQhalf                  missed by all=0.01134  routed miss=0.04306
+  SQ+SQphi                   missed by all=0.01147  routed miss=0.04461
+  SQ+HEX                     missed by all=0.02913  routed miss=0.06727
+  FAREY+HEX                  missed by all=0.03280  routed miss=0.07313
+  FAREY+SQphi                missed by all=0.03701  routed miss=0.07779
+  HEX+HEXrot30               missed by all=0.02853  routed miss=0.06312
+  HEX+HEXhole                missed by all=0.01862  routed miss=0.04689
+  HEX+HEXhole*               missed by all=0.01926  routed miss=0.04791
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00500
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00021
+r=0.003 s=10r pairs=2862065  [FAREY(n=11,42)]
+  split alone: SQ=0.0833 SQhalf=0.0846 SQphi=0.0842 HEX=0.0832 FAREY=0.1193 SQthird=0.0845 SQ2third=0.0838 HEXrot30=0.0803 HEXhole=0.0825 HEXhole*=0.0794
+  SQ+SQhalf                  missed by all=0.00288  routed miss=0.01157
+  SQ+SQphi                   missed by all=0.00284  routed miss=0.01073
+  SQ+HEX                     missed by all=0.00726  routed miss=0.01863
+  FAREY+HEX                  missed by all=0.00873  routed miss=0.02348
+  FAREY+SQphi                missed by all=0.01102  routed miss=0.02718
+  HEX+HEXrot30               missed by all=0.00752  routed miss=0.01755
+  HEX+HEXhole                missed by all=0.00525  routed miss=0.01281
+  HEX+HEXhole*               missed by all=0.00454  routed miss=0.01166
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.003 s=20r pairs=2862065  [FAREY(n=7,18)]
+  split alone: SQ=0.0431 SQhalf=0.0409 SQphi=0.0426 HEX=0.0406 FAREY=0.0555 SQthird=0.0422 SQ2third=0.0418 HEXrot30=0.0407 HEXhole=0.0421 HEXhole*=0.0407
+  SQ+SQhalf                  missed by all=0.00073  routed miss=0.00287
+  SQ+SQphi                   missed by all=0.00075  routed miss=0.00273
+  SQ+HEX                     missed by all=0.00208  routed miss=0.00492
+  FAREY+HEX                  missed by all=0.00207  routed miss=0.00549
+  FAREY+SQphi                missed by all=0.00125  routed miss=0.00503
+  HEX+HEXrot30               missed by all=0.00185  routed miss=0.00451
+  HEX+HEXhole                missed by all=0.00121  routed miss=0.00300
+  HEX+HEXhole*               missed by all=0.00129  routed miss=0.00319
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+
+=== clustered, mixed 1/100|1/1000|1/10^4 (200000 points) ===
+r=0.001 s=5r pairs=339113  [FAREY(n=25,200)]
+  split alone: SQ=0.3241 SQhalf=0.1123 SQphi=0.1188 HEX=0.1838 FAREY=0.2350 SQthird=0.1125 SQ2third=0.1103 HEXrot30=0.1808 HEXhole=0.1742 HEXhole*=0.1894
+  SQ+SQhalf                  missed by all=0.00646  routed miss=0.03334
+  SQ+SQphi                   missed by all=0.00726  routed miss=0.04529
+  SQ+HEX                     missed by all=0.06158  routed miss=0.12690
+  FAREY+HEX                  missed by all=0.04615  routed miss=0.11020
+  FAREY+SQphi                missed by all=0.02107  routed miss=0.06081
+  HEX+HEXrot30               missed by all=0.03545  routed miss=0.07857
+  HEX+HEXhole                missed by all=0.02173  routed miss=0.05666
+  HEX+HEXhole*               missed by all=0.02645  routed miss=0.06603
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00888
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00040
+r=0.001 s=10r pairs=339113  [FAREY(n=18,102)]
+  split alone: SQ=0.2655 SQhalf=0.0605 SQphi=0.0574 HEX=0.0941 FAREY=0.1016 SQthird=0.0547 SQ2third=0.0567 HEXrot30=0.0898 HEXhole=0.0867 HEXhole*=0.0954
+  SQ+SQhalf                  missed by all=0.00190  routed miss=0.01060
+  SQ+SQphi                   missed by all=0.00170  routed miss=0.00873
+  SQ+HEX                     missed by all=0.02606  routed miss=0.05358
+  FAREY+HEX                  missed by all=0.00928  routed miss=0.02563
+  FAREY+SQphi                missed by all=0.00532  routed miss=0.01509
+  HEX+HEXrot30               missed by all=0.00899  routed miss=0.02207
+  HEX+HEXhole                missed by all=0.00664  routed miss=0.01745
+  HEX+HEXhole*               missed by all=0.00592  routed miss=0.01486
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.001 s=20r pairs=339113  [FAREY(n=13,58)]
+  split alone: SQ=0.1436 SQhalf=0.1389 SQphi=0.0283 HEX=0.0493 FAREY=0.0728 SQthird=0.0291 SQ2third=0.0279 HEXrot30=0.0496 HEXhole=0.0440 HEXhole*=0.0491
+  SQ+SQhalf                  missed by all=0.01697  routed miss=0.07321
+  SQ+SQphi                   missed by all=0.00035  routed miss=0.00190
+  SQ+HEX                     missed by all=0.00889  routed miss=0.01967
+  FAREY+HEX                  missed by all=0.00267  routed miss=0.00961
+  FAREY+SQphi                missed by all=0.00141  routed miss=0.00435
+  HEX+HEXrot30               missed by all=0.00283  routed miss=0.00600
+  HEX+HEXhole                missed by all=0.00182  routed miss=0.00450
+  HEX+HEXhole*               missed by all=0.00199  routed miss=0.00510
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.003 s=5r pairs=2757097  [FAREY(n=15,72)]
+  split alone: SQ=0.2017 SQhalf=0.1257 SQphi=0.1872 HEX=0.1567 FAREY=0.1855 SQthird=0.2015 SQ2third=0.2007 HEXrot30=0.1569 HEXhole=0.1574 HEXhole*=0.1565
+  SQ+SQhalf                  missed by all=0.00956  routed miss=0.04186
+  SQ+SQphi                   missed by all=0.02047  routed miss=0.05844
+  SQ+HEX                     missed by all=0.03295  routed miss=0.07363
+  FAREY+HEX                  missed by all=0.03198  routed miss=0.07007
+  FAREY+SQphi                missed by all=0.04255  routed miss=0.08111
+  HEX+HEXrot30               missed by all=0.02813  routed miss=0.06180
+  HEX+HEXhole                missed by all=0.01749  routed miss=0.04413
+  HEX+HEXhole*               missed by all=0.01821  routed miss=0.04492
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00618
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00012
+r=0.003 s=10r pairs=2757097  [FAREY(n=11,42)]
+  split alone: SQ=0.1479 SQhalf=0.0560 SQphi=0.0993 HEX=0.0808 FAREY=0.1293 SQthird=0.1463 SQ2third=0.1477 HEXrot30=0.0790 HEXhole=0.0791 HEXhole*=0.0774
+  SQ+SQhalf                  missed by all=0.00216  routed miss=0.00710
+  SQ+SQphi                   missed by all=0.00871  routed miss=0.02528
+  SQ+HEX                     missed by all=0.01233  routed miss=0.02909
+  FAREY+HEX                  missed by all=0.00990  routed miss=0.02481
+  FAREY+SQphi                missed by all=0.01616  routed miss=0.03476
+  HEX+HEXrot30               missed by all=0.00763  routed miss=0.01749
+  HEX+HEXhole                missed by all=0.00461  routed miss=0.01131
+  HEX+HEXhole*               missed by all=0.00415  routed miss=0.01071
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000
+r=0.003 s=20r pairs=2757097  [FAREY(n=7,18)]
+  split alone: SQ=0.0775 SQhalf=0.0745 SQphi=0.0307 HEX=0.0403 FAREY=0.0676 SQthird=0.0761 SQ2third=0.0741 HEXrot30=0.0400 HEXhole=0.0413 HEXhole*=0.0402
+  SQ+SQhalf                  missed by all=0.00411  routed miss=0.01042
+  SQ+SQphi                   missed by all=0.00053  routed miss=0.00321
+  SQ+HEX                     missed by all=0.00359  routed miss=0.00811
+  FAREY+HEX                  missed by all=0.00286  routed miss=0.00714
+  FAREY+SQphi                missed by all=0.00098  routed miss=0.00474
+  HEX+HEXrot30               missed by all=0.00178  routed miss=0.00414
+  HEX+HEXhole                missed by all=0.00097  routed miss=0.00258
+  HEX+HEXhole*               missed by all=0.00136  routed miss=0.00311
+  SQ+SQthird+SQ2third        missed by all=0.00000  routed miss=0.00000
+  HEX+HEXhole+HEXhole*       missed by all=0.00000  routed miss=0.00000

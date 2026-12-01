@@ -1,6 +1,7 @@
 # Idea: dual-lattice quantization (rationals and φ)
 
-Status: **idea, not a slice.** Recorded 2026-12-01 from a design conversation. Nothing here is decided; whether any of
+Status: **idea, not a slice.** Recorded 2026-12-01 from a design conversation. Experiments 1 and 2 ran the same day
+(§4, results): they reject the two-lattice pair and point to three conjugate hexagonal partitions instead. Nothing here is decided; whether any of
 it becomes a slice is the author's call, after the experiments in §4. It would sit behind the vector index plugin
 interface (architecture.md §10) beside flat and HNSW, and would need no protocol change.
 
@@ -66,6 +67,56 @@ rational structure the value has. Candidate uses, most practical first:
 3. **E₈ codec, a day or two.** A public embedding set (~1M vectors): recall@10 against bytes per vector for E₈, `int8`,
    PQ and RaBitQ, and check that E₈ results are bit-identical across runs and thread counts. *Kill:* E₈ well short of
    RaBitQ at equal bytes; then keep the determinism goal with a simpler exact integer codec.
+
+### Results of experiments 1 and 2 (2026-12-01)
+
+Run on synthetic data, not real geo data: 200,000 points per set, one seed, r ∈ {0.001, 0.003}, cell size s ∈ {5, 10,
+20} × r, equal cell areas. Code, method and full output: [experiments/dual-lattice-2d](../experiments/dual-lattice-2d/).
+
+**Two different lattices lose to one lattice shifted (experiment 1's kill criterion is met for that variant).** On
+continuous data at s = 5r, pairs missed by both partitions:
+
+| SQ + SQ shifted ½ | SQ + SQ shifted φ−1 | SQ + HEX | FAREY + HEX | HEX + HEX rotated 30° | HEX + HEX shifted to a deep hole |
+|---|---|---|---|---|---|
+| 1.24% | 1.27% | 2.79% | 2.73% | 2.69% | 1.74% |
+
+A hexagon alone splits about 5% fewer pairs than a square (its perimeter is shorter), but two partitions with
+unrelated seams behave as independent (0.163 × 0.155 ≈ 2.5%). Parallel seams offset by about half a cell are
+anti-correlated, which halves the joint miss. The mediant tree (FAREY) splits more pairs than a square grid on its
+own: its uneven cells add seams.
+
+**The φ offset helps only at some scales.** It ties the ½ offset on continuous data and on 1/1000 rounding. On mixed
+rounding it misses 48× fewer pairs at r = 0.001, s = 20r (0.035% against 1.70%), where the ½ offset lands on the 1/100
+grid, and 2× more at r = 0.003, s = 5r (2.05% against 0.96%), where half of the φ seams pass within 0.00073 of a 1/100
+value: the c/q² margin of §2 is smaller than r there. So the surviving claim is narrow: choose each level's offset to
+keep seams far from the data's rounding grid; φ is a good default, not a guarantee.
+
+**Routing works (experiment 2 passes).** Searching only the partition the query sits deepest in misses about 1% at
+s = 10r, against about 8.3% for one fixed partition. Routing used the exact distance to the nearest seam; whether a
+long continued-fraction run is a good proxy for it is not tested.
+
+**Three conjugate hexagonal partitions are the best result.** The lattice and its shifts to the two deep holes, by
+1/(1 − ω) and by its complex conjugate 1/(1 − ω̄) (the three cosets of the lattice in its index-3 superlattice), are
+d + 1 = 3 partitions, the Lebesgue minimum in 2D. Neither they nor three square grids shifted by 0, ⅓ and ⅔ of a cell
+ever split a pair in all three. The difference is in routed search, where one search is enough:
+
+| Routed miss at s = 5r, r = 0.001 | continuous | rounded 1/1000 | mixed rounding |
+|---|---|---|---|
+| SQ, shifted 0, ⅓, ⅔ | 0.21% | 3.98% | 0.89% |
+| HEX, lattice and both deep holes | **0.005%** | **0.11%** | **0.04%** |
+
+Both triples have a worst-case margin (`Delta.java`): every point lies at least δ inside a cell of one of the three,
+δ = s/6 for the squares and δ ≈ 0.179 s (a/6, with a the hexagonal spacing) for the hexagons. So when s ≥ 6r (squares)
+or s ≥ 5.6r (hexagons), routed search provably misses nothing, which matches the zero misses measured at s = 10r and
+20r. The hexagons' worst case is only 7% better; their advantage is that far fewer points come near it.
+
+Rotating the hexagonal lattice by 30° is the worst way to pair it: no seam direction is shared, so the two
+partitions are independent.
+
+**What changes.** A conjugate *pair* of different lattices is out. The candidate is now a conjugate *triple* of one
+lattice, the hexagonal lattice and its two deep-hole shifts, searched by routing, with the margin δ as a lemma for
+[proofs/](../../proofs/README.md) (it is elementary). Its higher-dimensional analogue is the open question: the d + 1
+cosets of a lattice in a superlattice, such as A_d in A_d*. Not yet tested: real data, other seeds, more than 2D.
 
 ## 5. What to prove in [proofs/](../../proofs/README.md), if it goes ahead
 
