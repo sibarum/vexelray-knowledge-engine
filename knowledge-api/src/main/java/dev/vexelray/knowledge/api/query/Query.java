@@ -6,6 +6,9 @@ import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Ref;
 import dev.vexelray.knowledge.api.entity.RefColumn;
+import dev.vexelray.knowledge.api.entity.Space;
+import dev.vexelray.knowledge.api.vector.ScoreMode;
+import dev.vexelray.knowledge.api.vector.Vec;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -46,31 +49,57 @@ public final class Query<T> {
     private record Step(String graph, String label, Rel.Direction direction, boolean reach, int min, int max) {
     }
 
-    /** One stage: the entities of a type, how they were reached, and what it keeps of them. */
+    /** A ranking of a stage by similarity (slice 4 plan §7.8). */
+    private record Near(String space, ScoreMode mode, Vec query, long k) {
+    }
+
+    /**
+     * One stage: the entities of a type, how they were reached, and what it keeps of them: its filters, then each
+     * once if asked, then its nearest {@code k} if asked, then the filters given after that, which apply to those.
+     */
     private record Stage(EntityType<?> type, Step step, List<Expr> where, List<String> with, List<String> without,
-                         boolean distinct) {
+                         boolean distinct, Near nearest, List<Expr> after) {
 
         Stage {
             where = List.copyOf(where);
             with = List.copyOf(with);
             without = List.copyOf(without);
+            after = List.copyOf(after);
+        }
+
+        Stage(EntityType<?> type, Step step) {
+            this(type, step, List.of(), List.of(), List.of(), false, null, List.of());
         }
 
         Stage where(Expr e) {
-            List<Expr> more = new ArrayList<>(where);
+            List<Expr> more = new ArrayList<>(nearest == null ? where : after);
             more.add(e);
-            return new Stage(type, step, more, with, without, distinct);
+            return nearest == null ? new Stage(type, step, more, with, without, distinct, null, after)
+                    : new Stage(type, step, where, with, without, distinct, nearest, more);
         }
 
         Stage with(String extension, boolean has) {
+            if (nearest != null) {
+                throw new IllegalStateException("with and without come before nearest");
+            }
             List<String> more = new ArrayList<>(has ? with : without);
             more.add(extension);
-            return has ? new Stage(type, step, where, more, without, distinct)
-                    : new Stage(type, step, where, with, more, distinct);
+            return has ? new Stage(type, step, where, more, without, distinct, null, after)
+                    : new Stage(type, step, where, with, more, distinct, null, after);
         }
 
         Stage keepingEachOnce() {
-            return new Stage(type, step, where, with, without, true);
+            if (nearest != null) {
+                throw new IllegalStateException("distinct comes before nearest");
+            }
+            return new Stage(type, step, where, with, without, true, null, after);
+        }
+
+        Stage ranked(Near n) {
+            if (nearest != null) {
+                throw new IllegalStateException("one nearest per stage");
+            }
+            return new Stage(type, step, where, with, without, distinct, n, after);
         }
     }
 
@@ -93,8 +122,7 @@ public final class Query<T> {
 
     /** Every entity of {@code type}. */
     public static <T> Query<T> from(EntityType<T> type) {
-        return new Query<>(List.of(new Stage(type, null, List.of(), List.of(), List.of(), false)), null, List.of(), -1,
-                0, List.of());
+        return new Query<>(List.of(new Stage(type, null)), null, List.of(), -1, 0, List.of());
     }
 
     /** The result's entity type: the last stage's. */
@@ -170,6 +198,20 @@ public final class Query<T> {
         return new Query<>(stages, ancestor, order, limit, offset, more);
     }
 
+    /**
+     * The {@code k} entities of the current stage whose vectors in {@code space} score best against {@code query} in
+     * {@code mode}, best first, equal scores by ID (slice 4 plan §7.8). Predicates given before this filter the stage
+     * first; predicates given after apply to the {@code k}. Entities with no vector in the space are left out. The
+     * result keeps this order unless {@link #orderBy} gives another.
+     */
+    public Query<T> nearest(Space<T> space, Vec query, ScoreMode mode, long k) {
+        if (!space.entity().equals(type())) {
+            throw new IllegalArgumentException("space " + space.key() + " is over " + space.entity().table().name()
+                    + ", not " + type().table().name());
+        }
+        return last(stages.getLast().ranked(new Near(space.key(), mode, query, k)));
+    }
+
     // ---- traversals ----
 
     private <B> Query<B> then(EntityType<B> type, Step step) {
@@ -177,7 +219,7 @@ public final class Query<T> {
             throw new IllegalStateException("order, limit, offset and fetch are of the result: traverse first");
         }
         List<Stage> more = new ArrayList<>(stages);
-        more.add(new Stage(type, step, List.of(), List.of(), List.of(), false));
+        more.add(new Stage(type, step));
         return new Query<>(more, ancestor, order, limit, offset, fetch);
     }
 
@@ -255,6 +297,14 @@ public final class Query<T> {
             if (st.distinct()) {
                 rel = new Rel.Distinct(rel, List.of(new Expr.Col(as, "id")));
             }
+            if (st.nearest() != null) {
+                Near n = st.nearest();
+                rel = new Rel.Nearest(rel, as, n.space(), n.mode(), n.query(), n.k(), null);
+                if (!st.after().isEmpty()) {
+                    Expr p = st.after().size() == 1 ? st.after().getFirst() : new Expr.And(st.after());
+                    rel = new Rel.Filter(rel, table.equals(as) ? p : rename(p, table, as));
+                }
+            }
         }
         if (!order.isEmpty()) {
             rel = new Rel.Sort(rel, order);
@@ -287,6 +337,8 @@ public final class Query<T> {
                     new Expr.In(rename(v, from, to), options.stream().map(o -> rename(o, from, to)).toList());
             case Expr.JsonPath(Expr json, List<Expr.Step> path, ColumnType as) ->
                     new Expr.JsonPath(rename(json, from, to), path, as);
+            case Expr.Similarity s ->
+                    s.source().equals(from) ? new Expr.Similarity(s.mode(), s.space(), to, s.query()) : s;
         };
     }
 }

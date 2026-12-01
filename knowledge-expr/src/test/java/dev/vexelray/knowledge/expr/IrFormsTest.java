@@ -3,6 +3,8 @@ package dev.vexelray.knowledge.expr;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.query.Expr;
 import dev.vexelray.knowledge.api.query.Rel;
+import dev.vexelray.knowledge.api.vector.ScoreMode;
+import dev.vexelray.knowledge.api.vector.Vec;
 import dev.vexelray.knowledge.encoding.MalformedException;
 import org.junit.jupiter.api.Test;
 
@@ -117,6 +119,48 @@ final class IrFormsTest {
         byte[] direction = good.clone();
         direction[max - 1] = 3;
         assertThrows(MalformedException.class, () -> IrCodec.decodeRel(direction), "direction 3");
+    }
+
+    /** Slice 4 plan §8.1: vectors, similarity and nearest read as written, and refuse what is not IR. */
+    @Test
+    void vectorsReadAsWritten() {
+        Vec q = Vec.float32(1, -0.5f, 0, 2);
+        String v = "(vec float32 4 \"" + java.util.Base64.getEncoder().encodeToString(q.encoded()) + "\")";
+        assertEquals("(vec float32 4 \"AACAPwAAAL8AAAAAAAAAQA==\")", v, "little-endian binary32, base64");
+        Expr.Similarity s = new Expr.Similarity(ScoreMode.COSINE, "doc@v1", "c", q);
+        assertEquals("(similarity cosine doc@v1 c " + v + ")", IrText.print(s));
+        assertEquals(s, IrText.parseExpr(IrText.print(s)));
+        Rel n = new Rel.Nearest(new Rel.Scan("chunk", "c"), "c", "doc", ScoreMode.L2_UNIT, q, 10, null);
+        assertEquals("(nearest (scan chunk c) c doc l2_unit " + v + " 10 -)", IrText.print(n));
+        assertEquals(n, IrText.parseRel(IrText.print(n)));
+        assertEquals(n, IrCodec.decodeRel(IrCodec.encode(n)));
+        Vec i8 = Vec.int8(0.5f, (byte) -128, (byte) 127);
+        assertEquals(i8, ((Expr.Similarity) IrText.parseExpr(IrText.print(new Expr.Similarity(ScoreMode.DOT, "d@v2",
+                "c", i8)))).query(), "an int8 vector keeps its scale");
+
+        String in = "(scan chunk c) c doc@v1 cosine " + v + " ";
+        for (String bad : new String[] {
+                "(nearest " + in + "0 -)",                                       // k below 1
+                "(nearest " + in + "10 c)",                                      // the score as the source
+                "(nearest " + in + "10)",
+                "(nearest (scan chunk c) c Doc@V1 cosine " + v + " 10 -)",       // not a space name
+                "(nearest (scan chunk c) c doc@ cosine " + v + " 10 -)",
+                "(nearest (scan chunk c) c doc@v1 hamming " + v + " 10 -)",      // no such mode
+                "(nearest (scan chunk c) c doc@v1 cosine (vec float32 3 \"AACAPw==\") 10 -)",   // 4 bytes for 3
+                "(nearest (scan chunk c) c doc@v1 cosine (vec float32 1 \"!!\") 10 -)",         // not base64
+                "(nearest (scan chunk c) c doc@v1 cosine (vec float64 1 \"AACAPw==\") 10 -)",   // no such type
+                "(nearest (scan chunk c) c doc@v1 cosine (vec float32 1 \"AADAfw==\") 10 -)",   // NaN
+                "(nearest (scan chunk c) c doc@v1 cosine (vec float32 0 \"\") 10 -)"}) {        // no dimensions
+            assertThrows(ExprException.class, () -> IrText.parseRel(bad), bad);
+        }
+        assertThrows(ExprException.class, () -> IrText.parseExpr("(similarity cosine doc@v1 - " + v + ")"));
+        byte[] good = IrCodec.encode(s);
+        byte[] mode = good.clone();
+        mode[2] = 4;                                                             // after the format and the tag
+        assertThrows(MalformedException.class, () -> IrCodec.decodeExpr(mode), "mode 4");
+        byte[] type = good.clone();
+        type[indexOfRun(type, new byte[] {1, 4, 16})] = 9;                       // float32 code, 4 dims, 16 bytes
+        assertThrows(MalformedException.class, () -> IrCodec.decodeExpr(type), "element type 9");
     }
 
     private static int indexOfRun(byte[] b, byte[] run) {

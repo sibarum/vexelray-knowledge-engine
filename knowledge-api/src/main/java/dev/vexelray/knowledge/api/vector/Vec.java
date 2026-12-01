@@ -116,6 +116,83 @@ public final class Vec {
         return out;
     }
 
+    // ---- the stored encoding (slice 4 plan §7.3): little-endian; type and dimensions known from the space ----
+
+    /** The bytes the elements of a {@code type} vector of {@code dims} dimensions take: an int8 scale, then each. */
+    public static int encodedSize(ElementType type, int dims) {
+        return (type == ElementType.INT8 ? 4 : 0) + dims * type.bytes();
+    }
+
+    /**
+     * Its elements encoded: {@code float32} as 4 bytes of binary32 bits each; {@code float16} as 2 bytes of binary16
+     * bits; {@code int8} as the scale's binary32 bits, then a byte each. Stored, and in the IR's text form as base64.
+     */
+    public byte[] encoded() {
+        byte[] out = new byte[encodedSize(type, dims())];
+        switch (type) {
+            case FLOAT32 -> {
+                for (int i = 0; i < f32.length; i++) {
+                    putInt(out, 4 * i, Float.floatToRawIntBits(f32[i]));
+                }
+            }
+            case FLOAT16 -> {
+                for (int i = 0; i < f16.length; i++) {
+                    out[2 * i] = (byte) f16[i];
+                    out[2 * i + 1] = (byte) (f16[i] >>> 8);
+                }
+            }
+            case INT8 -> {
+                putInt(out, 0, Float.floatToRawIntBits(scale));
+                System.arraycopy(i8, 0, out, 4, i8.length);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The vector {@code bytes} encode, of {@code type} and {@code dims}.
+     *
+     * @throws IllegalArgumentException if the length is wrong or an element or the scale is not a valid value
+     */
+    public static Vec decode(ElementType type, int dims, byte[] bytes) {
+        if (bytes.length != encodedSize(type, dims)) {
+            throw new IllegalArgumentException("a " + type + "[" + dims + "] vector is " + encodedSize(type, dims)
+                    + " bytes, not " + bytes.length);
+        }
+        return switch (type) {
+            case FLOAT32 -> {
+                float[] f = new float[dims];
+                for (int i = 0; i < dims; i++) {
+                    f[i] = Float.intBitsToFloat(getInt(bytes, 4 * i));
+                }
+                yield float32(f);
+            }
+            case FLOAT16 -> {
+                short[] h = new short[dims];
+                for (int i = 0; i < dims; i++) {
+                    h[i] = (short) ((bytes[2 * i] & 0xFF) | (bytes[2 * i + 1] << 8));
+                }
+                yield float16(h);
+            }
+            case INT8 -> {
+                byte[] b = new byte[dims];
+                System.arraycopy(bytes, 4, b, 0, dims);
+                yield int8(Float.intBitsToFloat(getInt(bytes, 0)), b);
+            }
+        };
+    }
+
+    private static void putInt(byte[] out, int at, int v) {
+        out[at] = (byte) v;
+        out[at + 1] = (byte) (v >>> 8);
+        out[at + 2] = (byte) (v >>> 16);
+        out[at + 3] = (byte) (v >>> 24);
+    }
+
+    private static int getInt(byte[] in, int at) {
+        return (in[at] & 0xFF) | (in[at + 1] & 0xFF) << 8 | (in[at + 2] & 0xFF) << 16 | (in[at + 3] & 0xFF) << 24;
+    }
+
     private Vec require(ElementType t) {
         if (type != t) {
             throw new IllegalStateException("a " + type + " vector, not " + t);

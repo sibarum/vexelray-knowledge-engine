@@ -1,6 +1,6 @@
 # Slice 4: vectors
 
-Status: **in progress**: V0 to V2 done (2026-11-30). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
+Status: **in progress**: V0 to V3 done (2026-11-30). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
 [slice 3](slice-3-graph.md): what is built, the decisions taken for it, the order to build it in, and how each step is
 shown to be done.
 
@@ -406,6 +406,57 @@ As built in V0:
 predicates before it are the filter, and after it apply to the `k` rows. `space.similarity(mode, vec)` is an
 expression for `orderBy` and `where`, over the stage's entity. Results stay `Result<T>`; the score is in the IR form
 until typed tuples exist.
+
+As built in V3 (§7.4's flat search, §7.7, §7.8):
+
+- **The IR.**
+  - `Rel.Nearest(input, source, space, mode, query, k, scoreAs)` and
+    `Expr.Similarity(mode, space, source, query)`, where the space is a key or a base name.
+  - `k` is at least 1. `scoreAs` may be left out; it binds one `float8` column, `score`.
+  - The text form is `(nearest rel source space mode vec k score-as|-)` and `(similarity mode space source vec)`. A
+    vector is written `(vec float32 4 "base64")`, the base64 of its stored encoding, which therefore moved from
+    `Elements` into `Vec` (`encoded`, `decode`); `Elements` now delegates to it.
+  - The binary form adds tag 14 (similarity) and tag 47 (nearest). A vector is written as its element type's code,
+    the dimension count, then the length and the encoded bytes. Score modes have permanent codes 0 to 3.
+  - The IR generator makes both nodes, so the random round trips cover them, and each refusal is tested.
+- **Scores are `score(stored, query)`, in that order, always.** For `int8` the order matters, since the exact dot
+  product is multiplied by the first scale and then the second. Swapping the operands is caught only by the fuzzer,
+  through `int8` vectors with different scales.
+- **Analysis** (`Spaces.resolve`).
+  - A key names that version in any state except retired. A base name names its default.
+  - The space must apply to the source's table, and the query vector must match its element type and dimensions.
+  - `Similarity` reaches the analyser through a new `Scope.similarity` hook, so `knowledge-expr` takes no vector
+    dependency. Its default refuses, so a check constraint cannot name a similarity.
+- **Paths, both flat:**
+  - `flat input` scores each input row's vector, read by key; any input can use it.
+  - `flat space` scans the space's vector table and looks up each entity by ID, applying the scan's predicate to it.
+    It is offered when the input is a scan that is not a subtree.
+  - Costs are 2 × the input's estimate and 2 × a table scan, so `flat input` wins ties. The chooser can force either.
+  - `EXPLAIN` names the space's key, the mode, k and the path, for example
+    `nearest c doc@v1 cosine k 3 by flat space $vec:doc@v1:chunk as s`.
+  - `AuditRecord.vectors` records, per search, the version, mode, path and the number of vectors scored.
+- **The operator.**
+  - It keeps a bounded heap of `k`. `k` above `query.maxRows` is `QueryTooLarge`.
+  - Ties are broken by entity ID, then by arrival, so a traversal that reaches one entity twice keeps both rows, in
+    input order.
+  - Rows without a vector, or without a score (a zero vector under `cosine` or `l2_unit`), are left out.
+  - Each vector is read once per query; a similarity uses the same cache.
+- **The typed API.**
+  - `Query.nearest(space, vec, mode, k)` acts on the current stage. `with`, `without` and `distinct` must come
+    before it; a `where` after it filters its `k`.
+  - `Space.similarity(mode, vec)` gives a `Score<T>` with `asc`, `desc`, comparisons and `isNotNull`. It is renamed
+    with its stage like any column.
+  - The kb fixtures gain a graph, `Kb` (`cites`, and `Chunk.doc` as `of`), for searches steered by traversal.
+- **Tests.**
+  - `VectorQueryTest` (6): each mode's ranking, ties and exclusions; the score binding; filters before and after;
+    golden `EXPLAIN` for each path, over a subtree and over a traversal, with the audit lines; similarity in a
+    filter, a sort, a projection and a check (refused); the analyser's refusals; default resolution; the typed API.
+  - `VectorFuzzTest` builds three random worlds with vectors in three spaces and three element types, including zero
+    vectors, duplicates and missing vectors. It runs 600 searches over scans, filters, subtrees, hops in, out and
+    both ways, and bound edges, in each mode, with `k` up to two past the row count, forcing every path. Each result
+    must equal the reference exactly, score for score; the reference ranks the rows the engine gives for the input
+    alone, using the reference kernel. It also checks similarity in filters and sorts.
+  - Three plants are each caught: ties by ID reversed, `flat space` skipping the filter, and the operands swapped.
 
 ---
 

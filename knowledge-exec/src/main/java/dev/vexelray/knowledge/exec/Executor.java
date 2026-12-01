@@ -1,22 +1,30 @@
 package dev.vexelray.knowledge.exec;
 
 import dev.vexelray.knowledge.api.ColumnType;
+import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.KeyRange;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.query.AuditRecord;
+import dev.vexelray.knowledge.api.query.Expr;
 import dev.vexelray.knowledge.api.query.QueryResult;
 import dev.vexelray.knowledge.api.query.QueryTooLarge;
 import dev.vexelray.knowledge.api.query.Rel;
+import dev.vexelray.knowledge.api.vector.ScoreMode;
+import dev.vexelray.knowledge.api.vector.Vec;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.expr.Bindings;
 import dev.vexelray.knowledge.expr.Compiled;
 import dev.vexelray.knowledge.expr.ValueOrder;
 import dev.vexelray.knowledge.query.Physical;
+import dev.vexelray.knowledge.query.Planner;
 import dev.vexelray.knowledge.query.Shape;
+import dev.vexelray.knowledge.query.Spaces;
 import dev.vexelray.knowledge.txn.Catalog;
 import dev.vexelray.knowledge.txn.QueryReads;
+import dev.vexelray.knowledge.vector.Elements;
+import dev.vexelray.knowledge.vector.Scoring;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
@@ -68,7 +76,7 @@ public final class Executor {
      */
     public record Output(List<Map<String, Bound>> rows, Map<String, Shape> scope, Map<Id, Row> fetched,
                          Map<Id, Catalog.Table> fetchedTables, List<AuditRecord.OperatorStats> operators,
-                         List<String> indexes, long adjacencyReads) {
+                         List<String> indexes, long adjacencyReads, List<String> vectors) {
     }
 
     private final QueryReads reads;
@@ -77,6 +85,14 @@ public final class Executor {
     private final List<long[]> stats = new ArrayList<>();
     private final List<String> indexes = new ArrayList<>();
     private long adjacencyReads;
+    /** Each vector search's line for the audit record. */
+    private final List<String> vectors = new ArrayList<>();
+    /** Each vector read, by vector table id and entity ID; null for none. */
+    private final Map<Integer, Map<Id, Stored>> vectorCache = new HashMap<>();
+    /** Each space a similarity names, resolved at the snapshot. */
+    private final Map<String, EmbeddingDef> spaces = new HashMap<>();
+    /** Each query vector's coefficient. */
+    private final Map<Vec, Float> coefficients = new java.util.IdentityHashMap<>();
 
     private Executor(QueryReads reads, long maxRows) {
         this.reads = reads;
@@ -97,7 +113,7 @@ public final class Executor {
         for (int i = 0; i < x.names.size(); i++) {
             ops.add(new AuditRecord.OperatorStats(x.names.get(i), x.stats.get(i)[0], x.stats.get(i)[1]));
         }
-        return new Output(rows, plan.scope(), fetched, tables, ops, x.indexes, x.adjacencyReads);
+        return new Output(rows, plan.scope(), fetched, tables, ops, x.indexes, x.adjacencyReads, x.vectors);
     }
 
     /**
@@ -167,6 +183,7 @@ public final class Executor {
             case Physical.Expand x -> expand(x);
             case Physical.Distinct x -> distinct(x);
             case Physical.Reach x -> reach(x);
+            case Physical.Nearest x -> nearest(x);
         };
         return counted(it, stats.get(at));
     }
@@ -186,6 +203,7 @@ public final class Executor {
             case Physical.Expand x -> "expand " + x.source() + " " + x.graph() + " as " + x.nodeAs();
             case Physical.Distinct x -> "distinct";
             case Physical.Reach x -> "reach " + x.source() + " " + x.graph() + " as " + x.nodeAs();
+            case Physical.Nearest x -> "nearest " + x.source() + " " + x.space().key();
         };
     }
 
@@ -236,20 +254,30 @@ public final class Executor {
                 yield reads.scanIndex(a.table(), index, range);
             }
             case Physical.Adjacency x -> throw new IllegalStateException("an adjacency path on a scan");
+            case Physical.VectorPath x -> throw new IllegalStateException("a vector path on a scan");
         };
         Iterator<Map<String, Bound>> bound = map(rows.iterator(),
                 e -> row(a.as(), new Bound(e.getKey(), shape, e.getValue())));
         return a.residual() == null ? bound : filter(bound, a.residual());
     }
 
-    private static Bindings bindings(Map<String, Bound> row) {
-        return (source, column) -> {
-            Bound b = source.isEmpty() && row.size() == 1 ? row.values().iterator().next() : row.get(source);
-            return b == null ? null : b.get(column);
+    /** A row's values for its expressions, its similarities scored by its entities' vectors. */
+    private Bindings bindings(Map<String, Bound> row) {
+        return new Bindings() {
+            @Override
+            public Object valueOf(String source, String column) {
+                Bound b = source.isEmpty() && row.size() == 1 ? row.values().iterator().next() : row.get(source);
+                return b == null ? null : b.get(column);
+            }
+
+            @Override
+            public Object similarity(Expr.Similarity s) {
+                return Executor.this.similarity(s, row.get(s.source()));
+            }
         };
     }
 
-    private static Iterator<Map<String, Bound>> filter(Iterator<Map<String, Bound>> in, Compiled predicate) {
+    private Iterator<Map<String, Bound>> filter(Iterator<Map<String, Bound>> in, Compiled predicate) {
         return flatMap(in, r -> predicate.holds(bindings(r)) ? List.of(r) : List.of());
     }
 
@@ -359,7 +387,7 @@ public final class Executor {
     }
 
     /** A row's join key, or {@code null} if any part is null, which matches nothing. */
-    private static List<Object> joinKey(List<Compiled> keys, List<ColumnType> types, Map<String, Bound> row) {
+    private List<Object> joinKey(List<Compiled> keys, List<ColumnType> types, Map<String, Bound> row) {
         Bindings b = bindings(row);
         List<Object> out = new ArrayList<>(keys.size());
         for (int i = 0; i < keys.size(); i++) {
@@ -635,6 +663,133 @@ public final class Executor {
         });
     }
 
+    // ---- vectors (slice 4 plan §7.4, §7.7) ----
+
+    /** A stored vector and its stored coefficient. */
+    private record Stored(Vec vec, float coef) {
+    }
+
+    /** Entity {@code id}'s vector in the vector table {@code vectors}, read once per query; null if it has none. */
+    private Stored vector(EmbeddingDef space, Catalog.Table vectors, Id id) {
+        Map<Id, Stored> cache = vectorCache.computeIfAbsent(vectors.id(), x -> new HashMap<>());
+        if (cache.containsKey(id)) {
+            return cache.get(id);
+        }
+        Stored v = stored(space, reads.get(vectors, id));
+        cache.put(id, v);
+        return v;
+    }
+
+    private static Stored stored(EmbeddingDef space, Row row) {
+        return row == null ? null : new Stored(Elements.decode(space.type(), space.dims(), (byte[]) row.get(0)),
+                (float) (double) (Double) row.get(1));
+    }
+
+    /**
+     * {@code stored} scored against {@code query} in {@code mode}: {@code score(stored, query)} with the stored
+     * coefficients, as the reference kernels give it; NaN where the mode gives a zero vector none.
+     */
+    private float score(ScoreMode mode, Stored stored, Vec query) {
+        float qc = coefficients.computeIfAbsent(query, Scoring::coefficient);
+        return Scoring.score(mode, stored.vec(), stored.coef(), query, qc);
+    }
+
+    /** A similarity for the entity bound as {@code b}: its score, or null if it has no vector or no score. */
+    private Object similarity(Expr.Similarity s, Bound b) {
+        if (b == null) {
+            return null;
+        }
+        EmbeddingDef space = spaces.computeIfAbsent(s.space(), name -> Spaces.resolve(reads.schema(), name));
+        String table = b.shape().table().def().name();
+        Catalog.Table vectors = reads.schema().table(space.storage(table))
+                .orElseThrow(() -> new EngineException("no vector table " + space.storage(table)));
+        Stored v = vector(space, vectors, b.id());
+        if (v == null) {
+            return null;
+        }
+        float score = score(s.mode(), v, s.query());
+        return Float.isNaN(score) ? null : (double) score;
+    }
+
+    /** A candidate of a nearest: its row, its entity's ID, its score, and when it came. */
+    private record Scored(Map<String, Bound> row, Id id, float score, long seq) {
+    }
+
+    /**
+     * A nearest, flat (slice 4 plan §7.4): every candidate scored, the best {@code k} kept in a bounded heap. By its
+     * input's rows, or by every vector of the space's table, each entity looked up and the input's predicate applied.
+     */
+    private Iterator<Map<String, Bound>> nearest(Physical.Nearest n) {
+        if (n.k() > maxRows) {
+            throw new QueryTooLarge("a nearest " + n.k() + " holds more than " + maxRows + " rows");
+        }
+        ScoreMode mode = n.mode();
+        Comparator<Scored> order = (a, b) -> {
+            if (a.score() != b.score()) {
+                return Scoring.better(mode, a.score(), b.score()) ? -1 : 1;
+            }
+            int c = a.id().compareTo(b.id());
+            return c != 0 ? c : Long.compare(a.seq(), b.seq());
+        };
+        PriorityQueue<Scored> kept = new PriorityQueue<>(order.reversed());
+        long scored = 0;
+        long seq = 0;
+        Iterator<Map<String, Bound>> rows = switch (n.path()) {
+            case Physical.FlatInput x -> open(n.input());
+            case Physical.FlatSpace x -> flatSpace(n);
+        };
+        while (rows.hasNext()) {
+            Map<String, Bound> r = rows.next();
+            Bound b = r.get(n.source());
+            Stored v = b == null ? null : vector(n.space(), n.vectors(), b.id());
+            if (v == null) {
+                continue;
+            }
+            scored++;
+            float score = score(mode, v, n.query());
+            if (Float.isNaN(score)) {
+                continue;
+            }
+            kept.add(new Scored(r, b.id(), score, seq++));
+            if (kept.size() > n.k()) {
+                kept.poll();
+            }
+        }
+        vectors.add(n.space().key() + " " + mode.text() + " " + Planner.describe(n.path(), n) + ": " + scored
+                + " scored");
+        List<Scored> best = new ArrayList<>(kept);
+        best.sort(order);
+        Shape scoreShape = n.scoreAs() == null ? null : n.scope().get(n.scoreAs());
+        return map(best.iterator(), s -> {
+            if (scoreShape == null) {
+                return s.row();
+            }
+            Map<String, Bound> m = new LinkedHashMap<>(s.row());
+            m.put(n.scoreAs(), new Bound(null, scoreShape, Row.of((double) s.score())));
+            return m;
+        });
+    }
+
+    /**
+     * The rows of a nearest's input, a scan, found by the space's vector table: each vector's entity looked up by ID,
+     * kept if the scan's predicate holds. Each vector read is cached, so it is not read again to score it.
+     */
+    private Iterator<Map<String, Bound>> flatSpace(Physical.Nearest n) {
+        Physical.Access a = (Physical.Access) n.input();
+        Shape shape = a.scope().get(a.as());
+        Map<Id, Stored> cache = vectorCache.computeIfAbsent(n.vectors().id(), x -> new HashMap<>());
+        List<Map.Entry<Id, Row>> found = reads.scan(n.vectors());
+        return flatMap(found.iterator(), e -> {
+            cache.put(e.getKey(), stored(n.space(), e.getValue()));
+            Row row = reads.get(a.table(), e.getKey());
+            if (row == null) {
+                return List.of();
+            }
+            Map<String, Bound> r = row(a.as(), new Bound(e.getKey(), shape, row));
+            return a.residual() == null || a.residual().holds(bindings(r)) ? List.of(r) : List.of();
+        });
+    }
+
     // ---- grouping ----
 
     /** One aggregate's running state. */
@@ -827,6 +982,7 @@ public final class Executor {
             case Physical.Expand x -> fetch(x.input(), rows, fetched, tables);
             case Physical.Distinct x -> fetch(x.input(), rows, fetched, tables);
             case Physical.Reach x -> fetch(x.input(), rows, fetched, tables);
+            case Physical.Nearest x -> fetch(x.input(), rows, fetched, tables);
             case Physical.Access a -> {
             }
         }

@@ -117,6 +117,7 @@ public final class Planner {
             case Rel.Expand x -> expand(build(x.input()), x);
             case Rel.Reach x -> reach(build(x.input()), x);
             case Rel.Distinct x -> distinct(build(x.input()), x.keys());
+            case Rel.Nearest x -> nearest(build(x.input()), x);
         };
     }
 
@@ -212,6 +213,7 @@ public final class Planner {
             case Physical.Expand x -> estimate(x.input()) > Long.MAX_VALUE / 4 ? Long.MAX_VALUE : estimate(x.input()) * 4;
             case Physical.Distinct x -> estimate(x.input());
             case Physical.Reach x -> estimate(x.input()) > Long.MAX_VALUE / 16 ? Long.MAX_VALUE : estimate(x.input()) * 16;
+            case Physical.Nearest x -> Math.min(x.k(), estimate(x.input()));
         };
     }
 
@@ -371,6 +373,43 @@ public final class Planner {
                 (Physical.Adjacency) chosen.path(), chosen.cost(), candidates);
     }
 
+    // ---- vectors ----
+
+    /** The shape of a nearest's score binding: one {@code float8} column, {@code score}. */
+    static final Shape SCORE = new Shape(List.of("score"), List.of(ColumnType.FLOAT8), null);
+
+    /**
+     * Analyses a nearest (slice 4 plan §7.7): its source is an entity source, its space resolves at the snapshot and
+     * applies to the source's type, and the query vector fits it. Its paths: each input row's vector by key; and, over
+     * a filtered scan of that type, every vector of the space's table with the filter applied to each entity.
+     */
+    private Physical nearest(Physical input, Rel.Nearest x) {
+        Shape s = input.scope().get(x.source());
+        if (s == null || !s.entity()) {
+            throw new EngineException("a nearest of " + x.source() + ", which is not an entity source here");
+        }
+        String table = s.table().def().name();
+        dev.vexelray.knowledge.api.EmbeddingDef space = Spaces.resolve(schema, x.space(), table, x.query());
+        Catalog.Table vectors = schema.table(space.storage(table))
+                .orElseThrow(() -> new EngineException("no vector table " + space.storage(table)));
+        long rows = estimate(input);
+        List<Physical.Candidate> candidates = new ArrayList<>();
+        candidates.add(new Physical.Candidate(new Physical.FlatInput(),
+                rows > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : 2 * rows));
+        if (input instanceof Physical.Access a && !(a.path() instanceof Physical.UnderScan)) {
+            candidates.add(new Physical.Candidate(new Physical.FlatSpace(), 2 * TABLE_SCAN));
+        }
+        int k = chooser.choose(candidates);
+        if (k < 0 || k >= candidates.size()) {
+            k = candidates.size() - 1;
+        }
+        Physical.Candidate chosen = candidates.get(k);
+        Map<String, Shape> scope = x.scoreAs() == null ? input.scope()
+                : merge(input.scope(), Map.of(x.scoreAs(), SCORE));
+        return new Physical.Nearest(input, x.source(), space, vectors, x.mode(), x.query(), x.k(), x.scoreAs(),
+                (Physical.VectorPath) chosen.path(), chosen.cost(), candidates, scope);
+    }
+
     private Physical distinct(Physical input, List<Expr> keys) {
         List<Compiled> compiled = new ArrayList<>();
         for (Expr k : keys) {
@@ -479,6 +518,7 @@ public final class Planner {
                 options.forEach(o -> collect(o, out));
             }
             case Expr.JsonPath(Expr json, List<Expr.Step> path, ColumnType as) -> collect(json, out);
+            case Expr.Similarity s -> out.add(s.source());
         }
     }
 
@@ -669,6 +709,7 @@ public final class Planner {
             case Physical.Expand x -> checkFetches(x.input(), top);
             case Physical.Distinct x -> checkFetches(x.input(), top);
             case Physical.Reach x -> checkFetches(x.input(), top);
+            case Physical.Nearest x -> checkFetches(x.input(), top);
             case Physical.Access a -> {
             }
         }
@@ -851,6 +892,7 @@ public final class Planner {
             case Expr.StartsWith(Expr a, Expr b) -> constant(a) && constant(b);
             case Expr.In(Expr v, List<Expr> options) -> constant(v) && options.stream().allMatch(Planner::constant);
             case Expr.JsonPath(Expr json, List<Expr.Step> path, ColumnType as) -> constant(json);
+            case Expr.Similarity s -> false;
         };
     }
 
@@ -860,20 +902,36 @@ public final class Planner {
         });
     }
 
-    /** The scope a node's expressions see: each source's columns; an empty source is the only one. */
-    static Scope scope(Map<String, Shape> sources) {
-        return (source, column) -> {
-            Shape s = source.isEmpty() && sources.size() == 1 ? sources.values().iterator().next() : sources.get(source);
-            ColumnType t = s == null ? null : s.type(column);
-            if (t == null) {
-                throw new ExprException("no column " + (source.isEmpty() ? "" : source + ".") + column
-                        + (source.isEmpty() && sources.size() > 1 ? ": name its source" : ""));
+    /**
+     * The scope a node's expressions see: each source's columns, an empty source being the only one; and a
+     * similarity checked against the spaces at the snapshot (slice 4 plan §7.7).
+     */
+    Scope scope(Map<String, Shape> sources) {
+        return new Scope() {
+            @Override
+            public ColumnType typeOf(String source, String column) {
+                Shape s = source.isEmpty() && sources.size() == 1 ? sources.values().iterator().next()
+                        : sources.get(source);
+                ColumnType t = s == null ? null : s.type(column);
+                if (t == null) {
+                    throw new ExprException("no column " + (source.isEmpty() ? "" : source + ".") + column
+                            + (source.isEmpty() && sources.size() > 1 ? ": name its source" : ""));
+                }
+                return t;
             }
-            return t;
+
+            @Override
+            public void similarity(Expr.Similarity x) {
+                Shape s = sources.get(x.source());
+                if (s == null || !s.entity()) {
+                    throw new ExprException("a similarity of " + x.source() + ", which is not an entity source here");
+                }
+                Spaces.resolve(schema, x.space(), s.table().def().name(), x.query());
+            }
         };
     }
 
-    private static Compiled compile(Expr e, Map<String, Shape> sources) {
+    private Compiled compile(Expr e, Map<String, Shape> sources) {
         try {
             return Compiler.compile(e, scope(sources));
         } catch (ExprException x) {
@@ -881,7 +939,7 @@ public final class Planner {
         }
     }
 
-    private static Compiled predicate(Expr e, Map<String, Shape> sources) {
+    private Compiled predicate(Expr e, Map<String, Shape> sources) {
         try {
             return Compiler.predicate(e, scope(sources));
         } catch (ExprException x) {
@@ -965,6 +1023,9 @@ public final class Planner {
                 }
                 yield new Plan("distinct", d.toString(), 0, List.of(explain(x.input())));
             }
+            case Physical.Nearest x -> new Plan("nearest", x.source() + " " + x.space().key() + " " + x.mode().text()
+                    + " k " + x.k() + " by " + describe(x.path(), x) + (x.scoreAs() == null ? "" : " as " + x.scoreAs()),
+                    x.cost(), List.of(explain(x.input())));
         };
     }
 
@@ -975,6 +1036,15 @@ public final class Planner {
             case Physical.UnderScan(Id ancestor) -> "under " + ancestor;
             case Physical.IndexScan(String index, KeyRange range) -> "index " + index + " " + describe(range, index, a);
             case Physical.Adjacency x -> describe(x, a.table());
+            case Physical.VectorPath x -> throw new IllegalStateException("a vector path on a scan");
+        };
+    }
+
+    /** A nearest's path, as {@code EXPLAIN} names it. */
+    public static String describe(Physical.VectorPath path, Physical.Nearest n) {
+        return switch (path) {
+            case Physical.FlatInput x -> "flat input";
+            case Physical.FlatSpace x -> "flat space " + n.vectors().def().name();
         };
     }
 

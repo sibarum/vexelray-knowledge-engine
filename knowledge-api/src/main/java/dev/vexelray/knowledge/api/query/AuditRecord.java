@@ -18,16 +18,26 @@ import java.util.List;
  * @param nanos     how long it ran, planning included
  * @param adjacencyReads how many adjacency paths its hops read, one per node and label and direction (slice 3 plan
  *                       §7.6): a reverse-index range, a subtree, or a reference column
+ * @param vectors   each vector search it ran (slice 4 plan §7.7): the version used, the mode, the path taken and how
+ *                  many vectors it scored, as {@code doc@v1 cosine flat input: 120 scored}
  */
 public record AuditRecord(String query, Timestamp snapshot, Plan plan, List<String> indexes,
-                          List<OperatorStats> operators, long rows, long nanos, long adjacencyReads) {
+                          List<OperatorStats> operators, long rows, long nanos, long adjacencyReads,
+                          List<String> vectors) {
 
     public AuditRecord {
         indexes = List.copyOf(indexes);
         operators = List.copyOf(operators);
+        vectors = List.copyOf(vectors);
     }
 
-    /** A record of a query that read no adjacency path. */
+    /** A record of a query that ran no vector search. */
+    public AuditRecord(String query, Timestamp snapshot, Plan plan, List<String> indexes, List<OperatorStats> operators,
+                       long rows, long nanos, long adjacencyReads) {
+        this(query, snapshot, plan, indexes, operators, rows, nanos, adjacencyReads, List.of());
+    }
+
+    /** A record of a query that read no adjacency path and ran no vector search. */
     public AuditRecord(String query, Timestamp snapshot, Plan plan, List<String> indexes, List<OperatorStats> operators,
                        long rows, long nanos) {
         this(query, snapshot, plan, indexes, operators, rows, nanos, 0);

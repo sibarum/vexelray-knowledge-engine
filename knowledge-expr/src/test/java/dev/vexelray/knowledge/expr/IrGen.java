@@ -5,6 +5,9 @@ import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Json;
 import dev.vexelray.knowledge.api.query.Expr;
 import dev.vexelray.knowledge.api.query.Rel;
+import dev.vexelray.knowledge.api.vector.ElementType;
+import dev.vexelray.knowledge.api.vector.ScoreMode;
+import dev.vexelray.knowledge.api.vector.Vec;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -90,7 +93,7 @@ final class IrGen {
 
     /** A random expression: well-formed IR, not necessarily well-typed. */
     static Expr expr(Random r, int depth) {
-        int kind = r.nextInt(depth > 0 ? 14 : 2);
+        int kind = r.nextInt(depth > 0 ? 15 : 2);
         return switch (kind) {
             case 0 -> new Expr.Col(r.nextBoolean() ? "" : name(r), name(r));
             case 1 -> {
@@ -107,6 +110,7 @@ final class IrGen {
             case 9 -> new Expr.Cast(expr(r, depth - 1), TYPES[r.nextInt(TYPES.length)]);
             case 10 -> new Expr.StartsWith(expr(r, depth - 1), expr(r, depth - 1));
             case 11 -> new Expr.In(expr(r, depth - 1), exprs(r, depth, 1));
+            case 12 -> new Expr.Similarity(pick(r, ScoreMode.values()), space(r), name(r), vec(r));
             default -> {
                 List<Expr.Step> path = new ArrayList<>();
                 for (int i = r.nextInt(3); i > 0; i--) {
@@ -128,7 +132,7 @@ final class IrGen {
     }
 
     static Rel rel(Random r, int depth) {
-        int kind = r.nextInt(depth > 0 ? 16 : 2);
+        int kind = r.nextInt(depth > 0 ? 17 : 2);
         return switch (kind) {
             case 0 -> new Rel.Scan(name(r), name(r));
             case 1 -> new Rel.Under(name(r), name(r), expr(r, 1));
@@ -172,12 +176,53 @@ final class IrGen {
                         node.equals(d) ? null : d);
             }
             case 13 -> new Rel.Distinct(rel(r, depth - 1), exprs(r, 1, 1));
+            case 14 -> {
+                String source = name(r);
+                String score = r.nextBoolean() ? null : name(r);
+                yield new Rel.Nearest(rel(r, depth - 1), source, space(r), pick(r, ScoreMode.values()), vec(r),
+                        pick(r, 1L, 10L, Long.MAX_VALUE), source.equals(score) ? null : score);
+            }
             default -> {
                 List<Rel.FetchPath> paths = new ArrayList<>();
                 for (int i = 1 + r.nextInt(2); i > 0; i--) {
                     paths.add(new Rel.FetchPath(name(r), r.nextBoolean() ? List.of(name(r)) : List.of(name(r), name(r))));
                 }
                 yield new Rel.Fetch(rel(r, depth - 1), paths);
+            }
+        };
+    }
+
+    /** An embedding space's name: a base, or a key. */
+    static String space(Random r) {
+        return pick(r, "doc", "doc@v1", "a_b@2024_06", "_@x");
+    }
+
+    /** A vector of each element type, 1 to 9 dimensions, with zeros, negative zeros and extremes. */
+    static Vec vec(Random r) {
+        int dims = 1 + r.nextInt(9);
+        return switch (pick(r, ElementType.values())) {
+            case FLOAT32 -> {
+                float[] f = new float[dims];
+                for (int i = 0; i < dims; i++) {
+                    f[i] = pick(r, 0f, -0f, 1f, -2.5f, Float.MAX_VALUE, Float.MIN_VALUE, (float) r.nextGaussian());
+                }
+                yield Vec.float32(f);
+            }
+            case FLOAT16 -> {
+                short[] h = new short[dims];
+                for (int i = 0; i < dims; i++) {
+                    short s;
+                    do {
+                        s = (short) r.nextInt();
+                    } while (!Float.isFinite(Float.float16ToFloat(s)));
+                    h[i] = s;
+                }
+                yield Vec.float16(h);
+            }
+            case INT8 -> {
+                byte[] b = new byte[dims];
+                r.nextBytes(b);
+                yield Vec.int8(pick(r, 1f, 0.01f, Float.MIN_VALUE, 3e38f), b);
             }
         };
     }

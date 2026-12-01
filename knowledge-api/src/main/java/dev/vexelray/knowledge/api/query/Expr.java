@@ -141,6 +141,25 @@ public sealed interface Expr {
         }
     }
 
+    /**
+     * The score of {@code source}'s vector in the embedding space {@code space} against {@code query}, in
+     * {@code mode} (slice 4 plan §6): a {@code float8} holding a {@code float32}, computed as
+     * {@code score(stored, query)} by the reference kernels. {@code null} when the entity has no vector in the space,
+     * or the mode gives a zero vector no score. A similarity ranks higher-is-better, a distance lower-is-better.
+     *
+     * @param space  a key ({@code doc@v1}), or a base name ({@code doc}) for its default version at the snapshot
+     * @param source an entity source of a type the space applies to
+     * @param query  of the space's element type and dimensions
+     */
+    record Similarity(dev.vexelray.knowledge.api.vector.ScoreMode mode, String space, String source,
+                      dev.vexelray.knowledge.api.vector.Vec query) implements Expr {
+        public Similarity {
+            Rel.nonNull(mode, query);
+            Rel.checkSpace(space);
+            Rel.checkName("source", source);
+        }
+    }
+
     /** One step of a path into a {@code json} value: an object's field, or an array's element (from 0). */
     sealed interface Step {
     }

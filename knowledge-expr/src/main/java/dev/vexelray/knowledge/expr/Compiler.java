@@ -90,6 +90,10 @@ public final class Compiler {
                 });
             }
             case Expr.In in -> membership(in, scope);
+            case Expr.Similarity s -> {
+                scope.similarity(s);
+                yield new Compiled(expr, ColumnType.FLOAT8, row -> row.similarity(s));
+            }
             case Expr.JsonPath p -> {
                 Node json = typed(p.json(), ColumnType.JSON, scope).node();
                 List<Expr.Step> path = p.path();

@@ -58,6 +58,21 @@ public sealed interface Physical {
     record BySubtree() implements Adjacency {
     }
 
+    /** How a nearest-neighbour search finds its candidates (slice 4 plan §7.7): flat, for now, two ways. */
+    sealed interface VectorPath extends Path {
+    }
+
+    /** Each row of the input, its entity's vector looked up by key: any input. */
+    record FlatInput() implements VectorPath {
+    }
+
+    /**
+     * Every vector of the space's table for the entity type, in storage order, each entity looked up by ID and the
+     * input's predicate applied whole: for an input that is a filtered scan of that type.
+     */
+    record FlatSpace() implements VectorPath {
+    }
+
     /** A way the planner could read a table, and its estimated cost. */
     record Candidate(Path path, long cost) {
     }
@@ -188,6 +203,20 @@ public sealed interface Physical {
         public Map<String, Shape> scope() {
             return input.scope();
         }
+    }
+
+    /**
+     * The {@code k} best rows of {@code input} by the score of {@code source}'s vector in {@code space} (resolved at
+     * the snapshot) against {@code query} (slice 4 plan §7.7): best first, equal scores by entity ID, then as they
+     * came; rows with no vector or no score left out. The score is bound as {@code scoreAs} if it is not null.
+     *
+     * @param vectors    the space's vector table for the source's entity type
+     * @param candidates every path it could have read by; {@code path} is one of them
+     */
+    record Nearest(Physical input, String source, dev.vexelray.knowledge.api.EmbeddingDef space,
+                   Catalog.Table vectors, dev.vexelray.knowledge.api.vector.ScoreMode mode,
+                   dev.vexelray.knowledge.api.vector.Vec query, long k, String scoreAs, VectorPath path, long cost,
+                   List<Candidate> candidates, Map<String, Shape> scope) implements Physical {
     }
 
     /**

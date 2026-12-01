@@ -245,6 +245,52 @@ public sealed interface Rel {
         }
     }
 
+    /**
+     * The {@code k} best rows of {@code input} by the score of {@code source}'s vector in {@code space} against
+     * {@code query} in {@code mode} (slice 4 plan §6), best first, equal scores by entity ID, then as they came. A row
+     * whose entity has no vector, or no score in the mode (a zero vector under {@code cosine}), is left out.
+     *
+     * @param space   a key ({@code doc@v1}), or a base name ({@code doc}) for its default version at the snapshot
+     * @param k       at least 1; at most {@code query.maxRows} when it runs
+     * @param scoreAs the score's binding, one {@code float8} column {@code score}, or {@code null} to bind none
+     */
+    record Nearest(Rel input, String source, String space, dev.vexelray.knowledge.api.vector.ScoreMode mode,
+                   dev.vexelray.knowledge.api.vector.Vec query, long k, String scoreAs) implements Rel {
+        public Nearest {
+            nonNull(input, mode, query);
+            checkName("source", source);
+            checkSpace(space);
+            if (k < 1) {
+                throw new IllegalArgumentException("the nearest " + k + ": k is at least 1");
+            }
+            if (scoreAs != null) {
+                checkName("source", scoreAs);
+                if (scoreAs.equals(source)) {
+                    throw new IllegalArgumentException("a nearest binds its score as its source's name: " + source);
+                }
+            }
+        }
+    }
+
+    /**
+     * Checks an embedding space's name: a base name, or a key {@code <base>@<version>}, the version lower-case
+     * letters, digits and underscores.
+     */
+    static void checkSpace(String space) {
+        if (space == null) {
+            throw new IllegalArgumentException("bad embedding space name: null");
+        }
+        int at = space.indexOf('@');
+        checkName("embedding space", at < 0 ? space : space.substring(0, at));
+        if (at >= 0) {
+            String version = space.substring(at + 1);
+            if (version.isEmpty() || version.length() > 128 || !version.chars().allMatch(c -> c == '_'
+                    || c >= 'a' && c <= 'z' || c >= '0' && c <= '9')) {
+                throw new IllegalArgumentException("bad embedding space name: " + space);
+            }
+        }
+    }
+
     /** A traversal's labels: at least one, distinct, each a name or {@code <table>.<column>}. */
     private static List<String> checkLabels(List<String> labels) {
         labels = List.copyOf(labels);

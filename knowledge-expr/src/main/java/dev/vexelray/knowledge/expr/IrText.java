@@ -5,11 +5,15 @@ import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Json;
 import dev.vexelray.knowledge.api.query.Expr;
 import dev.vexelray.knowledge.api.query.Rel;
+import dev.vexelray.knowledge.api.vector.ElementType;
+import dev.vexelray.knowledge.api.vector.ScoreMode;
+import dev.vexelray.knowledge.api.vector.Vec;
 
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -43,6 +47,10 @@ import java.util.UUID;
  *   (expand rel source graph (label ...) out|in|both edge-as|- node-as inner|left)
  *   (reach rel source graph (label ...) out|in|both min max node-as depth-as|-)
  *   (distinct rel expr ...)
+ * vectors (slice 4 plan §6); a space is a key (doc@v1) or a base name (doc)
+ *   (vec float32|float16|int8 dims "base64")       a vector: its stored encoding, base64
+ *   (similarity dot|cosine|l2|l2_unit space source vec)
+ *   (nearest rel source space dot|cosine|l2|l2_unit vec k score-as|-)
  * </pre>
  */
 public final class IrText {
@@ -106,6 +114,12 @@ public final class IrText {
                 all.add(in.value());
                 all.addAll(in.options());
                 form(out, "in", all);
+            }
+            case Expr.Similarity s -> {
+                out.append("(similarity ").append(lower(s.mode())).append(' ').append(s.space()).append(' ')
+                        .append(s.source()).append(' ');
+                vec(out, s.query());
+                out.append(')');
             }
             case Expr.JsonPath p -> {
                 out.append("(get ");
@@ -281,6 +295,14 @@ public final class IrText {
                         .append(' ').append(x.max()).append(' ').append(x.nodeAs()).append(' ')
                         .append(x.depthAs() == null ? ABSENT : x.depthAs()).append(')');
             }
+            case Rel.Nearest x -> {
+                out.append("(nearest ");
+                rel(out, x.input());
+                out.append(' ').append(x.source()).append(' ').append(x.space()).append(' ').append(lower(x.mode()))
+                        .append(' ');
+                vec(out, x.query());
+                out.append(' ').append(x.k()).append(' ').append(x.scoreAs() == null ? ABSENT : x.scoreAs()).append(')');
+            }
             case Rel.Distinct x -> {
                 out.append("(distinct ");
                 rel(out, x.input());
@@ -303,6 +325,17 @@ public final class IrText {
                 out.append(')');
             }
         }
+    }
+
+    private static String lower(Enum<?> e) {
+        return e.name().toLowerCase(Locale.ROOT);
+    }
+
+    /** A vector: its element type, dimensions and stored encoding in base64. */
+    private static void vec(StringBuilder out, Vec v) {
+        out.append("(vec ").append(lower(v.type())).append(' ').append(v.dims()).append(' ');
+        quote(out, Base64.getEncoder().encodeToString(v.encoded()));
+        out.append(')');
     }
 
     /** What the text form writes for a binding a traversal leaves out: not a name, so never one. */
@@ -558,6 +591,11 @@ public final class IrText {
                 }
                 yield new Expr.In(expr(it.get(1)), exprs(it.subList(2, it.size())));
             }
+            case "similarity" -> {
+                arity(l, 5);
+                yield new Expr.Similarity(enumOf(ScoreMode.values(), it.get(1)), word(it.get(2), "a space"),
+                        word(it.get(3), "a source"), vec(it.get(4)));
+            }
             case "get" -> {
                 if (it.size() < 3) {
                     throw bad(l, "get needs a value and a type");
@@ -789,6 +827,11 @@ public final class IrText {
                         labels(it.get(4)), enumOf(Rel.Direction.values(), it.get(5)), integer(it.get(6)),
                         integer(it.get(7)), word(it.get(8), "a name"), optional(it.get(9)));
             }
+            case "nearest" -> {
+                arity(l, 8);
+                yield new Rel.Nearest(rel(it.get(1)), word(it.get(2), "a source"), word(it.get(3), "a space"),
+                        enumOf(ScoreMode.values(), it.get(4)), vec(it.get(5)), longValue(it.get(6)), optional(it.get(7)));
+            }
             case "distinct" -> {
                 if (it.size() < 3) {
                     throw bad(l, "distinct needs keys");
@@ -797,6 +840,24 @@ public final class IrText {
             }
             default -> throw bad(it.getFirst(), "unknown relation " + op);
         };
+    }
+
+    /** A vector: (vec type dims "base64"). */
+    private static Vec vec(Sx sx) {
+        Lst l = list(sx, "(vec type dims \"base64\")");
+        arity(l, 4);
+        if (!word(l.items().getFirst(), "vec").equals("vec")) {
+            throw bad(l, "expected (vec type dims \"base64\")");
+        }
+        ElementType type = enumOf(ElementType.values(), l.items().get(1));
+        int dims = integer(l.items().get(2));
+        byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(string(l.items().get(3), "base64"));
+        } catch (IllegalArgumentException e) {
+            throw bad(l.items().get(3), "not base64");
+        }
+        return Vec.decode(type, dims, bytes);
     }
 
     private static List<String> labels(Sx sx) {

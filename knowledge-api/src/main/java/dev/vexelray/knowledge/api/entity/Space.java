@@ -20,4 +20,11 @@ public record Space<T>(SpaceType space, EntityType<T> entity) {
     public String key() {
         return space.embedding().key();
     }
+
+    /** The score of the stage's entity's vector in this space against {@code query}, for {@code orderBy} and {@code where}. */
+    public Score<T> similarity(dev.vexelray.knowledge.api.vector.ScoreMode mode,
+                               dev.vexelray.knowledge.api.vector.Vec query) {
+        return new Score<>(new dev.vexelray.knowledge.api.query.Expr.Similarity(mode, key(), entity.table().name(),
+                query));
+    }
 }

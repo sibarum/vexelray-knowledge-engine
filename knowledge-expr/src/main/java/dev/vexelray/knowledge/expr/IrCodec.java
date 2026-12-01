@@ -4,6 +4,9 @@ import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.query.Expr;
 import dev.vexelray.knowledge.api.query.Rel;
+import dev.vexelray.knowledge.api.vector.ElementType;
+import dev.vexelray.knowledge.api.vector.ScoreMode;
+import dev.vexelray.knowledge.api.vector.Vec;
 import dev.vexelray.knowledge.encoding.ByteReader;
 import dev.vexelray.knowledge.encoding.ByteWriter;
 import dev.vexelray.knowledge.encoding.MalformedException;
@@ -24,6 +27,7 @@ import java.util.List;
  * list      a varint count, the items
  * enum      a byte (each constant's code is permanent, below)
  * literal   the type code, then a varint length and the value as a one-column row ({@link RowCodec})
+ * vector    the element type's code, a varint dimension count, then a varint length and its stored encoding
  * </pre>
  *
  * Every tag and enum code here is permanent: a new node or constant takes a new code. Reading checks everything the
@@ -51,6 +55,7 @@ public final class IrCodec {
     private static final int STARTS_WITH = 11;
     private static final int IN = 12;
     private static final int JSON_PATH = 13;
+    private static final int SIMILARITY = 14;
     private static final int FIELD = 1;
     private static final int INDEX = 2;
 
@@ -70,6 +75,7 @@ public final class IrCodec {
     private static final int EXPAND = 44;
     private static final int REACH = 45;
     private static final int DISTINCT = 46;
+    private static final int NEAREST = 47;
 
     private static final Expr.CmpOp[] CMP_OPS = {Expr.CmpOp.EQ, Expr.CmpOp.NE, Expr.CmpOp.LT, Expr.CmpOp.LE,
             Expr.CmpOp.GT, Expr.CmpOp.GE};
@@ -77,6 +83,7 @@ public final class IrCodec {
             Expr.ArithOp.DIV, Expr.ArithOp.MOD};
     private static final Rel.JoinKind[] JOIN_KINDS = {Rel.JoinKind.INNER, Rel.JoinKind.LEFT};
     private static final Rel.Direction[] DIRECTIONS = {Rel.Direction.OUT, Rel.Direction.IN, Rel.Direction.BOTH};
+    private static final ScoreMode[] SCORE_MODES = {ScoreMode.DOT, ScoreMode.COSINE, ScoreMode.L2, ScoreMode.L2_UNIT};
     private static final Rel.AggFn[] AGG_FNS = {Rel.AggFn.COUNT, Rel.AggFn.SUM, Rel.AggFn.MIN, Rel.AggFn.MAX,
             Rel.AggFn.AVG};
 
@@ -193,6 +200,13 @@ public final class IrCodec {
                 expr(out.writeByte(IN), in.value());
                 exprs(out, in.options());
             }
+            case Expr.Similarity s -> {
+                out.writeByte(SIMILARITY);
+                out.writeByte(code(SCORE_MODES, s.mode()));
+                text(out, s.space());
+                text(out, s.source());
+                vec(out, s.query());
+            }
             case Expr.JsonPath p -> {
                 expr(out.writeByte(JSON_PATH), p.json());
                 Varint.write(out, p.path().size());
@@ -307,6 +321,15 @@ public final class IrCodec {
                 text(out, x.nodeAs());
                 optional(out, x.depthAs());
             }
+            case Rel.Nearest x -> {
+                rel(out.writeByte(NEAREST), x.input());
+                text(out, x.source());
+                text(out, x.space());
+                out.writeByte(code(SCORE_MODES, x.mode()));
+                vec(out, x.query());
+                Varint.write(out, x.k());
+                optional(out, x.scoreAs());
+            }
             case Rel.Distinct x -> {
                 rel(out.writeByte(DISTINCT), x.input());
                 exprs(out, x.keys());
@@ -323,6 +346,14 @@ public final class IrCodec {
                 }
             }
         }
+    }
+
+    private static void vec(ByteWriter out, Vec v) {
+        out.writeByte(v.type().code());
+        Varint.write(out, v.dims());
+        byte[] b = v.encoded();
+        Varint.write(out, b.length);
+        out.writeBytes(b);
     }
 
     private static void labels(ByteWriter out, List<String> labels) {
@@ -392,6 +423,7 @@ public final class IrCodec {
             case CAST -> new Expr.Cast(expr(in, d), type(in));
             case STARTS_WITH -> new Expr.StartsWith(expr(in, d), expr(in, d));
             case IN -> new Expr.In(expr(in, d), exprs(in, d));
+            case SIMILARITY -> new Expr.Similarity(of(SCORE_MODES, in), text(in), text(in), vec(in));
             case JSON_PATH -> {
                 Expr json = expr(in, d);
                 int n = Varint.readLength(in, in.remaining());
@@ -487,8 +519,23 @@ public final class IrCodec {
             case REACH -> new Rel.Reach(rel(in, d), text(in), text(in), labels(in), of(DIRECTIONS, in), depth(in),
                     depth(in), text(in), optional(in));
             case DISTINCT -> new Rel.Distinct(rel(in, d), exprs(in, d));
+            case NEAREST -> new Rel.Nearest(rel(in, d), text(in), text(in), of(SCORE_MODES, in), vec(in), Varint.read(in),
+                    optional(in));
             default -> throw new MalformedException("relation tag " + tag);
         };
+    }
+
+    private static Vec vec(ByteReader in) {
+        int code = in.readByte();
+        ElementType type;
+        try {
+            type = ElementType.ofCode(code);
+        } catch (IllegalArgumentException e) {
+            throw new MalformedException("element type code " + code);
+        }
+        int dims = Varint.readLength(in, Vec.MAX_DIMENSIONS);
+        int n = Varint.readLength(in, in.remaining());
+        return Vec.decode(type, dims, in.readBytes(n));
     }
 
     private static List<String> labels(ByteReader in) {
