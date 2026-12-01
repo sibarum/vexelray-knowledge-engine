@@ -67,11 +67,40 @@ rational structure the value has. Candidate uses, most practical first:
    PQ and RaBitQ, and check that E₈ results are bit-identical across runs and thread counts. *Kill:* E₈ well short of
    RaBitQ at equal bytes; then keep the determinism goal with a simpler exact integer codec.
 
-## 5. Lemmas for [proofs/](../../proofs/README.md), if it goes ahead
+## 5. What to prove in [proofs/](../../proofs/README.md), if it goes ahead
 
-1. Truncating a Stern–Brocot path at a convergent p_k/q_k leaves error at most 1/(q_k q_{k+1}).
-2. The conjugate-norm bound of §2 in 1D, then for hyperplanes with ℤ[φ] normals in d dimensions.
-3. From 2: points of denominator ≤ Q closer than some r(Q) share a cell of at least one partition.
+None of this is required: the repo requires proofs only for protocol changes, and a vector index is not one (slice 4
+treats the flat evaluator as the specification). These are proved because the index makes guarantees that tests can
+only sample. Definitions are computable, as in `Model.lean`, so they double as oracles for the Java tests.
+
+**Tier 1: the contract, before any Java.**
+
+1. **The codec is correct.** The Stern–Brocot encoder and decoder are computable functions; decoding a truncated path
+   gives a convergent or semiconvergent of the input; the error is at most 1/(q_k q_{k+1}); and code order matches
+   numeric order, which bucket prefixes and range scans depend on. Mathlib's continued fractions and their
+   convergent error bounds should carry most of it.
+2. **The tree's shape depends only on its contents.** With fixed split points and "split when count > B", the tree is
+   a function of the set of points, not of insertion order (the analogue of `prepare_perm` / `step_perm` in
+   `Batch.lean`), so every replica builds the same tree. Deleting a point undoes inserting it.
+3. **Pruning never drops a true neighbour.** The lower bound on the distance from a query to anything in a cell never
+   exceeds the true distance, so exact branch-and-bound search returns exactly flat's top-k, ties broken by entity
+   ID.
+4. **Visibility.** What the index returns, filtered at snapshot S, equals flat at S.
+
+**Tier 2: the new claims, before relying on them.** Only after experiment 1 (§4) succeeds.
+
+5. **The conjugate-norm bound in 1D:** for β ∈ ℚ(√5) \ ℚ there is an explicit c > 0 with |β − p/q| ≥ c/q² for every
+   p/q (the norm from Mathlib's `Zsqrtd`). Proved before anything says "no blind spots".
+6. **The d-dimensional version**, for hyperplane boundaries with ℤ[φ] normals. Unchecked; the likeliest to fail or
+   need extra conditions.
+7. **Coverage:** stored points of denominator ≤ Q closer than r(Q) share a cell of at least one partition.
+
+**Tier 3: measured, not proved.** Recall, and E₈ against RaBitQ, are empirical. The routing signal and the
+Lévy / Gauss–Kuzmin rates are ergodic theory, mostly absent from Mathlib: a large project for a heuristic. The E₈
+decoder's correctness (it returns a nearest lattice point) is provable and finite, worth it only if experiment 3
+adopts E₈.
+
+**Order:** tier 1 alongside the first slice plan; the 2D experiment before tier 2.
 
 ## 6. The point of it
 
