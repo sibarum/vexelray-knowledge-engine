@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnDef;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.DeleteRule;
+import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.EdgeDef;
 import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.IndexDef;
@@ -11,6 +12,9 @@ import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.query.Expr;
+import dev.vexelray.knowledge.api.vector.ElementType;
+import dev.vexelray.knowledge.api.vector.EmbeddingState;
+import dev.vexelray.knowledge.api.vector.ScoreMode;
 import dev.vexelray.knowledge.expr.ExprException;
 import dev.vexelray.knowledge.expr.IrCodec;
 import dev.vexelray.knowledge.expr.IrText;
@@ -39,6 +43,10 @@ import java.util.Optional;
  *
  * <p>Graphs (slice 3 plan §7.3) are rows of {@code $graph}, keyed by name: a graph holds no data, so it has no
  * object id.
+ *
+ * <p>Embedding spaces (slice 4 plan §7.2) are rows of {@code $embedding}, keyed by key, holding the definition and
+ * the state. A space's vectors are in its system tables ({@code $vec:<key>:<table>}), which are tables like any other
+ * in {@code $table}: extensions of the entity tables the space applies to.
  *
  * <p>Slice 1 keeps a table's whole definition in its {@code $table} row, rather than splitting columns and indexes
  * into {@code $column} and {@code $index}: the definition is only ever read and written whole.
@@ -98,12 +106,29 @@ public final class Catalog {
         }
     }
 
-    /** The schema at one moment: its tables, and its graphs by name. */
-    public record Schema(Map<String, Table> byName, Map<Integer, Table> byId, Map<String, GraphDef> graphs) {
+    /** The schema at one moment: its tables, its graphs by name, and its embedding spaces by key. */
+    public record Schema(Map<String, Table> byName, Map<Integer, Table> byId, Map<String, GraphDef> graphs,
+                         Map<String, EmbeddingDef> embeddings) {
 
-        /** A schema without graphs. */
+        /** A schema without graphs or spaces. */
         public Schema(Map<String, Table> byName, Map<Integer, Table> byId) {
-            this(byName, byId, Map.of());
+            this(byName, byId, Map.of(), Map.of());
+        }
+
+        /** A schema without spaces. */
+        public Schema(Map<String, Table> byName, Map<Integer, Table> byId, Map<String, GraphDef> graphs) {
+            this(byName, byId, graphs, Map.of());
+        }
+
+        /** The space with key {@code key}, in its state at this moment. */
+        public Optional<EmbeddingDef> embedding(String key) {
+            return Optional.ofNullable(embeddings.get(key));
+        }
+
+        /** The keys of the spaces applying to the table {@code table}, sorted. */
+        public List<String> embeddingsOn(String table) {
+            return embeddings.values().stream().filter(e -> e.tables().contains(table)).map(EmbeddingDef::key)
+                    .sorted().toList();
         }
 
         public Optional<Table> table(String name) {
@@ -185,10 +210,12 @@ public final class Catalog {
     private static final int FORMAT = 6;
     /** The format of a {@code $graph} row. */
     private static final int GRAPH_FORMAT = 1;
+    /** The format of an {@code $embedding} row. */
+    private static final int EMBEDDING_FORMAT = 1;
 
     /**
      * Decoded schemas by their version: the commit timestamp of every visible $table row, in key order, then of every
-     * visible $graph row.
+     * visible $graph row, then of every visible $embedding row.
      */
     private final Map<List<List<Timestamp>>, Schema> cache = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
@@ -217,7 +244,15 @@ public final class Catalog {
                 graphVersion.add(c.ts());
             }
         }
-        List<List<Timestamp>> key = List.of(version, graphVersion);
+        List<byte[]> embeddingRows = new ArrayList<>();
+        List<Timestamp> embeddingVersion = new ArrayList<>();
+        try (VersionStore.Cursor c = store.scan(SystemObjects.EMBEDDING, new byte[0], null, at)) {
+            while (c.next()) {
+                embeddingRows.add(c.value());
+                embeddingVersion.add(c.ts());
+            }
+        }
+        List<List<Timestamp>> key = List.of(version, graphVersion, embeddingVersion);
         synchronized (cache) {
             Schema cached = cache.get(key);
             if (cached != null) {
@@ -236,7 +271,12 @@ public final class Catalog {
             GraphDef g = decodeGraph(row);
             graphs.put(g.name(), g);
         }
-        Schema s = new Schema(Map.copyOf(byName), Map.copyOf(byId), Map.copyOf(graphs));
+        Map<String, EmbeddingDef> embeddings = new HashMap<>();
+        for (byte[] row : embeddingRows) {
+            EmbeddingDef e = decodeEmbedding(row);
+            embeddings.put(e.key(), e);
+        }
+        Schema s = new Schema(Map.copyOf(byName), Map.copyOf(byId), Map.copyOf(graphs), Map.copyOf(embeddings));
         synchronized (cache) {
             cache.put(key, s);
         }
@@ -451,6 +491,87 @@ public final class Catalog {
             return new GraphDef(name, nodes, labels);
         } catch (MalformedException | IllegalArgumentException e) {
             throw new StoreCorruptedException("a $graph row: " + e.getMessage());
+        }
+    }
+
+    /** A space's key in {@code $embedding}: its key. */
+    static byte[] embeddingKey(String key) {
+        return Keys.encode(List.of(ColumnType.TEXT), List.of(key));
+    }
+
+    /**
+     * A space's {@code $embedding} row, format 1: its key; its tables and sources; its element type's code and its
+     * dimensions; whether it is synchronous; each HNSW index's metric (by name), m and efConstruction; whether it has a
+     * threshold, and the threshold's bits; its state (by name).
+     */
+    static byte[] encodeEmbedding(EmbeddingDef e) {
+        ByteWriter out = new ByteWriter();
+        Varint.write(out, EMBEDDING_FORMAT);
+        text(out, e.key());
+        Varint.write(out, e.tables().size());
+        e.tables().forEach(t -> text(out, t));
+        Varint.write(out, e.sources().size());
+        e.sources().forEach(s -> text(out, s));
+        Varint.write(out, e.type().code());
+        Varint.write(out, e.dims());
+        Varint.write(out, e.synchronous() ? 1 : 0);
+        Varint.write(out, e.indexes().size());
+        for (EmbeddingDef.Hnsw h : e.indexes()) {
+            text(out, h.metric().name());
+            Varint.write(out, h.m());
+            Varint.write(out, h.efConstruction());
+        }
+        Varint.write(out, e.threshold() == null ? 0 : 1);
+        if (e.threshold() != null) {
+            long bits = Double.doubleToRawLongBits(e.threshold());
+            for (int i = 0; i < 8; i++) {
+                out.writeBytes(new byte[] {(byte) (bits >>> (8 * i))});
+            }
+        }
+        text(out, e.state().name());
+        return out.toByteArray();
+    }
+
+    static EmbeddingDef decodeEmbedding(byte[] row) throws StoreCorruptedException {
+        try {
+            ByteReader in = new ByteReader(row);
+            long format = Varint.read(in);
+            if (format != EMBEDDING_FORMAT) {
+                throw new StoreCorruptedException("an $embedding row has format " + format);
+            }
+            String key = text(in);
+            List<String> tables = new ArrayList<>();
+            for (int n = Varint.readLength(in, in.remaining()); n > 0; n--) {
+                tables.add(text(in));
+            }
+            List<String> sources = new ArrayList<>();
+            for (int n = Varint.readLength(in, in.remaining()); n > 0; n--) {
+                sources.add(text(in));
+            }
+            ElementType type = ElementType.ofCode((int) Varint.read(in));
+            int dims = (int) Varint.read(in);
+            boolean synchronous = Varint.read(in) != 0;
+            List<EmbeddingDef.Hnsw> indexes = new ArrayList<>();
+            for (int n = Varint.readLength(in, in.remaining()); n > 0; n--) {
+                ScoreMode metric = ScoreMode.valueOf(text(in));
+                indexes.add(new EmbeddingDef.Hnsw(metric, (int) Varint.read(in), (int) Varint.read(in)));
+            }
+            Double threshold = null;
+            if (Varint.read(in) != 0) {
+                byte[] b = in.readBytes(8);
+                long bits = 0;
+                for (int i = 0; i < 8; i++) {
+                    bits |= (b[i] & 0xFFL) << (8 * i);
+                }
+                threshold = Double.longBitsToDouble(bits);
+            }
+            EmbeddingState state = EmbeddingState.valueOf(text(in));
+            if (in.hasRemaining()) {
+                throw new StoreCorruptedException("bytes after an $embedding row");
+            }
+            return new EmbeddingDef(key, tables, sources, type, dims, synchronous, indexes, threshold, state);
+        } catch (MalformedException | IllegalArgumentException e) {
+            throw new StoreCorruptedException("an $embedding row: " + e.getMessage());
         }
     }
 

@@ -39,7 +39,7 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
                        List<CheckDef> checks, String parent, String extensionOf, EdgeDef edge) {
 
     public TableDef {
-        Names.check("table", name);
+        Names.checkTable(name);
         columns = List.copyOf(columns);
         indexes = List.copyOf(indexes);
         references = List.copyOf(references);
@@ -156,6 +156,11 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
     /** Whether rows are keyed by their parent's key, then their own ID. */
     public boolean hierarchical() {
         return parent != null;
+    }
+
+    /** Whether this is a system table, made by the engine (its name begins with {@code $}): no user may change it. */
+    public boolean isSystem() {
+        return name.startsWith("$");
     }
 
     /** Whether rows are edges, with a source and a target. */
@@ -281,7 +286,7 @@ public record TableDef(String name, List<ColumnDef> columns, List<IndexDef> inde
         private String target;
 
         private Builder(String name) {
-            Names.check("table", name);
+            Names.checkTable(name);
             this.name = name;
         }
 

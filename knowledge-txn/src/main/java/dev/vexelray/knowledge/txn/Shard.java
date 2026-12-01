@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.IndexDef;
@@ -16,6 +17,7 @@ import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.GraphType;
+import dev.vexelray.knowledge.api.entity.SpaceType;
 import dev.vexelray.knowledge.api.entity.Schema;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.expr.Compiled;
@@ -172,6 +174,9 @@ public final class Shard implements AutoCloseable {
         List<CommitRequest.ReadItem> guards = new ArrayList<>();
         switch (ddl) {
             case Ddl.CreateTable(TableDef def) -> {
+                if (def.isSystem()) {
+                    throw new EngineException("table " + def.name() + ": a name beginning with $ is the engine's");
+                }
                 if (schema.table(def.name()).isPresent()) {
                     throw new EngineException("table " + def.name() + " exists");
                 }
@@ -192,7 +197,13 @@ public final class Shard implements AutoCloseable {
                         Catalog.sequenceValue(id + objects(def))));
             }
             case Ddl.DropTable(String name) -> {
-                Catalog.Table t = table(schema, name);
+                Catalog.Table t = userTable(schema, name);
+                guards.add(new CommitRequest.RangeRead(SystemObjects.EMBEDDING, new byte[0], null));
+                List<String> spaces = schema.embeddingsOn(name);
+                if (!spaces.isEmpty()) {
+                    throw new EngineException("table " + name + " has embedding space " + String.join(", ", spaces)
+                            + "; drop the space first");
+                }
                 for (Map.Entry<Catalog.Table, RefDef> e : schema.referencesTo(name)) {
                     if (e.getKey().id() != t.id()) {
                         throw new EngineException("table " + name + " is referenced by " + e.getKey().def().name()
@@ -210,13 +221,13 @@ public final class Shard implements AutoCloseable {
                 writes.add(CommitRecord.Write.delete(SystemObjects.TABLE, t.catalogKey()));
             }
             case Ddl.AddColumn(String name, String column, ColumnType type) -> {
-                Catalog.Table t = table(schema, name);
+                Catalog.Table t = userTable(schema, name);
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
                         Catalog.encode(new Catalog.Table(t.id(), t.def().withColumn(column, type), t.indexIds(),
                                 t.idIndexId(), t.building()))));
             }
             case Ddl.AddIndex(String name, IndexDef index) -> {
-                Catalog.Table t = table(schema, name);
+                Catalog.Table t = userTable(schema, name);
                 if (schema.index(index.name()).isPresent()) {
                     throw new EngineException("an index named " + index.name() + " exists");
                 }
@@ -240,7 +251,7 @@ public final class Shard implements AutoCloseable {
                 builds.add(builder.expect(t.id(), index.name()));
             }
             case Ddl.AddCheck(String name, CheckDef check) -> {
-                Catalog.Table t = table(schema, name);
+                Catalog.Table t = userTable(schema, name);
                 TableDef def;
                 try {
                     def = t.def().withCheck(check);
@@ -277,9 +288,55 @@ public final class Shard implements AutoCloseable {
                 }
                 writes.add(CommitRecord.Write.delete(SystemObjects.GRAPH, Catalog.graphKey(name)));
             }
+            case Ddl.CreateEmbedding(EmbeddingDef space) -> {
+                if (schema.embedding(space.key()).isPresent()) {
+                    throw new EngineException("embedding " + space.key() + " exists");
+                }
+                List<String> problems = Registration.validate(space, n -> schema.table(n).map(Catalog.Table::def)
+                        .orElse(null));
+                if (!problems.isEmpty()) {
+                    throw new EngineException(String.join("; ", problems));
+                }
+                int next = nextId(at);
+                for (String table : space.tables()) {
+                    if (schema.table(space.storage(table)).isPresent()) {
+                        throw new EngineException("table " + space.storage(table) + " exists");
+                    }
+                    TableDef def = space.storageTable(table);
+                    Catalog.Table t = created(next, def);
+                    next += objects(def);
+                    writes.add(new CommitRecord.Write(SystemObjects.TABLE, Catalog.tableKey(t.id()), Catalog.encode(t)));
+                }
+                if (next > Id.MAX_CLASSIFIER) {
+                    throw new EngineException("no catalog ids left");
+                }
+                writes.add(new CommitRecord.Write(SystemObjects.SEQUENCE, Catalog.SEQUENCE_ROW,
+                        Catalog.sequenceValue(next)));
+                writes.add(new CommitRecord.Write(SystemObjects.EMBEDDING, Catalog.embeddingKey(space.key()),
+                        Catalog.encodeEmbedding(space)));
+                guards.addAll(tableGuards(space.tables(), schema, Map.of()));
+            }
+            case Ddl.DropEmbedding(String key) -> {
+                EmbeddingDef space = schema.embedding(key).orElseThrow(() -> new EngineException("no embedding "
+                        + key));
+                writes.add(CommitRecord.Write.delete(SystemObjects.EMBEDDING, Catalog.embeddingKey(key)));
+                for (String table : space.tables()) {
+                    schema.table(space.storage(table)).ifPresent(t ->
+                            writes.add(CommitRecord.Write.delete(SystemObjects.TABLE, t.catalogKey())));
+                }
+            }
         }
         return built(await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
                 writes, guards, List.of(), List.of()))), builds);
+    }
+
+    /** The user table {@code name}: refused if it does not exist, or is a system table, which only the engine changes. */
+    private static Catalog.Table userTable(Catalog.Schema schema, String name) {
+        Catalog.Table t = table(schema, name);
+        if (t.def().isSystem()) {
+            throw new EngineException("table " + name + " is the engine's; change its embedding space instead");
+        }
+        return t;
     }
 
     /** Guards on the {@code $table} rows of the stored tables a graph names, except those being written. */
@@ -287,6 +344,12 @@ public final class Shard implements AutoCloseable {
                                                             Map<String, TableDef> writing) {
         java.util.Set<String> tables = new java.util.TreeSet<>(graph.nodes());
         graph.labels().forEach(l -> tables.add(l.table()));
+        return tableGuards(tables, schema, writing);
+    }
+
+    /** Guards on the {@code $table} rows of the stored tables among {@code tables}, except those being written. */
+    private static List<CommitRequest.ReadItem> tableGuards(java.util.Collection<String> tables, Catalog.Schema schema,
+                                                            Map<String, TableDef> writing) {
         List<CommitRequest.ReadItem> out = new ArrayList<>();
         for (String t : tables) {
             if (!writing.containsKey(t)) {
@@ -337,9 +400,16 @@ public final class Shard implements AutoCloseable {
         List<EntityType<?>> types = List.copyOf(schema.types());
         List<ExtensionType<?, ?>> extensions = List.copyOf(schema.extensions());
         List<GraphDef> graphs = schema.graphs().stream().map(GraphType::graph).toList();
+        List<EmbeddingDef> spaces = schema.embeddings().stream().map(SpaceType::embedding).toList();
         List<TableDef> defs = new ArrayList<>();
         types.forEach(x -> defs.add(x.table()));
         extensions.forEach(x -> defs.add(x.table()));
+        for (TableDef d : defs) {
+            if (d.isSystem()) {
+                throw new EngineException("cannot register: table " + d.name() + ": a name beginning with $ is the "
+                        + "engine's");
+            }
+        }
         Timestamp at = hlc.now();
         Catalog.Schema s = schema(at);
         List<String> problems = new ArrayList<>();
@@ -383,6 +453,34 @@ public final class Shard implements AutoCloseable {
                 changedGraphs.add(g);
             }
         }
+        // Embedding spaces (slice 4 plan §7.2): a new one gets its vector tables; a stored one may change only its
+        // indexes and threshold, and keeps its state.
+        List<EmbeddingDef> changedSpaces = new ArrayList<>();
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        Map<String, TableDef> userTables = new LinkedHashMap<>(changed);
+        for (EmbeddingDef e : spaces) {
+            if (!keys.add(e.key())) {
+                problems.add("two embedding spaces have key " + e.key());
+                continue;
+            }
+            problems.addAll(Registration.validate(e, n -> userTables.containsKey(n) ? userTables.get(n)
+                    : s.table(n).map(Catalog.Table::def).orElse(null)));
+            Optional<EmbeddingDef> stored = s.embedding(e.key());
+            if (stored.isEmpty()) {
+                changedSpaces.add(e);
+                for (String table : e.tables()) {
+                    if (s.table(e.storage(table)).isEmpty()) {
+                        changed.put(e.storage(table), e.storageTable(table));
+                    }
+                }
+            } else {
+                problems.addAll(Registration.compare(stored.get(), e));
+                EmbeddingDef kept = e.withState(stored.get().state());
+                if (!kept.equals(stored.get())) {
+                    changedSpaces.add(kept);
+                }
+            }
+        }
         if (!problems.isEmpty()) {
             throw new EngineException("cannot register: " + String.join("; ", problems));
         }
@@ -391,6 +489,11 @@ public final class Shard implements AutoCloseable {
         for (GraphDef g : changedGraphs) {
             writes.add(new CommitRecord.Write(SystemObjects.GRAPH, Catalog.graphKey(g.name()), Catalog.encodeGraph(g)));
             guards.addAll(tableGuards(g, s, changed));
+        }
+        for (EmbeddingDef e : changedSpaces) {
+            writes.add(new CommitRecord.Write(SystemObjects.EMBEDDING, Catalog.embeddingKey(e.key()),
+                    Catalog.encodeEmbedding(e)));
+            guards.addAll(tableGuards(e.tables(), s, changed));
         }
         List<CompletableFuture<String>> builds = new ArrayList<>();
         int first = changed.isEmpty() ? 0 : nextId(at);
@@ -511,6 +614,11 @@ public final class Shard implements AutoCloseable {
         return schema(hlc.now()).graph(name);
     }
 
+    /** The embedding space's definition now, in its state now. */
+    public Optional<EmbeddingDef> embedding(String key) {
+        return schema(hlc.now()).embedding(key);
+    }
+
     /** The table's definition now. */
     public Optional<TableDef> table(String name) {
         return schema(hlc.now()).table(name).map(Catalog.Table::def);
@@ -538,6 +646,7 @@ public final class Shard implements AutoCloseable {
     Catalog.Schema schema(Timestamp at) {
         serve(new CommitRequest.RangeRead(SystemObjects.TABLE, new byte[0], null), at);
         serve(new CommitRequest.RangeRead(SystemObjects.GRAPH, new byte[0], null), at);
+        serve(new CommitRequest.RangeRead(SystemObjects.EMBEDDING, new byte[0], null), at);
         try {
             return catalog.at(store, at);
         } catch (IOException e) {

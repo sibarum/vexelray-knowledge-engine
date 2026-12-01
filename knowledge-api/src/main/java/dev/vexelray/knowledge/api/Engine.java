@@ -53,6 +53,9 @@ public interface Engine extends AutoCloseable {
     /** The graph's definition now, if it exists. */
     Optional<GraphDef> graph(String name);
 
+    /** The embedding space's definition now, in its state now, if it exists. */
+    Optional<EmbeddingDef> embedding(String key);
+
     @Override
     void close();
 }

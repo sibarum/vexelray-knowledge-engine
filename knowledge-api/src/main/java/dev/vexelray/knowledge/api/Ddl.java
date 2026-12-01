@@ -3,7 +3,7 @@ package dev.vexelray.knowledge.api;
 /**
  * A schema change (slice 1 plan §2): create a table with its indexes, drop one, add a nullable column; and (slice 2
  * plan §7.7) add an index or a check to a table that may already hold rows, built online; and (slice 3 plan §7.3)
- * create or drop a graph, which holds no data.
+ * create or drop a graph, which holds no data; and (slice 4 plan §7.2) create or drop an embedding space.
  */
 public sealed interface Ddl {
 
@@ -35,6 +35,14 @@ public sealed interface Ddl {
         return new DropGraph(graph);
     }
 
+    static Ddl createEmbedding(EmbeddingDef embedding) {
+        return new CreateEmbedding(embedding);
+    }
+
+    static Ddl dropEmbedding(String key) {
+        return new DropEmbedding(key);
+    }
+
     record CreateTable(TableDef table) implements Ddl {
     }
 
@@ -62,5 +70,16 @@ public sealed interface Ddl {
 
     /** Drops a graph; no rows change. */
     record DropGraph(String graph) implements Ddl {
+    }
+
+    /**
+     * Creates an embedding space over entity tables that exist, with a vector table for each; a table it applies to
+     * cannot be dropped while it does.
+     */
+    record CreateEmbedding(EmbeddingDef embedding) implements Ddl {
+    }
+
+    /** Drops an embedding space, with its vectors. */
+    record DropEmbedding(String key) implements Ddl {
     }
 }

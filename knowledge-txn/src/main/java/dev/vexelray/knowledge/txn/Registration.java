@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.txn;
 import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnDef;
 import dev.vexelray.knowledge.api.EdgeDef;
+import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.RefDef;
@@ -219,6 +220,59 @@ final class Registration {
                     problems.add(label + ": " + end + " is not a node of the graph");
                 }
             }
+        }
+        return problems;
+    }
+
+    /**
+     * What is wrong with an embedding space over the tables as they will be (slice 4 plan §7.2): a table that does not
+     * exist, or is an extension or a system table; a source that is not a column of every table.
+     *
+     * @param lookup the table of that name as it will be, or null if there is none
+     */
+    static List<String> validate(EmbeddingDef space, Function<String, TableDef> lookup) {
+        List<String> problems = new ArrayList<>();
+        String e = "embedding " + space.key();
+        for (String n : space.tables()) {
+            TableDef t = lookup.apply(n);
+            if (t == null) {
+                problems.add(e + ": table " + n + " does not exist");
+            } else if (t.extensionOf() != null) {
+                problems.add(e + ": table " + n + " is an extension, not an entity table");
+            } else {
+                for (String s : space.sources()) {
+                    if (!t.hasColumn(s)) {
+                        problems.add(e + ": source " + s + " is not a column of " + n);
+                    }
+                }
+            }
+        }
+        return problems;
+    }
+
+    /**
+     * What a registration may not change in a stored space (slice 4 plan §7.2): its tables, sources, element type,
+     * dimensions or synchronicity. A new model is a new version, with a new key. Its HNSW indexes and threshold may
+     * change; its state is the catalog's, not the declaration's.
+     */
+    static List<String> compare(EmbeddingDef stored, EmbeddingDef declared) {
+        List<String> problems = new ArrayList<>();
+        String e = "embedding " + stored.key();
+        if (!stored.tables().equals(declared.tables())) {
+            problems.add(e + ": tables " + stored.tables() + " → " + declared.tables());
+        }
+        if (!stored.sources().equals(declared.sources())) {
+            problems.add(e + ": sources " + stored.sources() + " → " + declared.sources());
+        }
+        if (stored.type() != declared.type() || stored.dims() != declared.dims()) {
+            problems.add(e + ": " + stored.type() + "[" + stored.dims() + "] → " + declared.type() + "["
+                    + declared.dims() + "]");
+        }
+        if (stored.synchronous() != declared.synchronous()) {
+            problems.add(e + ": synchronous " + stored.synchronous() + " → " + declared.synchronous());
+        }
+        if (!problems.isEmpty()) {
+            problems.add(e + ": a new model or new sources is a new version, with a new key");
         }
         return problems;
     }

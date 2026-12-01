@@ -401,4 +401,85 @@ final class ProcessorTest {
         assertEquals("v2_thing", EntityProcessor.snake("V2Thing"));
         assertEquals("\"a\\\"b\\\\c\\n\\u00e9\"", EntityProcessor.literal("a\"b\\c\né"));
     }
+
+    // ---- embedding spaces (slice 4 plan §7.1) ----
+
+    static final String KB = """
+            @Entity record Doc(@Id Ref<Doc> id, String title, Money price) {}
+            record Money(java.math.BigDecimal amount, String currency) {}
+            @Entity record Chunk(@Id Ref<Chunk> id, @Parent @OnDelete(DeleteRule.CASCADE) Ref<Doc> doc, String text) {}
+            @Edge record Cites(@Id Ref<Cites> id, @Source Ref<Doc> from, @Target Ref<Doc> to, String title) {}
+            """;
+
+    static Result space(String body) {
+        return compile(IMPORTS + "import dev.vexelray.knowledge.api.vector.*;\n" + KB + body);
+    }
+
+    static void spaceRefused(String body, String message) {
+        Result r = space(body);
+        assertTrue(r.errors().stream().anyMatch(e -> e.contains(message)),
+                "expected an error containing \"" + message + "\", got " + r.errors());
+    }
+
+    @Test
+    void spacesCompileIntoTypedMetamodels() {
+        Result r = space("""
+                @Embedding(key = "doc@v1", of = Chunk.class, from = "text", type = ElementType.FLOAT32, dims = 384,
+                           indexes = @Hnsw(metric = ScoreMode.COSINE), threshold = 0.82)
+                interface DocV1 {}
+                @Embedding(key = "meta@v1", of = {Doc.class, Cites.class}, from = "title", type = ElementType.INT8,
+                           dims = 8, synchronous = false, state = EmbeddingState.BUILDING,
+                           indexes = {@Hnsw(metric = ScoreMode.DOT, m = 4, efConstruction = 10), @Hnsw(metric = ScoreMode.L2)})
+                interface Meta {}
+                class Use {
+                    static Space<Chunk> c = DocV1_.SPACE;
+                    static Space<Doc> d = Meta_.SPACE_DOC;
+                    static Space<Cites> e = Meta_.SPACE_CITES;
+                }
+                """);
+        assertEquals(List.of(), r.errors(), () -> String.join("\n\n", r.generated().values()));
+        String v1 = r.generated().get("p.DocV1_");
+        assertTrue(v1.contains("EmbeddingDef(\"doc@v1\",\n                java.util.List.of(\"chunk\"),\n"
+                + "                java.util.List.of(\"text\"),\n"
+                + "                dev.vexelray.knowledge.api.vector.ElementType.FLOAT32, 384, true"), v1);
+        assertTrue(v1.contains("EmbeddingDef.Hnsw(dev.vexelray.knowledge.api.vector.ScoreMode.COSINE, 16, 200)"), v1);
+        assertTrue(v1.contains("Double.valueOf(0.82), dev.vexelray.knowledge.api.vector.EmbeddingState.ACTIVE"), v1);
+        String meta = r.generated().get("p.Meta_");
+        assertTrue(meta.contains("java.util.List.of(\"doc\", \"cites\")") && meta.contains("INT8, 8, false")
+                && meta.contains("ScoreMode.DOT, 4, 10") && meta.contains("ScoreMode.L2, 16, 200")
+                && meta.contains("null, dev.vexelray.knowledge.api.vector.EmbeddingState.BUILDING"), meta);
+        String schema = r.generated().get("p.PSchema");
+        assertTrue(schema.contains("embeddings()") && schema.contains("DocV1_.TYPE") && schema.contains("Meta_.TYPE"),
+                schema);
+    }
+
+    @Test
+    void spaceRefusalsAreCompileErrors() {
+        String ok = "type = ElementType.FLOAT32, dims = 4";
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ") class NotIface {}",
+                "@Embedding is for interfaces");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ") interface G<T> {}", "may not be generic");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Money.class, " + ok + ") interface G {}",
+                "Money is not an @Entity or @Edge type");
+        spaceRefused("@Embedding(key = \"d@v1\", of = {Doc.class, Doc.class}, " + ok + ") interface G {}",
+                "Doc is named twice");
+        spaceRefused("@Embedding(key = \"d@v1\", of = {}, " + ok + ") interface G {}", "applies to no type");
+        spaceRefused("@Embedding(key = \"d@v1\", of = {Doc.class, Chunk.class}, from = \"title\", " + ok
+                + ") interface G {}", "source title is not a component of Chunk");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, from = \"price\", " + ok + ") interface G {}",
+                "source price of Doc is an embedded record");
+        spaceRefused("@Embedding(key = \"d\", of = Doc.class, " + ok + ") interface G {}", "<base>@<version>");
+        spaceRefused("@Embedding(key = \"d@V1\", of = Doc.class, " + ok + ") interface G {}",
+                "lower-case letters, digits and underscores");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, type = ElementType.FLOAT32, dims = 0) interface G {}",
+                "1 to 4096 dimensions, not 0");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", indexes = {@Hnsw(metric = ScoreMode.DOT), "
+                + "@Hnsw(metric = ScoreMode.DOT, m = 4)}) interface G {}", "two HNSW indexes for DOT");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", indexes = @Hnsw(metric = ScoreMode.L2, "
+                + "m = 1)) interface G {}", "HNSW m is 2 to 128, not 1");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", state = EmbeddingState.DEFAULT) "
+                + "interface G {}", "declared ACTIVE or BUILDING, not DEFAULT");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", threshold = Double.POSITIVE_INFINITY) "
+                + "interface G {}", "threshold is not finite");
+    }
 }

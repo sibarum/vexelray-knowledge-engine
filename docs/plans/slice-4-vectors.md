@@ -1,6 +1,6 @@
 # Slice 4: vectors
 
-Status: **in progress**: V0 done (2026-11-30). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
+Status: **in progress**: V0 and V1 done (2026-11-30). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
 [slice 3](slice-3-graph.md): what is built, the decisions taken for it, the order to build it in, and how each step is
 shown to be done.
 
@@ -224,7 +224,7 @@ type in `of`, or is a `Ref`'s target rather than the reference; dimensions outsi
 
 A space is a row of `$embedding` (system object 9, format 1), keyed by key, holding its `EmbeddingDef` and its state.
 Registering a schema writes its spaces in the schema commit, creating each one's hidden table per type
-(`$vec:<key>:<table>`, hierarchical under the type) and its HNSW indexes. The analyser reads spaces at the query's
+(`$vec:<key>:<table>`, an extension of the type) and its HNSW indexes. The analyser reads spaces at the query's
 snapshot, like graphs.
 
 Registration of a changed space: adding or removing an HNSW index registers (an index is built, or dropped); a change
@@ -235,6 +235,34 @@ other: the same guards as slice 3's graphs (a table a space applies to cannot be
 State changes are DDL commits. `active` reads every entity of the space's types and its vector, refuses if any is
 missing or stale, and guards those ranges, so a write racing the check ends one of them in a conflict. `default`
 demotes the previous default of the base name to `active` in the same commit.
+
+As built in V1 (§7.1, §7.2):
+
+- **A space's vectors of one type are an extension of it**: `$vec:<key>:<table>`, with columns `vec` (bytes),
+  `coef` (`float8` holding a `float32`), `instruction` and `digest` (`int8`). An extension's rows are keyed by the
+  entity's key, at most one per entity, and are deleted with it, which is what §4 asked of "hierarchical under the type"
+  without a second ID per vector. `EmbeddingDef.storageTable` makes the definition.
+- **System tables are `TableDef`s with a `$` name** (`$`, then lower-case letters, digits, `_`, `@` and `:`, at most
+  400). Only a table's own name may be one; a reference or base may not name one. The rule that no user takes such a
+  name moved from the name check to the engine: creating, dropping or changing a `$` table by DDL, or registering a
+  type with one, is refused.
+- **`$embedding` is system object 9**, rows of format 1 keyed by key: the tables, sources, element type's code,
+  dimensions, synchronous or not, each HNSW index (metric by name, m, efConstruction), the threshold's bits if any, and
+  the state by name. The catalog's schema at a snapshot includes the spaces; its cache key adds their versions.
+  `Engine.embedding(key)` gives a space now, in its state now.
+- **Creating a space** (by DDL or registration) creates its vector tables and guards the `$table` rows of its entity
+  tables; `dropTable` guards all of `$embedding` and refuses a table a space applies to, so a space and a drop of its
+  table do not both commit (tested by racing them; planting the missing guard fails it). Dropping a space drops its
+  vector tables.
+- **Registration** writes a new space in its declared state, and a stored one only when its indexes or threshold
+  changed, keeping the stored state; a change of tables, sources, element type, dimensions or synchronicity is refused,
+  each named, with "a new version, with a new key". Stored spaces a schema does not list are left, as graphs are.
+- **The processor** writes `<Interface>_` with `TYPE` (a `SpaceType`) and `SPACE`, a `Space<T>`, or `SPACE_<TABLE>`
+  per type when a space applies to several. A source must be a component of every type that is a column of its own
+  (not an embedded record). A space is declared `ACTIVE` (the default) or `BUILDING`.
+- **Not yet:** declaring a new space `ACTIVE` over a table that already has rows is accepted; V2's `active` check
+  (§7.2) will refuse it until every entity has a vector. Nothing stops a transaction writing a vector table directly
+  yet; V2 makes `embed` the only way.
 
 ### 7.3 Writing vectors (`knowledge-txn`, `knowledge-index-vector`)
 

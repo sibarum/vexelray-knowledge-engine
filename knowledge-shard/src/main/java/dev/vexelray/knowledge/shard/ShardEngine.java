@@ -82,6 +82,11 @@ public final class ShardEngine implements Engine {
         return shard.graph(name);
     }
 
+    @Override
+    public Optional<dev.vexelray.knowledge.api.EmbeddingDef> embedding(String key) {
+        return shard.embedding(key);
+    }
+
     /** The shard beneath, for tests and diagnostics. */
     public Shard shard() {
         return shard;

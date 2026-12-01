@@ -124,9 +124,15 @@ final class DefinitionsTest {
                 () -> TableDef.builder("t").column("a", ColumnType.INT4).index("i", "b").build(), "unknown column");
         assertThrows(IllegalArgumentException.class,
                 () -> TableDef.builder("t").column("a", ColumnType.INT4).index("i", "a", "a").build());
-        for (String bad : new String[] {"", "1a", "$table", "a-b", "a b", "é", "x".repeat(129)}) {
+        for (String bad : new String[] {"", "1a", "a-b", "a b", "é", "x".repeat(129), "$", "$Table", "$a-b",
+                "$" + "x".repeat(400)}) {
             assertThrows(IllegalArgumentException.class, () -> TableDef.builder(bad), bad);
         }
+        // A system table's name (slice 4 plan §7.2): only the engine makes one, which its DDL and registration enforce.
+        assertTrue(TableDef.builder("$vec:doc@v1:chunk").column("a", ColumnType.INT4).build().isSystem());
+        assertFalse(TableDef.builder("vec").column("a", ColumnType.INT4).build().isSystem());
+        assertThrows(IllegalArgumentException.class, () -> TableDef.builder("t").column("a", ColumnType.ID)
+                .references("$vec:doc@v1:chunk", DeleteRule.CASCADE).build(), "a reference names no system table");
     }
 
     @Test

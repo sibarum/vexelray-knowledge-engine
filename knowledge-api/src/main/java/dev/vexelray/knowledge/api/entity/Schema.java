@@ -22,4 +22,9 @@ public interface Schema {
     default List<GraphType> graphs() {
         return List.of();
     }
+
+    /** The embedding spaces declared with {@link Embedding @Embedding}, in no particular order (slice 4 plan §7.1). */
+    default List<SpaceType> embeddings() {
+        return List.of();
+    }
 }

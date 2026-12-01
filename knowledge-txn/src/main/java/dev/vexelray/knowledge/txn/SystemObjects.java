@@ -25,6 +25,9 @@ public final class SystemObjects {
     /** {@code $graph}: each graph's definition, keyed by its name (slice 3 plan §7.3). */
     public static final int GRAPH = 8;
 
+    /** {@code $embedding}: each embedding space's definition and state, keyed by its key (slice 4 plan §7.2). */
+    public static final int EMBEDDING = 9;
+
     /** The first id a user table or index gets. */
     public static final int FIRST_USER = 16;
 

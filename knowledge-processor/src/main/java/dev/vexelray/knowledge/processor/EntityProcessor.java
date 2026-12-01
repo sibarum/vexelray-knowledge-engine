@@ -2,9 +2,11 @@ package dev.vexelray.knowledge.processor;
 
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.DeleteRule;
+import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.entity.Check;
 import dev.vexelray.knowledge.api.entity.Decimal;
 import dev.vexelray.knowledge.api.entity.Edge;
+import dev.vexelray.knowledge.api.entity.Embedding;
 import dev.vexelray.knowledge.api.entity.Entity;
 import dev.vexelray.knowledge.api.entity.Graph;
 import dev.vexelray.knowledge.api.entity.Id;
@@ -14,6 +16,8 @@ import dev.vexelray.knowledge.api.entity.OnDelete;
 import dev.vexelray.knowledge.api.entity.Parent;
 import dev.vexelray.knowledge.api.entity.Source;
 import dev.vexelray.knowledge.api.entity.Target;
+import dev.vexelray.knowledge.api.vector.EmbeddingState;
+import dev.vexelray.knowledge.api.vector.ScoreMode;
 import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.expr.ExprException;
 import dev.vexelray.knowledge.expr.IrText;
@@ -117,6 +121,7 @@ public final class EntityProcessor extends AbstractProcessor {
     private final Map<String, List<String>> schemas = new LinkedHashMap<>();
     private final Map<String, List<String>> extensionSchemas = new LinkedHashMap<>();
     private final Map<String, List<String>> graphSchemas = new LinkedHashMap<>();
+    private final Map<String, List<String>> spaceSchemas = new LinkedHashMap<>();
     private final Set<String> schemasWritten = new HashSet<>();
 
     @Override
@@ -162,6 +167,15 @@ public final class EntityProcessor extends AbstractProcessor {
                 foundGraphs.computeIfAbsent(pkg, k -> new ArrayList<>()).add(meta);
             }
         }
+        Map<String, List<String>> foundSpaces = new LinkedHashMap<>();
+        for (Element e : round.getElementsAnnotatedWith(Embedding.class)) {
+            String meta = embedding(e);
+            if (meta != null) {
+                String pkg = packageOf((TypeElement) e);
+                found.computeIfAbsent(pkg, k -> new ArrayList<>());
+                foundSpaces.computeIfAbsent(pkg, k -> new ArrayList<>()).add(meta);
+            }
+        }
         for (Map.Entry<String, List<String>> p : found.entrySet()) {
             if (schemasWritten.contains(p.getKey())) {
                 error(null, "entities of package " + p.getKey() + " appeared in a later round; its schema is written");
@@ -172,8 +186,10 @@ public final class EntityProcessor extends AbstractProcessor {
                     .addAll(foundExtensions.getOrDefault(p.getKey(), List.of()));
             graphSchemas.computeIfAbsent(p.getKey(), k -> new ArrayList<>())
                     .addAll(foundGraphs.getOrDefault(p.getKey(), List.of()));
+            spaceSchemas.computeIfAbsent(p.getKey(), k -> new ArrayList<>())
+                    .addAll(foundSpaces.getOrDefault(p.getKey(), List.of()));
             writeSchema(p.getKey(), schemas.get(p.getKey()), extensionSchemas.get(p.getKey()),
-                    graphSchemas.get(p.getKey()));
+                    graphSchemas.get(p.getKey()), spaceSchemas.get(p.getKey()));
             schemasWritten.add(p.getKey());
         }
         return true;
@@ -871,6 +887,148 @@ public final class EntityProcessor extends AbstractProcessor {
         writeFile(pkg.isEmpty() ? meta : pkg + "." + meta, s.toString(), type);
     }
 
+    // ---- embedding spaces ----
+
+    /**
+     * Checks an {@link Embedding @Embedding} interface and writes its metamodel; answers the metamodel's simple name,
+     * or null after reporting why it cannot be a space (slice 4 plan §7.1).
+     */
+    private String embedding(Element e) {
+        if (e.getKind() != ElementKind.INTERFACE) {
+            error(e, "@Embedding is for interfaces");
+            return null;
+        }
+        TypeElement type = (TypeElement) e;
+        if (!type.getTypeParameters().isEmpty()) {
+            error(e, "an embedding space may not be generic");
+            return null;
+        }
+        Map<String, AnnotationValue> values = values(mirror(e, ENTITY + "Embedding"));
+        String key = (String) values.get("key").getValue();
+        String s = "embedding " + key;
+        boolean ok = true;
+        Map<String, TypeElement> of = new LinkedHashMap<>();         // by qualified name
+        for (TypeElement t : classes(values.get("of"))) {
+            if (!isEntity(t)) {
+                error(e, s + ": " + t.getSimpleName() + " is not an @Entity or @Edge type");
+                ok = false;
+            } else if (of.put(t.getQualifiedName().toString(), t) != null) {
+                error(e, s + ": " + t.getSimpleName() + " is named twice");
+                ok = false;
+            }
+        }
+        List<String> sources = new ArrayList<>();
+        for (AnnotationValue v : list(values.get("from"))) {
+            String component = (String) v.getValue();
+            sources.add(component);
+            for (TypeElement t : of.values()) {
+                RecordComponentElement c = t.getRecordComponents().stream()
+                        .filter(x -> x.getSimpleName().contentEquals(component)).findFirst().orElse(null);
+                if (c == null) {
+                    error(e, s + ": source " + component + " is not a component of " + t.getSimpleName());
+                    ok = false;
+                } else if (c.asType() instanceof DeclaredType d && d.asElement().getKind() == ElementKind.RECORD
+                        && !isRef(c.asType())) {
+                    error(e, s + ": source " + component + " of " + t.getSimpleName()
+                            + " is an embedded record; name one of its columns' components instead");
+                    ok = false;
+                }
+            }
+        }
+        dev.vexelray.knowledge.api.vector.ElementType elementType = dev.vexelray.knowledge.api.vector.ElementType
+                .valueOf(enumName(values.get("type")));
+        int dims = (Integer) values.get("dims").getValue();
+        boolean synchronous = (Boolean) values.get("synchronous").getValue();
+        double threshold = (Double) values.get("threshold").getValue();
+        EmbeddingState state = EmbeddingState.valueOf(enumName(values.get("state")));
+        if (state != EmbeddingState.ACTIVE && state != EmbeddingState.BUILDING) {
+            error(e, s + ": a space is declared ACTIVE or BUILDING, not " + state);
+            ok = false;
+        }
+        List<EmbeddingDef.Hnsw> indexes = new ArrayList<>();
+        for (AnnotationValue v : list(values.get("indexes"))) {
+            Map<String, AnnotationValue> h = values((AnnotationMirror) v.getValue());
+            try {
+                indexes.add(new EmbeddingDef.Hnsw(ScoreMode.valueOf(enumName(h.get("metric"))),
+                        (Integer) h.get("m").getValue(), (Integer) h.get("efConstruction").getValue()));
+            } catch (IllegalArgumentException x) {
+                error(e, s + ": " + x.getMessage());
+                ok = false;
+            }
+        }
+        if (of.isEmpty() && ok) {
+            error(e, s + " applies to no type");
+            ok = false;
+        }
+        if (!ok) {
+            return null;
+        }
+        List<String> tables = of.values().stream().map(EntityProcessor::tableName).toList();
+        EmbeddingDef def;
+        try {
+            def = new EmbeddingDef(key, tables, sources, elementType, dims, synchronous, indexes,
+                    Double.isNaN(threshold) ? null : threshold, state);
+        } catch (IllegalArgumentException x) {
+            error(e, x.getMessage());
+            return null;
+        }
+        writeEmbedding(type, def, List.copyOf(of.values()));
+        return metaName(type);
+    }
+
+    /** The constant an enum-valued annotation element names. */
+    private static String enumName(AnnotationValue v) {
+        return ((javax.lang.model.element.VariableElement) v.getValue()).getSimpleName().toString();
+    }
+
+    private void writeEmbedding(TypeElement type, EmbeddingDef def, List<TypeElement> of) {
+        String pkg = packageOf(type);
+        String meta = metaName(type);
+        String vector = API + "vector.";
+        StringBuilder s = new StringBuilder();
+        if (!pkg.isEmpty()) {
+            s.append("package ").append(pkg).append(";\n\n");
+        }
+        s.append("/** The metamodel of embedding space {@link ").append(type.getQualifiedName())
+                .append("}, generated by knowledge-processor. */\n");
+        s.append("@javax.annotation.processing.Generated(\"").append(EntityProcessor.class.getName()).append("\")\n");
+        s.append("public final class ").append(meta).append(" {\n\n");
+        s.append("    private ").append(meta).append("() {\n    }\n\n");
+        s.append("    /** The space type: its definition. */\n");
+        s.append("    public static final ").append(ENTITY).append("SpaceType TYPE = new Type();\n");
+        for (TypeElement t : of) {
+            String field = of.size() == 1 ? "SPACE" : "SPACE_" + tableName(t).toUpperCase(Locale.ROOT);
+            s.append("\n    /** The space over {@link ").append(t.getQualifiedName()).append("}. */\n");
+            s.append("    public static final ").append(ENTITY).append("Space<").append(t.getQualifiedName())
+                    .append("> ").append(field).append(" =\n            new ").append(ENTITY).append("Space<>(TYPE, ")
+                    .append(metaOf(t)).append(".TYPE);\n");
+        }
+        s.append("\n    private static final class Type implements ").append(ENTITY).append("SpaceType {\n\n");
+        s.append("        private static final ").append(API).append("EmbeddingDef DEF = new ").append(API)
+                .append("EmbeddingDef(").append(literal(def.key())).append(",\n                java.util.List.of(");
+        for (int i = 0; i < def.tables().size(); i++) {
+            s.append(i == 0 ? "" : ", ").append(literal(def.tables().get(i)));
+        }
+        s.append("),\n                java.util.List.of(");
+        for (int i = 0; i < def.sources().size(); i++) {
+            s.append(i == 0 ? "" : ", ").append(literal(def.sources().get(i)));
+        }
+        s.append("),\n                ").append(vector).append("ElementType.").append(def.type().name()).append(", ")
+                .append(def.dims()).append(", ").append(def.synchronous()).append(",\n                java.util.List.of(");
+        for (int i = 0; i < def.indexes().size(); i++) {
+            EmbeddingDef.Hnsw h = def.indexes().get(i);
+            s.append(i == 0 ? "" : ", ").append("new ").append(API).append("EmbeddingDef.Hnsw(").append(vector)
+                    .append("ScoreMode.").append(h.metric().name()).append(", ").append(h.m()).append(", ")
+                    .append(h.efConstruction()).append(')');
+        }
+        s.append("),\n                ").append(def.threshold() == null ? "null"
+                        : "Double.valueOf(" + Double.toString(def.threshold()) + ")")
+                .append(", ").append(vector).append("EmbeddingState.").append(def.state().name()).append(");\n\n");
+        s.append("        @Override\n        public ").append(API).append("EmbeddingDef embedding() {\n")
+                .append("            return DEF;\n        }\n    }\n}\n");
+        writeFile(pkg.isEmpty() ? meta : pkg + "." + meta, s.toString(), type);
+    }
+
     /** The annotation named {@code name} on {@code e}. */
     private static AnnotationMirror mirror(Element e, String name) {
         for (AnnotationMirror m : e.getAnnotationMirrors()) {
@@ -1075,14 +1233,15 @@ public final class EntityProcessor extends AbstractProcessor {
         }
     }
 
-    private void writeSchema(String pkg, List<String> metas, List<String> extensions, List<String> graphs) {
+    private void writeSchema(String pkg, List<String> metas, List<String> extensions, List<String> graphs,
+                             List<String> spaces) {
         String last = pkg.isEmpty() ? "Default" : pkg.substring(pkg.lastIndexOf('.') + 1);
         String name = Character.toUpperCase(last.charAt(0)) + last.substring(1) + "Schema";
         StringBuilder s = new StringBuilder();
         if (!pkg.isEmpty()) {
             s.append("package ").append(pkg).append(";\n\n");
         }
-        s.append("/** The entity types and graphs of this package, for Engine.register; generated by knowledge-processor. */\n");
+        s.append("/** The entity types, graphs and embedding spaces of this package, for Engine.register; generated by knowledge-processor. */\n");
         s.append("@javax.annotation.processing.Generated(\"").append(EntityProcessor.class.getName()).append("\")\n");
         s.append("public final class ").append(name).append(" implements ").append(ENTITY).append("Schema {\n\n");
         s.append("    public static final ").append(name).append(" INSTANCE = new ").append(name).append("();\n\n");
@@ -1106,6 +1265,14 @@ public final class EntityProcessor extends AbstractProcessor {
                     .append("GraphType> graphs() {\n        return java.util.List.of(");
             for (int i = 0; i < graphs.size(); i++) {
                 s.append(i == 0 ? "" : ", ").append(graphs.get(i)).append(".TYPE");
+            }
+            s.append(");\n    }\n");
+        }
+        if (!spaces.isEmpty()) {
+            s.append("\n    @Override\n    public java.util.List<").append(ENTITY)
+                    .append("SpaceType> embeddings() {\n        return java.util.List.of(");
+            for (int i = 0; i < spaces.size(); i++) {
+                s.append(i == 0 ? "" : ", ").append(spaces.get(i)).append(".TYPE");
             }
             s.append(");\n    }\n");
         }
