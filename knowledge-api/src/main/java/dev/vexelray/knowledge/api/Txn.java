@@ -4,11 +4,14 @@ import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.Extension;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.api.entity.Space;
 import dev.vexelray.knowledge.api.query.Plan;
 import dev.vexelray.knowledge.api.query.Query;
 import dev.vexelray.knowledge.api.query.QueryResult;
 import dev.vexelray.knowledge.api.query.Rel;
 import dev.vexelray.knowledge.api.query.Result;
+import dev.vexelray.knowledge.api.vector.Embedded;
+import dev.vexelray.knowledge.api.vector.Vec;
 
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -109,6 +112,49 @@ public interface Txn extends AutoCloseable {
 
     /** Takes the extension of {@code type} away from the entity, whether or not it has it. */
     <B, X extends Extension<B>> void demote(Ref<B> base, ExtensionType<X, B> type);
+
+    // ---- vectors (slice 4 plan §7.3) ----
+
+    /**
+     * Writes the vector of row {@code id} of {@code table} in the embedding space {@code key}, replacing the one it
+     * has, with the coefficient computed by the engine and a digest of the row's sources as this transaction sees them
+     * now, with the instruction. Embed after changing the sources: a synchronous space refuses a commit whose vector
+     * was computed from other sources than the row commits with.
+     *
+     * @throws EngineException if there is no such space, it is retired or does not apply to the table, the row does
+     *                         not exist, or the vector is not of the space's element type and dimensions
+     */
+    void embed(String table, Id id, String key, Vec vec, String instruction);
+
+    /** {@link #embed(String, Id, String, Vec, String)} for an entity. */
+    default <T> void embed(Space<T> space, Ref<T> ref, Vec vec, String instruction) {
+        embed(space.entity().table().name(), ref.id(), space.key(), vec, instruction);
+    }
+
+    /**
+     * Removes the vector of row {@code id} of {@code table} in the space {@code key}, whether or not it has one. A
+     * synchronous space that is enforced refuses the commit unless the row is deleted in it too.
+     */
+    void unembed(String table, Id id, String key);
+
+    /** {@link #unembed(String, Id, String)} for an entity. */
+    default <T> void unembed(Space<T> space, Ref<T> ref) {
+        unembed(space.entity().table().name(), ref.id(), space.key());
+    }
+
+    /** The vector of row {@code id} of {@code table} in the space {@code key}, with whether it is stale. */
+    Optional<Embedded> vector(String table, Id id, String key);
+
+    /** {@link #vector(String, Id, String)} for an entity. */
+    default <T> Optional<Embedded> vector(Space<T> space, Ref<T> ref) {
+        return vector(space.entity().table().name(), ref.id(), space.key());
+    }
+
+    /**
+     * The embedding space at this transaction's snapshot: by key ({@code doc@v1}), in any state; or by base name
+     * ({@code doc}), the base's default version, if it has one.
+     */
+    Optional<EmbeddingDef> embedding(String name);
 
     // ---- queries (slice 2 plan §6, §7.9) ----
 

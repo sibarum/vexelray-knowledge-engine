@@ -1,6 +1,6 @@
 # Slice 4: vectors
 
-Status: **in progress**: V0 and V1 done (2026-11-30). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
+Status: **in progress**: V0 to V2 done (2026-11-30). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
 [slice 3](slice-3-graph.md): what is built, the decisions taken for it, the order to build it in, and how each step is
 shown to be done.
 
@@ -262,7 +262,7 @@ As built in V1 (§7.1, §7.2):
   (not an embedded record). A space is declared `ACTIVE` (the default) or `BUILDING`.
 - **Not yet:** declaring a new space `ACTIVE` over a table that already has rows is accepted; V2's `active` check
   (§7.2) will refuse it until every entity has a vector. Nothing stops a transaction writing a vector table directly
-  yet; V2 makes `embed` the only way.
+  yet; V2 makes `embed` the only way. (Both done in V2.)
 
 ### 7.3 Writing vectors (`knowledge-txn`, `knowledge-index-vector`)
 
@@ -276,6 +276,56 @@ As built in V1 (§7.1, §7.2):
   space and the entity. Deleting an entity deletes its vectors (its subtree). `unembed` is refused for a synchronous
   space unless the entity is deleted in the same transaction.
 - `vector(space, ref)` reads an entity's vector at the snapshot, with whether it is stale.
+
+As built in V2 (§7.2's life cycle, §7.3):
+
+- **The API.** `Txn.embed`, `unembed` and `vector` take a table, an ID and a key, with typed overloads taking a
+  `Space<T>` and a `Ref<T>`; `vector` gives an `Embedded(vec, instruction, stale)`. `Txn.embedding(name)` reads a
+  space at the snapshot, by key in any state, or by base name as the base's default. `Ddl.setEmbeddingState` moves
+  a space along its life cycle. `knowledge-txn` now depends on `knowledge-index-vector`, and the guards allow it.
+- **The vector row.** `embed` checks the space (it exists, applies to the table, is not retired), the vector's
+  element type and dimensions, and that the entity exists in the transaction's view. It then writes the encoded
+  vector, the coefficient as `Scoring` computes it, the instruction, and the digest of the entity as the
+  transaction sees it then. Clients cannot `insert`, `update` or `delete` a `$` table; reading one is allowed.
+- **The digest, format 1**, is XXH64 (seed 0) of: the byte 1; the source columns in the space's order, encoded as one
+  `RowCodec` row with their types in the entity's table; then 0 for no instruction, or 1 and the instruction in
+  UTF-8. XXH64 is `XxHash64` in `knowledge-index-vector`, checked against its published values, including one long
+  enough for the 32-byte stripes.
+- **Enforcement at commit.** The transaction remembers each row as it was before its first write to it. For each
+  entity row it commits that it inserted, or whose sources differ from that first state, every enforced space
+  (synchronous, `active` or `default`) over its table needs a vector row written in the same transaction whose digest
+  matches the committed row. So embedding and then changing a source is refused ("embed it after the change"); a
+  change to a column that is not a source needs nothing. A vector row of an enforced space that is deleted while its
+  entity stays is refused. Deleting the entity deletes its vectors, since they are extensions.
+- **A space becoming enforced rewrites the catalog rows of its tables**, unchanged. This happens when a synchronous
+  space is created `active` or leaves `building`. Every transaction writing a table guards that table's catalog row,
+  so a writer whose snapshot is before the change cannot then commit an entity without its vector. This is the
+  mechanism that makes "a write racing the check ends one of them in a conflict" hold for writers that began before
+  the check.
+- **The `active` check** reads every row of each entity table and of its vector table at the DDL's timestamp, and
+  guards both ranges. It refuses, naming the first entity without a vector or with a stale one. Tables the commit
+  creates are empty and pass. It runs when a space leaves `building` for `active` or `default`, and when a space is
+  created `active` by DDL or registration, so V1's gap is closed. A refusal ends `ConstraintViolated`, as a failed
+  online build does.
+- **The life cycle.** A space is created `building` or `active`; `default` and `retired` are set afterwards. It
+  moves out of `building` to any later state, between `active` and `default` either way, and from any state to
+  `retired`. Nothing returns to `building`, and nothing leaves `retired`. Setting the state a space already has
+  commits nothing. `default` writes the base's previous default as `active` in the same commit and guards all of
+  `$embedding`, so two switches cannot both commit. A retired space takes no `embed`, is not enforced, and still
+  allows `unembed`.
+- **Tests** are in `VectorTest` (8):
+  - Storage and restart: the coefficient (0 for a zero vector), the instruction, and own-write reads.
+  - `embed`'s refusals, and direct writes to a vector table refused.
+  - Synchronous enforcement: insert, source change, embedding before the change, a non-source change, `unembed`,
+    and deletion of the entity and its parent.
+  - `building` to `active`: refused while a vector is missing or stale, then enforced. A new `active` space over
+    rows is refused by both DDL and registration.
+  - The default switch between two snapshots, and the moves and retirement rules.
+  - Two races. A writer that began before an activation is refused when it commits. With a manual driver and a
+    priority writer, a writer that commits after the activation's read makes the activation fail.
+  - Plants, each caught: removing the catalog rewrite fails the first race and the 40-round random race; removing
+    the check's range guards fails the second race 3 times out of 3 (the random race never caught it); ignoring
+    source changes fails the enforcement test.
 
 ### 7.4 Kernels and flat search (`knowledge-index-vector`)
 
@@ -457,3 +507,9 @@ Slice R hosts the vector step with the other four. SIMD kernels follow once Q6 i
 ## 13. Left for later
 
 Filled in while building the slice.
+
+- **Dropping a retired version automatically** once no snapshot within R can read it (§4's life cycle). V2 lets a
+  retired space be dropped by `dropEmbedding` at any time. Refusing queries at snapshots after retirement comes with
+  V3's analysis.
+- **`active` as an online build.** The check reads both tables in one DDL commit (§11's risk). If steady writes make
+  it conflict often, it becomes a build, as slice 2's index builds are.

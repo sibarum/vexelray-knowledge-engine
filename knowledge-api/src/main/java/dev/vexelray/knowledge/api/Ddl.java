@@ -1,5 +1,7 @@
 package dev.vexelray.knowledge.api;
 
+import dev.vexelray.knowledge.api.vector.EmbeddingState;
+
 /**
  * A schema change (slice 1 plan §2): create a table with its indexes, drop one, add a nullable column; and (slice 2
  * plan §7.7) add an index or a check to a table that may already hold rows, built online; and (slice 3 plan §7.3)
@@ -43,6 +45,10 @@ public sealed interface Ddl {
         return new DropEmbedding(key);
     }
 
+    static Ddl setEmbeddingState(String key, EmbeddingState state) {
+        return new SetEmbeddingState(key, state);
+    }
+
     record CreateTable(TableDef table) implements Ddl {
     }
 
@@ -81,5 +87,14 @@ public sealed interface Ddl {
 
     /** Drops an embedding space, with its vectors. */
     record DropEmbedding(String key) implements Ddl {
+    }
+
+    /**
+     * Moves an embedding space along its life cycle (slice 4 plan §4, §7.2): from {@code BUILDING} to {@code ACTIVE},
+     * {@code DEFAULT} or {@code RETIRED}; between {@code ACTIVE} and {@code DEFAULT}; from either to {@code RETIRED}.
+     * Leaving {@code BUILDING} ends {@code ConstraintViolated} unless every entity of its types has a current vector.
+     * Becoming {@code DEFAULT} makes the base's previous default {@code ACTIVE} in the same commit.
+     */
+    record SetEmbeddingState(String key, EmbeddingState state) implements Ddl {
     }
 }

@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.txn;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.DeleteRule;
+import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Isolation;
@@ -18,6 +19,9 @@ import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.Extension;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.api.vector.Embedded;
+import dev.vexelray.knowledge.api.vector.EmbeddingState;
+import dev.vexelray.knowledge.api.vector.Vec;
 import dev.vexelray.knowledge.encoding.ByteWriter;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.encoding.MalformedException;
@@ -83,6 +87,8 @@ final class Transaction implements Txn {
     private Timestamp schemaAt;
     private final Map<CommitRequest.ObjectKey, CommitRecord.Write> writes = new LinkedHashMap<>();
     private final Map<CommitRequest.ObjectKey, Written> rows = new LinkedHashMap<>();
+    /** Each row written, as it was before this transaction first wrote it: {@code null} if it did not exist. */
+    private final Map<CommitRequest.ObjectKey, Row> origins = new java.util.HashMap<>();
     private final Map<Integer, byte[]> guards = new LinkedHashMap<>();
     private final List<CommitRequest.ReadItem> reads = new ArrayList<>();
     private boolean finished;
@@ -121,6 +127,15 @@ final class Transaction implements Txn {
 
     private Catalog.Table table(String name, Timestamp at) {
         return Shard.table(schema(at), name);
+    }
+
+    /** A table a client writes directly: not a system table, whose rows only the engine writes (a space's by embed). */
+    private Catalog.Table writable(String name, Timestamp at) {
+        Catalog.Table t = table(name, at);
+        if (t.def().isSystem()) {
+            throw new EngineException("table " + name + " is the engine's; write vectors with embed and unembed");
+        }
+        return t;
     }
 
     /** The table whose rows have {@code id}'s classifier. */
@@ -199,7 +214,7 @@ final class Transaction implements Txn {
     @Override
     public Id insert(String table, Row row) {
         Timestamp at = statement();
-        Catalog.Table t = table(table, at);
+        Catalog.Table t = writable(table, at);
         check(t, row, at);
         if (t.def().extensionOf() != null) {
             throw new EngineException(table + " is an extension: promote its base, or update it by the base's ID");
@@ -212,7 +227,7 @@ final class Transaction implements Txn {
     @Override
     public void update(String table, Id id, Row row) {
         Timestamp at = statement();
-        Catalog.Table t = table(table, at);
+        Catalog.Table t = writable(table, at);
         check(t, row, at);
         upsert(t, id, row, at);
     }
@@ -237,7 +252,7 @@ final class Transaction implements Txn {
     @Override
     public void delete(String table, Id id) {
         Timestamp at = statement();
-        deleteRow(table(table, at), id, at);
+        deleteRow(writable(table, at), id, at);
     }
 
     /** Checks a row's types, {@code NOT NULL} and its references' classifiers. */
@@ -283,7 +298,11 @@ final class Transaction implements Txn {
                 buffer(new CommitRecord.Write(t.idIndexId(), idKey(id), newKey));
             }
         }
-        rows.put(new CommitRequest.ObjectKey(t.id(), idKey(id)), new Written(t, id, after));
+        CommitRequest.ObjectKey written = new CommitRequest.ObjectKey(t.id(), idKey(id));
+        if (!origins.containsKey(written)) {
+            origins.put(written, before);
+        }
+        rows.put(written, new Written(t, id, after));
         guards.putIfAbsent(t.id(), t.catalogKey());
         if (firstWrite == null) {
             firstWrite = at;
@@ -500,6 +519,72 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         shard.registry.require(type.javaType(), type);
         deleteRow(table(type.table().name(), at), base.id(), at);
+    }
+
+    // ---- vectors (slice 4 plan §7.3) ----
+
+    /** A space and the entity table and vector table of one of its types, at {@code at}. */
+    private record SpaceOn(EmbeddingDef space, Catalog.Table entity, Catalog.Table vectors) {
+    }
+
+    private SpaceOn spaceOn(String table, String key, Timestamp at) {
+        Catalog.Schema s = schema(at);
+        EmbeddingDef space = s.embedding(key).orElseThrow(() -> new EngineException("no embedding " + key));
+        if (!space.tables().contains(table)) {
+            throw new EngineException("embedding " + key + " does not apply to " + table + ", but to "
+                    + space.tables());
+        }
+        return new SpaceOn(space, table(table, at), table(space.storage(table), at));
+    }
+
+    @Override
+    public void embed(String table, Id id, String key, Vec vec, String instruction) {
+        Timestamp at = statement();
+        SpaceOn on = spaceOn(table, key, at);
+        EmbeddingDef space = on.space();
+        if (space.state() == EmbeddingState.RETIRED) {
+            throw new EngineException("embedding " + key + " is retired");
+        }
+        if (vec == null || vec.type() != space.type() || vec.dims() != space.dims()) {
+            throw new EngineException("embedding " + key + " holds " + space.type() + "[" + space.dims()
+                    + "] vectors, not " + (vec == null ? "null" : vec.type() + "[" + vec.dims() + "]"));
+        }
+        if (id.classifier() != on.entity().id()) {
+            throw new EngineException(id + " is not a " + table);
+        }
+        Row row = current(on.entity(), id, at);
+        if (row == null) {
+            throw new EngineException(table + " " + id + " does not exist; write it before its vector");
+        }
+        Row vector = Vectors.row(space, on.entity().def(), row, vec, instruction);
+        check(on.vectors(), vector, at);
+        upsert(on.vectors(), id, vector, at);
+    }
+
+    @Override
+    public void unembed(String table, Id id, String key) {
+        Timestamp at = statement();
+        deleteRow(spaceOn(table, key, at).vectors(), id, at);
+    }
+
+    @Override
+    public Optional<Embedded> vector(String table, Id id, String key) {
+        Timestamp at = statement();
+        SpaceOn on = spaceOn(table, key, at);
+        Row row = current(on.entity(), id, at);
+        Row vector = row == null ? null : current(on.vectors(), id, at);
+        return vector == null ? Optional.empty()
+                : Optional.of(Vectors.read(on.space(), on.entity().def(), row, vector));
+    }
+
+    @Override
+    public Optional<EmbeddingDef> embedding(String name) {
+        Catalog.Schema s = schema(statement());
+        if (name.indexOf('@') >= 0) {
+            return s.embedding(name);
+        }
+        return s.embeddings().values().stream()
+                .filter(e -> e.base().equals(name) && e.state() == EmbeddingState.DEFAULT).findFirst();
     }
 
     // ---- entities ----
@@ -844,7 +929,53 @@ final class Transaction implements Txn {
                 }
             }
         }
-        return violated;
+        return violated != null ? violated : synchronousVectors(s, at);
+    }
+
+    /**
+     * Synchronous spaces' promises (slice 4 plan §7.3): every entity this transaction inserts, or whose sources it
+     * changes, gets a vector in each enforced space over its type, computed from the sources it commits with; and no
+     * vector of an enforced space is removed from an entity that stays. A space that becomes enforced after the
+     * snapshot rewrites its tables' catalog rows, which this transaction guards, so it cannot slip past.
+     *
+     * @return the first promise broken, described; {@code null} if none
+     */
+    private String synchronousVectors(Catalog.Schema s, Timestamp at) {
+        for (Written w : List.copyOf(rows.values())) {
+            Catalog.Table t = w.table();
+            String name = t.def().name();
+            if (t.def().isSystem()) {
+                String key = EmbeddingDef.keyOfStorage(name);
+                EmbeddingDef space = key == null ? null : s.embedding(key).orElse(null);
+                if (w.row() == null && space != null && space.enforced()
+                        && current(table(t.def().extensionOf(), at), w.id(), at) != null) {
+                    return "embedding " + key + " is synchronous: the vector of " + t.def().extensionOf() + " "
+                            + w.id() + " cannot be removed while it exists";
+                }
+                continue;
+            }
+            if (w.row() == null) {
+                continue;
+            }
+            Row origin = origins.get(new CommitRequest.ObjectKey(t.id(), idKey(w.id())));
+            for (String key : s.embeddingsOn(name)) {
+                EmbeddingDef space = s.embedding(key).orElseThrow();
+                if (!space.enforced() || origin != null && Vectors.sameSources(space, t.def(), origin, w.row())) {
+                    continue;
+                }
+                Catalog.Table vt = table(space.storage(name), at);
+                Written v = rows.get(new CommitRequest.ObjectKey(vt.id(), idKey(w.id())));
+                if (v == null || v.row() == null) {
+                    return "embedding " + key + " is synchronous: " + name + " " + w.id()
+                            + (origin == null ? " is inserted" : " changes a source") + " without its vector";
+                }
+                if (!Vectors.current(space, t.def(), w.row(), v.row())) {
+                    return "embedding " + key + " is synchronous: the vector of " + name + " " + w.id()
+                            + " was computed from other sources than it commits with; embed it after the change";
+                }
+            }
+        }
+        return null;
     }
 
     /** A row a written row needs to exist: a reference's target or an extension's base, described. */

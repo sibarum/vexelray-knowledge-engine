@@ -10,6 +10,7 @@ import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.IndexDef;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.RefDef;
+import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
@@ -19,7 +20,10 @@ import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.GraphType;
 import dev.vexelray.knowledge.api.entity.SpaceType;
 import dev.vexelray.knowledge.api.entity.Schema;
+import dev.vexelray.knowledge.api.vector.EmbeddingState;
 import dev.vexelray.knowledge.encoding.Keys;
+import dev.vexelray.knowledge.encoding.MalformedException;
+import dev.vexelray.knowledge.encoding.RowCodec;
 import dev.vexelray.knowledge.expr.Compiled;
 import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.expr.ExprException;
@@ -294,8 +298,16 @@ public final class Shard implements AutoCloseable {
                 }
                 List<String> problems = Registration.validate(space, n -> schema.table(n).map(Catalog.Table::def)
                         .orElse(null));
+                creationState(space).ifPresent(problems::add);
                 if (!problems.isEmpty()) {
                     throw new EngineException(String.join("; ", problems));
+                }
+                if (space.state() == EmbeddingState.ACTIVE) {
+                    String unready = unready(space, schema, at, guards);
+                    if (unready != null) {
+                        return new Outcome.ConstraintViolated(unready);
+                    }
+                    touch(space, schema, Map.of(), writes);
                 }
                 int next = nextId(at);
                 for (String table : space.tables()) {
@@ -325,9 +337,130 @@ public final class Shard implements AutoCloseable {
                             writes.add(CommitRecord.Write.delete(SystemObjects.TABLE, t.catalogKey())));
                 }
             }
+            case Ddl.SetEmbeddingState(String key, EmbeddingState to) -> {
+                EmbeddingDef space = schema.embedding(key).orElseThrow(() -> new EngineException("no embedding "
+                        + key));
+                EmbeddingState from = space.state();
+                if (from == to) {
+                    return new Outcome.Committed(at);
+                }
+                if (!moves(from, to)) {
+                    throw new EngineException("embedding " + key + " cannot go from " + from + " to " + to);
+                }
+                // Two switches of one base's default must not both commit: each guards every space.
+                guards.add(new CommitRequest.RangeRead(SystemObjects.EMBEDDING, new byte[0], null));
+                if (from == EmbeddingState.BUILDING && to != EmbeddingState.RETIRED) {
+                    String unready = unready(space, schema, at, guards);
+                    if (unready != null) {
+                        return new Outcome.ConstraintViolated(unready);
+                    }
+                    touch(space, schema, Map.of(), writes);
+                }
+                if (to == EmbeddingState.DEFAULT) {
+                    for (EmbeddingDef other : schema.embeddings().values()) {
+                        if (other.base().equals(space.base()) && other.state() == EmbeddingState.DEFAULT) {
+                            writes.add(new CommitRecord.Write(SystemObjects.EMBEDDING, Catalog.embeddingKey(
+                                    other.key()), Catalog.encodeEmbedding(other.withState(EmbeddingState.ACTIVE))));
+                        }
+                    }
+                }
+                writes.add(new CommitRecord.Write(SystemObjects.EMBEDDING, Catalog.embeddingKey(key),
+                        Catalog.encodeEmbedding(space.withState(to))));
+            }
         }
         return built(await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
                 writes, guards, List.of(), List.of()))), builds);
+    }
+
+    /**
+     * The life cycle's moves (slice 4 plan §4): out of {@code BUILDING} to any later state; between {@code ACTIVE} and
+     * {@code DEFAULT}; to {@code RETIRED} from any. Nothing goes back to {@code BUILDING}, and nothing leaves
+     * {@code RETIRED}: a retired version is dropped, and a new one has a new key.
+     */
+    private static boolean moves(EmbeddingState from, EmbeddingState to) {
+        return from != EmbeddingState.RETIRED && to != EmbeddingState.BUILDING;
+    }
+
+    /** Why a new space may not start in its declared state: only {@code BUILDING} and {@code ACTIVE} are declared. */
+    private static Optional<String> creationState(EmbeddingDef space) {
+        return space.state() == EmbeddingState.BUILDING || space.state() == EmbeddingState.ACTIVE ? Optional.empty()
+                : Optional.of("embedding " + space.key() + " is created BUILDING or ACTIVE, not " + space.state()
+                        + "; set its state after");
+    }
+
+    /**
+     * Why {@code space} cannot be active at {@code at} (slice 4 plan §7.2): the first entity of its tables, in storage
+     * order, without a vector, or whose vector is stale; {@code null} if every one has a current vector. Each entity
+     * table and vector table read is guarded, so a write after {@code at} that could change the answer refuses the
+     * commit. A table not yet stored is empty.
+     */
+    private String unready(EmbeddingDef space, Catalog.Schema schema, Timestamp at,
+                           List<CommitRequest.ReadItem> guards) {
+        for (String name : space.tables()) {
+            Catalog.Table t = schema.table(name).orElse(null);
+            if (t == null) {
+                continue;
+            }
+            Catalog.Table v = schema.table(space.storage(name)).orElse(null);
+            java.util.TreeMap<byte[], byte[]> vectors = v == null ? new java.util.TreeMap<>(java.util.Arrays::compareUnsigned)
+                    : scanAll(v, at, guards);
+            for (Map.Entry<byte[], byte[]> e : scanAll(t, at, guards).entrySet()) {
+                Object id = Keys.decode(e.getKey()).getLast();
+                byte[] vector = vectors.get(e.getKey());
+                if (vector == null) {
+                    return "embedding " + space.key() + " cannot be active: " + name + " " + id + " has no vector";
+                }
+                Row row = decode(t, e.getValue());
+                if (!Vectors.current(space, t.def(), row, decode(v, vector))) {
+                    return "embedding " + space.key() + " cannot be active: the vector of " + name + " " + id
+                            + " is stale";
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Every row of {@code t} at {@code at} by storage key, the range guarded. */
+    private java.util.TreeMap<byte[], byte[]> scanAll(Catalog.Table t, Timestamp at,
+                                                      List<CommitRequest.ReadItem> guards) {
+        CommitRequest.RangeRead read = new CommitRequest.RangeRead(t.id(), new byte[0], null);
+        serve(read, at);
+        guards.add(read);
+        java.util.TreeMap<byte[], byte[]> out = new java.util.TreeMap<>(java.util.Arrays::compareUnsigned);
+        try (VersionStore.Cursor c = store.scan(t.id(), new byte[0], null, at)) {
+            while (c.next()) {
+                out.put(c.key(), c.value());
+            }
+        } catch (IOException e) {
+            throw new EngineException("scanning " + t.def().name(), e);
+        }
+        return out;
+    }
+
+    private static Row decode(Catalog.Table t, byte[] value) {
+        try {
+            return RowCodec.decode(t.def().types(), value);
+        } catch (MalformedException e) {
+            throw new EngineException("a row of " + t.def().name() + " is damaged: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Rewrites, unchanged, the catalog rows of the stored tables a synchronous space applies to, except those being
+     * written anyway, as the space becomes enforced. A transaction writing one of them guards its catalog row, so one
+     * that began before cannot commit an entity without its vector after (slice 4 plan §7.3).
+     */
+    private static void touch(EmbeddingDef space, Catalog.Schema schema, Map<String, TableDef> writing,
+                              List<CommitRecord.Write> writes) {
+        if (!space.synchronous()) {
+            return;
+        }
+        for (String name : space.tables()) {
+            if (!writing.containsKey(name)) {
+                schema.table(name).ifPresent(t -> writes.add(new CommitRecord.Write(SystemObjects.TABLE,
+                        t.catalogKey(), Catalog.encode(t))));
+            }
+        }
     }
 
     /** The user table {@code name}: refused if it does not exist, or is a system table, which only the engine changes. */
@@ -467,6 +600,7 @@ public final class Shard implements AutoCloseable {
                     : s.table(n).map(Catalog.Table::def).orElse(null)));
             Optional<EmbeddingDef> stored = s.embedding(e.key());
             if (stored.isEmpty()) {
+                creationState(e).ifPresent(problems::add);
                 changedSpaces.add(e);
                 for (String table : e.tables()) {
                     if (s.table(e.storage(table)).isEmpty()) {
@@ -494,6 +628,14 @@ public final class Shard implements AutoCloseable {
             writes.add(new CommitRecord.Write(SystemObjects.EMBEDDING, Catalog.embeddingKey(e.key()),
                     Catalog.encodeEmbedding(e)));
             guards.addAll(tableGuards(e.tables(), s, changed));
+            if (s.embedding(e.key()).isEmpty() && e.state() == EmbeddingState.ACTIVE) {
+                // A new active space over tables that hold rows needs their vectors first (§7.2).
+                String unready = unready(e, s, at, guards);
+                if (unready != null) {
+                    return new Outcome.ConstraintViolated("cannot register: " + unready);
+                }
+                touch(e, s, changed, writes);
+            }
         }
         List<CompletableFuture<String>> builds = new ArrayList<>();
         int first = changed.isEmpty() ? 0 : nextId(at);

@@ -118,6 +118,23 @@ public record EmbeddingDef(String key, List<String> tables, List<String> sources
         return STORAGE_PREFIX + key + ":" + table;
     }
 
+    /**
+     * The key of the space a vector table belongs to, {@code doc@v1} for {@code $vec:doc@v1:chunk}; {@code null} if
+     * {@code table} is not a vector table's name. A key holds no {@code :}, so the split is unambiguous.
+     */
+    public static String keyOfStorage(String table) {
+        if (!table.startsWith(STORAGE_PREFIX)) {
+            return null;
+        }
+        int colon = table.indexOf(':', STORAGE_PREFIX.length());
+        return colon < 0 ? null : table.substring(STORAGE_PREFIX.length(), colon);
+    }
+
+    /** Whether a commit must write this space's vectors: synchronous, and {@code ACTIVE} or {@code DEFAULT}. */
+    public boolean enforced() {
+        return synchronous && (state == EmbeddingState.ACTIVE || state == EmbeddingState.DEFAULT);
+    }
+
     /** The same space in {@code state}. */
     public EmbeddingDef withState(EmbeddingState state) {
         return new EmbeddingDef(key, tables, sources, type, dims, synchronous, indexes, threshold, state);

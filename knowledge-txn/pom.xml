@@ -26,5 +26,9 @@
             <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-expr</artifactId>
         </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-index-vector</artifactId>
+        </dependency>
     </dependencies>
 </project>

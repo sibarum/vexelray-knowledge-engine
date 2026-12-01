@@ -1,6 +1,7 @@
 package dev.vexelray.knowledge.shard;
 
 import dev.vexelray.knowledge.api.CommitOptions;
+import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.KeyRange;
 import dev.vexelray.knowledge.api.Outcome;
@@ -19,6 +20,8 @@ import dev.vexelray.knowledge.api.query.Query;
 import dev.vexelray.knowledge.api.query.QueryResult;
 import dev.vexelray.knowledge.api.query.Rel;
 import dev.vexelray.knowledge.api.query.Result;
+import dev.vexelray.knowledge.api.vector.Embedded;
+import dev.vexelray.knowledge.api.vector.Vec;
 import dev.vexelray.knowledge.exec.Executor;
 import dev.vexelray.knowledge.expr.IrText;
 import dev.vexelray.knowledge.query.Physical;
@@ -183,6 +186,26 @@ final class QueryTxn implements Txn {
     @Override
     public <B, X extends Extension<B>> void demote(Ref<B> base, ExtensionType<X, B> type) {
         txn.demote(base, type);
+    }
+
+    @Override
+    public void embed(String table, Id id, String key, Vec vec, String instruction) {
+        txn.embed(table, id, key, vec, instruction);
+    }
+
+    @Override
+    public void unembed(String table, Id id, String key) {
+        txn.unembed(table, id, key);
+    }
+
+    @Override
+    public Optional<Embedded> vector(String table, Id id, String key) {
+        return txn.vector(table, id, key);
+    }
+
+    @Override
+    public Optional<EmbeddingDef> embedding(String name) {
+        return txn.embedding(name);
     }
 
     @Override
