@@ -1,7 +1,8 @@
 # Idea: dual-lattice quantization (rationals and φ)
 
 Status: **idea, not a slice.** Recorded 2026-12-01 from a design conversation. Experiments 1 and 2 ran the same day
-(§4, results): they reject the two-lattice pair and point to three conjugate hexagonal partitions instead. Nothing here is decided; whether any of
+(§4, results): they reject the two-lattice pair and point to three conjugate hexagonal partitions instead, a
+low-dimensional index only. Experiment 3 (the E₈ codec, on GloVe) passed its kill criterion. Nothing here is decided; whether any of
 it becomes a slice is the author's call, after the experiments in §4. It would sit behind the vector index plugin
 interface (architecture.md §10) beside flat and HNSW, and would need no protocol change.
 
@@ -154,6 +155,64 @@ no-miss guarantee and 20 to 40× fewer routed misses than shifted grids); d = 4 
 costs scanning hundreds of thousands of times more points than it returns. Embeddings would have to be projected to
 3 or 4 dimensions first, which discards most of what they encode. So this direction serves geo, geo × time and small
 feature spaces, not embedding search; the E₈ codec (experiment 3) stays the separate track for vectors.
+
+### Experiment 3, synthetic data: the E₈ codec (2026-12-01)
+
+Synthetic data only so far: 100,000 vectors in 128 dimensions, i.i.d. Gaussian and a Gaussian mixture with a decaying
+spectrum, both after a randomized Hadamard rotation. Code, method and output:
+[experiments/e8-codec](../experiments/e8-codec/).
+
+| bits/dim | SQ SNR | E₈ SNR | PQ SNR | bound | recall@10 SQ / E₈ / PQ (mixture) | encode µs, SQ / E₈ / PQ |
+|---|---|---|---|---|---|---|
+| 1 | 4.44 dB | 4.99 dB | 5.63 dB | 6.02 dB | 0.557 / 0.558 / 0.555 | 0.2 / 8 / 14 |
+| 2 | 9.32 dB | 10.20 dB | 10.48 dB | 12.04 dB | 0.717 / 0.728 / 0.728 | 0.2 / 5 / 19 |
+| 4 | 19.53 dB | 21.30 dB | 21.21 dB | 24.08 dB | 0.901 / 0.911 / 0.907 | 0.2 / 1.8 / 31 |
+
+(Mixture dataset; the Gaussian one gives the same SNR ordering, except that E₈ beats PQ at 2 bits, 10.19 against
+10.08 dB.)
+
+- **With no training, E₈ matches trained PQ from 2 bits/dim up** and beats scalar quantization by 0.9 dB (2 bits)
+  to 1.8 dB (4 bits). E₈'s codebook is fixed, so it never goes stale as data changes and every replica encodes alike;
+  PQ needs k-means and retraining.
+- **At 1 bit/dim trained PQ wins on clustered data** (5.63 against 4.99 dB): 256 fitted centroids beat 241 fixed ones
+  when the data has structure.
+- **SNR gains move recall only a little**: 1 to 4 points of recall@10 over scalar quantization. Fewer bits or a
+  reranking step may matter more than the codec itself.
+- **E₈ is cheap at high rates**: 1.8 µs per 128-dim vector at 4 bits, unoptimized, against 31 µs for PQ. Scalar
+  quantization is faster still.
+- **Headroom:** the overload fallback loses 0.17 dB at 2 bits against an exact codebook search.
+
+### Experiment 3 on real embeddings: GloVe 6B (2026-12-01)
+
+GloVe 100d and 300d, 399,000 base vectors and 1,000 held-out queries each, unit-normalized (angular). RaBitQ added
+(an extended-RaBitQ approximation for 2 and 4 bits; 1-bit RaBitQ is the sign code), and every codec also read with
+RaBitQ's corrected distance estimator (recall\*). Output: [results-glove.txt](../experiments/e8-codec/results-glove.txt).
+
+Best recall@10 of each codec, plain or corrected, whichever is higher:
+
+| bits/dim (bytes/vec at 300d) | SQ | RaBitQ | PQ (trained) | E₈ |
+|---|---|---|---|---|
+| 100d, 1 | 0.336 | 0.326 | 0.365 | **0.367** |
+| 100d, 2 | 0.605 | 0.607 | **0.646** | **0.646** |
+| 100d, 4 | 0.868 | 0.881 | 0.892 | **0.894** |
+| 300d, 1 (38 B) | 0.457 | 0.456 | 0.479 | **0.488** |
+| 300d, 2 (76 B) | 0.701 | 0.702 | 0.723 | **0.724** |
+| 300d, 4 (152 B) | 0.899 | 0.902 | 0.915 | **0.919** |
+
+SNR on GloVe is within 0.1 dB of the synthetic run for every codec: after the rotation, real embeddings look
+Gaussian to a quantizer, so the synthetic numbers carry over.
+
+- **The kill criterion is not met.** E₈ beats RaBitQ at every rate tested, by 2 to 4 points of recall at 1 and 2
+  bits and 1.3 to 1.7 points at 4 bits, and ties or edges out trained PQ everywhere, with no training. (The RaBitQ
+  here is an approximation: 64 candidate steps, not the exact search of the published method.)
+- **RaBitQ's corrected estimator is worth more than the codec choice at low rates**, and it applies to any codec:
+  E₈ at 2 bits on 300d goes from 0.680 to 0.724 with it. A real codec would use E₈ codes with the corrected estimator.
+- **Deterministic:** every codec re-encodes bit-identically, sequentially or in parallel, and on 3 or 20 threads.
+- **Speed:** E₈ at 4 bits encodes a 300-dim vector in 4.3 µs against PQ's 46 µs, unoptimized; scalar codes are ten
+  times faster again. Search-side cost (distance from a query to an E₈ code via lookup tables) is untested.
+- **The size of the win is modest:** about one point of recall over the best alternative at 2–4 bits. What E₈ buys
+  is PQ-level quality with no training, a fixed codebook that never goes stale, and bit-exact encodes on every
+  replica.
 
 ## 5. What to prove in [proofs/](../../proofs/README.md), if it goes ahead
 

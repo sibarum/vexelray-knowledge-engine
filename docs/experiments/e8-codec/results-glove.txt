@@ -1,0 +1,33 @@
+E8 points with norm^2 <= 2: enumerated 241, theta series 241
+E8 points with norm^2 <= 10: enumerated 56881, theta series 56881
+decoder vs brute force on 200000 random points: 0 disagreements
+
+== glove-100: 399000 base, 1000 queries, dim 100 (padded 104) ==
+codec      bits/dim  B/vec   SNR dB bound dB recall@10   recall* overload  us/vec     hash  seq=
+E8-56881 on the tuning sample: shrink fallback MSE 0.09509, exact codebook search MSE 0.09149
+SQ1           1.000     13     4.44     6.02     0.336     0.326    0.00%    0.19 84c6484d   yes
+E8-241        0.989     13     4.99     5.96     0.367     0.362    0.00%    6.46 5246dc88   yes
+PQ8           1.000     13     5.11     6.02     0.365     0.364    0.00%   11.22 b88fccc0   yes
+SQ2           2.000     26     9.34    12.04     0.582     0.605    0.00%    0.19 a0d861b5   yes
+E8-56881      1.974     26    10.21    11.89     0.615     0.646   22.80%    4.10 df30bb10   yes
+PQ4           2.000     26    10.18    12.04     0.616     0.646    0.00%   13.98 ef815de5   yes
+SQ4           4.000     52    19.57    24.08     0.847     0.868    0.00%    0.17 1bea6094   yes
+E8-4.2e+09    3.994     52    21.32    24.05     0.869     0.894    3.28%    1.51 0ff18017   yes
+PQ2           4.000     52    21.00    24.08     0.873     0.892    0.00%   20.20 e40fe32d   yes
+RQ2           2.000     26     9.41    12.04     0.607     0.606    0.00%    9.07 8db0cb89   yes
+RQ4           4.000     52    20.22    24.08     0.881     0.881    0.00%    9.18 62f4a23d   yes
+
+== glove-300: 399000 base, 1000 queries, dim 300 (padded 304) ==
+codec      bits/dim  B/vec   SNR dB bound dB recall@10   recall* overload  us/vec     hash  seq=
+E8-56881 on the tuning sample: shrink fallback MSE 0.09695, exact codebook search MSE 0.09302
+SQ1           1.000     38     4.41     6.02     0.457     0.456    0.00%    0.48 228494bd   yes
+E8-241        0.989     38     4.96     5.96     0.484     0.488    0.00%   19.00 6bb892dc   yes
+PQ8           1.000     38     4.91     6.02     0.456     0.479    0.00%   38.17 5f5e6cc7   yes
+SQ2           2.000     76     9.27    12.04     0.655     0.701    0.00%    0.47 f4909e9c   yes
+E8-56881      1.974     75    10.13    11.89     0.680     0.724   22.90%   11.72 a31e2ed1   yes
+PQ4           2.000     76    10.04    12.04     0.669     0.723    0.00%   45.57 3a5b8a67   yes
+SQ4           4.000    152    19.43    24.08     0.865     0.899    0.00%    0.66 31ff0391   yes
+E8-4.2e+09    3.994    152    21.14    24.05     0.878     0.919    3.17%    4.30 ec626d00   yes
+PQ2           4.000    152    20.89    24.08     0.888     0.915    0.00%   46.01 b371f9be   yes
+RQ2           2.000     76     9.30    12.04     0.699     0.702    0.00%   24.84 57cb37af   yes
+RQ4           4.000    152    19.68    24.08     0.901     0.902    0.00%   25.24 15586eb2   yes
