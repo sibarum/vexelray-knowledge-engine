@@ -13,6 +13,7 @@ import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.testkit.LocalDriver;
 import dev.vexelray.knowledge.time.Hlc;
 import dev.vexelray.knowledge.txn.Sequencer;
+import dev.vexelray.knowledge.vector.Kernels;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.Charset;
@@ -59,8 +60,9 @@ final class GuardsTest {
      */
     record Module(String name, Class<?> anchor, Set<String> may) {
 
+        /** Its package: the last part of its name ({@code knowledge-index-vector} is {@code vector}). */
         String pkg() {
-            return name.substring("knowledge-".length());
+            return name.substring(name.lastIndexOf('-') + 1);
         }
     }
 
@@ -74,6 +76,8 @@ final class GuardsTest {
             new Module("knowledge-storage", FileIO.class, Set.of("storage", "encoding", "time", "api")),
             new Module("knowledge-index", BTreeIndex.class,
                     Set.of("index", "storage", "encoding", "time", "api")),
+            new Module("knowledge-index-vector", Kernels.class,
+                    Set.of("vector", "storage", "encoding", "time", "api")),
             new Module("knowledge-txn", Sequencer.class,
                     Set.of("txn", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-query", Planner.class,

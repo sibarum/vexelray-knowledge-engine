@@ -1,6 +1,6 @@
 # Slice 4: vectors
 
-Status: **planned** (2026-11-30). This is the fourth slice of [architecture.md](../architecture.md), after
+Status: **in progress**: V0 done (2026-11-30). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
 [slice 3](slice-3-graph.md): what is built, the decisions taken for it, the order to build it in, and how each step is
 shown to be done.
 
@@ -258,6 +258,23 @@ demotes the previous default of the base name to `active` in the same commit.
   accumulate exact `int32` products and apply the scales once.
 - Flat search reads the space table's rows at the snapshot (the transaction's own writes included), scores each, and
   keeps the best `k` in a bounded heap, ties by ID.
+
+As built in V0:
+
+- **`knowledge-index-vector`** holds `Kernels` (the reference kernels: dot, squared norm, squared L2 and squared L2 of
+  scaled vectors for `float`; exact dot, norm and L2 for `int8`), `Scoring` (the coefficient and the four modes, `NaN`
+  where a zero vector has no score) and `Elements` (the stored encoding: little-endian, the `int8` scale first). Its
+  package is `dev.vexelray.knowledge.vector`; the guards now take a module's package from the last part of its name.
+- **`knowledge-api`** gains `ElementType` (permanent codes), `ScoreMode` and `Vec`, an immutable vector with 1 to 4,096
+  finite elements; `float16` is held as its bits and widened exactly, and `Vec.float16Rounded` rounds to nearest even.
+- **`int8` with two different scales:** `l2` cannot stay exact, so the elements are widened (one rounding each) and
+  scored as `float32`; with equal scales it is exact, scaled once. `dot` and the norm are always exact, then scaled.
+- **Tests** (`KernelsTest`): every kernel equals a plain reference of the order bit for bit at 1 to 4,096 dimensions;
+  an input that sums to 1 in this order and to 0 left to right or pairwise; the error against exact `BigDecimal` sums
+  within the order's bound; `int8` exact against `long` at the extremes; every binary16 value round-tripped; and the
+  bits of every mode for each element type pinned. Planting a sequential combination fails three of them.
+- **The Vector API check (Q6)** is recorded in architecture.md §17 Q6: bit-identical in this order and builds with
+  empty config, about 4× faster on the JVM, about 14× slower under native-image. Scalar stays.
 
 ### 7.5 HNSW (`knowledge-index-vector`)
 

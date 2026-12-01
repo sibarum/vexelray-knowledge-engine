@@ -54,6 +54,11 @@
         </dependency>
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-index-vector</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-txn</artifactId>
             <scope>test</scope>
         </dependency>

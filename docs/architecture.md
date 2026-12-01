@@ -993,7 +993,12 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 5. ~~Free-node property typing.~~ **Decided:** there are no free-standing nodes or edges; every node is an entity
    and every edge a reference or an edge entity (§4.1).
 6. **Vector API under native-image.** Verify support; decide whether SIMD is in the MVP. *Decided for slice 4
-   (2026-11-30): scalar kernels only; slice 4 checks the Vector API under native-image and records the result here.*
+   (2026-11-30): scalar kernels only.* *Checked (2026-11-30, slice 4 V0, GraalVM for JDK 25.0.3, x86-64 with AVX2):* an
+   eight-lane `FloatVector` loop in the fixed order reproduces the scalar kernel's bits exactly (0 of 1,600 differ), and
+   builds and runs under native-image with empty reachability config. On the JVM it is about 4× faster than scalar (about
+   28 ns against 110 ns per 384-dimension dot product); under native-image it is about 14× *slower* (about 1,500 ns),
+   evidently because the image does not compile it to vector instructions. So the Vector API is not worth adopting for native
+   deployables as things stand; a JVM-only kernel, or hand-written kernels behind Panama (§5.3), remain the options.
 7. **Placement, replication and rebalancing (§11.1).** *Provisional:* partitioning and replication are one
    mechanism: one owner per key, copies filtered to placement units and allowed to overlap, with durability and
    visibility (the closed-timestamp offset, trailing to leading) as separate knobs per unit. Placement starts

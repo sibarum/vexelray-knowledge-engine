@@ -37,6 +37,8 @@
         <module>knowledge-storage</module>
         <!-- The index SPI and the B-tree secondary index over the version store. -->
         <module>knowledge-index</module>
+        <!-- Vector sets: element codecs, the scalar kernels in one reduction order, flat search, later HNSW. -->
+        <module>knowledge-index-vector</module>
         <!-- Catalog, ID generator, transactions, read path, the commit sequencer, idempotency, deadline. -->
         <module>knowledge-txn</module>
         <!-- The analyser and planner: plan IR to physical plans, EXPLAIN. -->
@@ -111,6 +113,11 @@
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-index</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-index-vector</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
