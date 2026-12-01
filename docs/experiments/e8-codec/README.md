@@ -51,3 +51,25 @@ The program first checks the lattice: the enumerated codebooks have the sizes th
 
 [results.txt](results.txt) (synthetic) and [results-glove.txt](results-glove.txt) are the outputs of the runs recorded
 in the idea note.
+
+## Search-side cost: `E8Search.java`
+
+```
+java -Xmx14g E8Search.java path/to/glove.6B.zip 100 300 > results-search.txt   # about 2 minutes
+```
+
+Uses `E8Bench.java` from this directory (multi-file source launch). On GloVe, it measures how fast each code can be
+scored against a query, and recall for scan-then-rerank layouts. Every scan uses the corrected estimator.
+
+- **E8-56881, table decode:** a 16-bit index per 8-dim block; scoring looks up the codeword's doubled coordinates in a
+  455 KB int8 table and does 8 multiply-adds.
+- **E8-241, lookup table:** an 8-bit index per block; scoring sums one per-query table entry ⟨q_block, codeword⟩ per
+  block, as PQ does.
+- **E8-241x2:** an E8-241 code plus an E8-241 code of its residual (own scale): 241² combinations, 1.98 bits/dim,
+  scored with two lookups into the same per-query table.
+- **Two tiers:** scan one code, keep the best R, rerank them with a second code (an E8-56881 code of the residual) or
+  with the float vectors.
+
+Scoring speed is single-threaded plain Java (no SIMD intrinsics), so the ratios matter more than the absolute numbers;
+the PQ and E8-241 timings use random codes, the others real ones. [results-search.txt](results-search.txt) is the run
+recorded in the idea note.

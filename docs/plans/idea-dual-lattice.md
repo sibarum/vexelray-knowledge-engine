@@ -214,6 +214,43 @@ Gaussian to a quantizer, so the synthetic numbers carry over.
   is PQ-level quality with no training, a fixed codebook that never goes stale, and bit-exact encodes on every
   replica.
 
+### Experiment 3, search side: scoring cost and scan-then-rerank (2026-12-01)
+
+Same GloVe split; code and output: [E8Search.java](../experiments/e8-codec/E8Search.java),
+[results-search.txt](../experiments/e8-codec/results-search.txt). GloVe 300d, single thread, plain Java:
+
+| Code | bits/dim | SNR | full-scan recall@10 | ns per vector scored |
+|---|---|---|---|---|
+| float32 | 32 | exact | 1 | 156 |
+| int8 scalar | 8 | | | 136 |
+| PQ8 (lookup table) | 1 | 4.91 dB | 0.479 | 14 |
+| **E8-241 (lookup table)** | 0.99 | 4.96 dB | 0.488 | 14 |
+| PQ4 (lookup table) | 2 | 10.04 dB | 0.723 | 30 |
+| E8-56881 (table decode) | 1.97 | 10.13 dB | 0.724 | 107 |
+| **E8-241 + residual E8-241** (two lookups) | 1.98 | 9.87 dB | 0.714 | 21 |
+
+Recall@10 when a scan keeps the best R and reranks them with the float vectors:
+
+| Scan | R = 20 | 50 | 100 | 200 | 500 |
+|---|---|---|---|---|---|
+| E8-241 (1 bit) | 0.644 | 0.804 | 0.889 | 0.947 | 0.984 |
+| E8-241 + residual (2 bits) | 0.898 | 0.981 | **0.997** | 1.000 | 1.000 |
+
+(Reranking with a 2-bit E8 code of the residual instead of floats saturates at the 4-bit full-scan recall, 0.901, by
+R = 100; a residual tier is worth less than one 4-bit E8 code, 19.46 against 21.14 dB.)
+
+- **Decoding the 56881-point codebook through a table is too slow to scan with**: 3.5× PQ4's cost for the same bits.
+  The structured codebook that E₈ allows has to be paid for at scan time, unless it is decoded with arithmetic or an
+  E8P-style factored table.
+- **Two 1-bit E₈ codes, base plus residual, are the practical 2-bit code**: 0.26 dB below the lattice code, about PQ4's
+  recall, scored at PQ speed or better from one 241-entry table per block, and still with no training.
+- **The layout that works: a 2-bit E8-241x2 scan, then a float rerank of the top 100: recall@10 0.997** on GloVe 300d
+  (0.986 on 100d), scanning 76 bytes per vector. In the engine the float vector is already in the row, so the rerank
+  is 100 row reads.
+- **Caveat on speed:** these are scalar Java loops. Native PQ "fast scan" packs 4-bit codes so that a 16-entry table
+  fits in a SIMD register; a 241-entry table cannot use that trick and would need gathers. Whether E₈ stays level with
+  PQ under SIMD is untested.
+
 ## 5. What to prove in [proofs/](../../proofs/README.md), if it goes ahead
 
 None of this is required: the repo requires proofs only for protocol changes, and a vector index is not one (slice 4

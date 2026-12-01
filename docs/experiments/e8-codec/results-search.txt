@@ -1,0 +1,47 @@
+E8 points with norm^2 <= 2: enumerated 241, theta series 241
+E8 points with norm^2 <= 10: enumerated 56881, theta series 56881
+decoder vs brute force on 200000 random points: 0 disagreements
+
+== glove-100: 399000 base, 1000 queries, dim 100 (padded 104) ==
+tier 1 alone: 10.21 dB; tiers 1+2: 19.72 dB (single E8 code at 4 bits, from E8Bench: see results-glove.txt)
+both tiers as one full scan (4 bits/dim): recall@10 0.875
+scan tier 1, keep R:           10     20     50    100    200    500   1000
+  rerank with tier 2        0.646  0.801  0.864  0.874  0.875  0.875  0.875
+  rerank with float vectors  0.646  0.834  0.957  0.988  0.998  1.000  1.000
+
+E8-241 alone (1 bit/dim): 4.99 dB; E8-241 + residual E8-241 (1.98 bits/dim): 9.94 dB
+full-scan recall@10: E8-241 0.362, E8-241 + residual 0.634
+scan, keep R:                  10     20     50    100    200    500   1000
+  E8-241, float rerank      0.362  0.502  0.688  0.801  0.887  0.958  0.983
+  E8-241x2, float rerank    0.634  0.822  0.951  0.986  0.997  1.000  1.000
+scoring, one thread                  ns/vec     Mvec/s
+float32 dot                           34.89       28.7
+int8 scalar codes (8 bits/dim)        40.17       24.9
+PQ8 lookup table (1 bit/dim)           5.00      200.0
+E8-241 lookup table (1 bit/dim)        5.90      169.4
+PQ4 lookup table (2 bits/dim)          9.71      103.0
+E8-56881 table decode (2 bits/dim)    37.68       26.5
+E8-241 + residual, two lookups (2)     8.24      121.3
+two tiers, R = 100 (whole query)      39.59       25.3
+
+== glove-300: 399000 base, 1000 queries, dim 300 (padded 304) ==
+tier 1 alone: 10.13 dB; tiers 1+2: 19.46 dB (single E8 code at 4 bits, from E8Bench: see results-glove.txt)
+both tiers as one full scan (4 bits/dim): recall@10 0.901
+scan tier 1, keep R:           10     20     50    100    200    500   1000
+  rerank with tier 2        0.724  0.862  0.898  0.900  0.901  0.901  0.901
+  rerank with float vectors  0.724  0.902  0.984  0.997  1.000  1.000  1.000
+
+E8-241 alone (1 bit/dim): 4.96 dB; E8-241 + residual E8-241 (1.98 bits/dim): 9.87 dB
+full-scan recall@10: E8-241 0.488, E8-241 + residual 0.714
+scan, keep R:                  10     20     50    100    200    500   1000
+  E8-241, float rerank      0.488  0.644  0.804  0.889  0.947  0.984  0.994
+  E8-241x2, float rerank    0.714  0.898  0.981  0.997  1.000  1.000  1.000
+scoring, one thread                  ns/vec     Mvec/s
+float32 dot                          156.42        6.4
+int8 scalar codes (8 bits/dim)       135.64        7.4
+PQ8 lookup table (1 bit/dim)          14.05       71.2
+E8-241 lookup table (1 bit/dim)       14.09       71.0
+PQ4 lookup table (2 bits/dim)         30.46       32.8
+E8-56881 table decode (2 bits/dim)   106.64        9.4
+E8-241 + residual, two lookups (2)    20.70       48.3
+two tiers, R = 100 (whole query)     110.21        9.1
