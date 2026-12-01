@@ -97,7 +97,7 @@ final class EmbeddingTest {
     void declaredSpacesAreRegisteredWithTheirTablesAndKept() throws IOException {
         assertEquals(new EmbeddingDef("doc@v1", List.of("chunk"), List.of("text"), ElementType.FLOAT32, 4, true,
                 List.of(EmbeddingDef.Hnsw.of(ScoreMode.COSINE)), 0.82, EmbeddingState.ACTIVE), V1);
-        assertEquals(List.of(new EmbeddingDef.Hnsw(ScoreMode.COSINE, 8, 64), EmbeddingDef.Hnsw.of(ScoreMode.DOT)),
+        assertEquals(List.of(EmbeddingDef.Hnsw.of(ScoreMode.COSINE, 8, 64), EmbeddingDef.Hnsw.of(ScoreMode.DOT)),
                 V2.indexes());
         assertEquals(EmbeddingState.BUILDING, V2.state());
         assertEquals("doc", V2.base());
@@ -246,9 +246,9 @@ final class EmbeddingTest {
                 ElementType.FLOAT32, 4097, false, List.of(), null, EmbeddingState.ACTIVE));
         assertThrows(IllegalArgumentException.class, () -> new EmbeddingDef("d@v1", List.of("t"), List.of(),
                 ElementType.FLOAT32, 4, false, List.of(EmbeddingDef.Hnsw.of(ScoreMode.DOT),
-                new EmbeddingDef.Hnsw(ScoreMode.DOT, 4, 10)), null, EmbeddingState.ACTIVE));
-        assertThrows(IllegalArgumentException.class, () -> new EmbeddingDef.Hnsw(ScoreMode.L2, 1, 10));
-        assertThrows(IllegalArgumentException.class, () -> new EmbeddingDef.Hnsw(ScoreMode.L2, 16, 8));
+                EmbeddingDef.Hnsw.of(ScoreMode.DOT, 4, 10)), null, EmbeddingState.ACTIVE));
+        assertThrows(IllegalArgumentException.class, () -> EmbeddingDef.Hnsw.of(ScoreMode.L2, 1, 10));
+        assertThrows(IllegalArgumentException.class, () -> EmbeddingDef.Hnsw.of(ScoreMode.L2, 16, 8));
         assertThrows(IllegalArgumentException.class, () -> new EmbeddingDef("d@v1", List.of("t"), List.of(),
                 ElementType.FLOAT32, 4, false, List.of(), Double.NaN, EmbeddingState.ACTIVE));
     }

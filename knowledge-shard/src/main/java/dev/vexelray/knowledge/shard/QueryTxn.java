@@ -61,7 +61,7 @@ final class QueryTxn implements Txn {
     private Ran run(Rel query) {
         long start = System.nanoTime();
         QueryReads reads = Shard.reads(txn);
-        Physical plan = Planner.plan(query, reads.schema(), reads::indexes, chooser);
+        Physical plan = Planner.plan(query, reads.schema(), reads::indexes, chooser, reads.vectorPlugins());
         Executor.Output out = Executor.run(plan, reads, maxRows);
         AuditRecord audit = new AuditRecord(IrText.print(query), reads.at(), Planner.explain(plan), out.indexes(),
                 out.operators(), out.rows().size(), System.nanoTime() - start, out.adjacencyReads(), out.vectors());
@@ -98,7 +98,7 @@ final class QueryTxn implements Txn {
     @Override
     public Plan explain(Rel query) {
         QueryReads reads = Shard.reads(txn);
-        return Planner.explain(Planner.plan(query, reads.schema(), reads::indexes, chooser));
+        return Planner.explain(Planner.plan(query, reads.schema(), reads::indexes, chooser, reads.vectorPlugins()));
     }
 
     // ---- the transaction's own ----

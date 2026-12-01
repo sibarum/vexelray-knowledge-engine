@@ -22,5 +22,9 @@
             <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-api</artifactId>
         </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-time</artifactId>
+        </dependency>
     </dependencies>
 </project>

@@ -64,18 +64,22 @@ public final class Shard implements AutoCloseable {
     final ShardSettings settings;
     final Registry registry = new Registry();
     final IndexBuilder builder = new IndexBuilder(this);
+    final VectorIndexes vectors;
     private final Map<TableDef, List<NamedCheck>> compiledChecks = new ConcurrentHashMap<>();
     private final AtomicLong txnIds;
     /** Open snapshots and how many transactions hold each: what holds back the GC horizon. */
     private final ConcurrentSkipListMap<Timestamp, Integer> snapshots = new ConcurrentSkipListMap<>();
 
-    private Shard(VersionStore store, Sequencer sequencer, IdGenerator generator, Hlc hlc, ShardSettings settings) {
+    private Shard(VersionStore store, Sequencer sequencer, IdGenerator generator, Hlc hlc, ShardSettings settings)
+            throws IOException {
         this.store = store;
         this.sequencer = sequencer;
         this.generator = generator;
         this.hlc = hlc;
         this.settings = settings;
         this.txnIds = new AtomicLong(hlc.current().wallMicros() << 4);
+        this.vectors = new VectorIndexes(this, catalog.at(store, Timestamp.MAX));
+        sequencer.applied(vectors::applied);
     }
 
     /**
@@ -121,13 +125,19 @@ public final class Shard implements AutoCloseable {
         }
     }
 
-    /** The sequencer, the flusher and the compactor, for a driver to call. */
+    /** The sequencer, the flusher, the compactor, the index builder and the vector indexes' step, for a driver. */
     public List<Step> steps() {
         return List.of(
                 new Step("sequencer", sequencer::step),
                 new Step("flusher", store::flushStep),
                 new Step("compactor", () -> store.compactStep(horizon())),
-                new Step("builder", builder::step));
+                new Step("builder", builder::step),
+                new Step("vectors", vectors::step));
+    }
+
+    /** The HNSW indexes (slice 4 plan §7.5). */
+    public VectorIndexes vectors() {
+        return vectors;
     }
 
     /** The GC horizon: min(oldest open snapshot, now − R). Nothing at or above it is collected. */
@@ -299,6 +309,7 @@ public final class Shard implements AutoCloseable {
                 List<String> problems = Registration.validate(space, n -> schema.table(n).map(Catalog.Table::def)
                         .orElse(null));
                 creationState(space).ifPresent(problems::add);
+                problems.addAll(indexProblems(space));
                 if (!problems.isEmpty()) {
                     throw new EngineException(String.join("; ", problems));
                 }
@@ -379,6 +390,21 @@ public final class Shard implements AutoCloseable {
      */
     private static boolean moves(EmbeddingState from, EmbeddingState to) {
         return from != EmbeddingState.RETIRED && to != EmbeddingState.BUILDING;
+    }
+
+    /** What is wrong with a space's vector indexes: a kind no plugin has, or what its plugin refuses (§17 Q25). */
+    private List<String> indexProblems(EmbeddingDef space) {
+        List<String> out = new ArrayList<>();
+        for (EmbeddingDef.VectorIndex v : space.indexes()) {
+            Optional<dev.vexelray.knowledge.vector.VectorIndexPlugin> p = settings.vectorIndexes().get(v.kind());
+            if (p.isEmpty()) {
+                out.add("embedding " + space.key() + ": no vector index plugin of kind " + v.kind() + "; this shard has "
+                        + settings.vectorIndexes().kinds());
+            } else {
+                p.get().validate(space, v).forEach(x -> out.add("embedding " + space.key() + ": " + x));
+            }
+        }
+        return out;
     }
 
     /** Why a new space may not start in its declared state: only {@code BUILDING} and {@code ACTIVE} are declared. */
@@ -598,6 +624,7 @@ public final class Shard implements AutoCloseable {
             }
             problems.addAll(Registration.validate(e, n -> userTables.containsKey(n) ? userTables.get(n)
                     : s.table(n).map(Catalog.Table::def).orElse(null)));
+            problems.addAll(indexProblems(e));
             Optional<EmbeddingDef> stored = s.embedding(e.key());
             if (stored.isEmpty()) {
                 creationState(e).ifPresent(problems::add);

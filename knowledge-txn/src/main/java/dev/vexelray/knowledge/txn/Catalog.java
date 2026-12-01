@@ -211,7 +211,7 @@ public final class Catalog {
     /** The format of a {@code $graph} row. */
     private static final int GRAPH_FORMAT = 1;
     /** The format of an {@code $embedding} row. */
-    private static final int EMBEDDING_FORMAT = 1;
+    private static final int EMBEDDING_FORMAT = 2;
 
     /**
      * Decoded schemas by their version: the commit timestamp of every visible $table row, in key order, then of every
@@ -500,9 +500,10 @@ public final class Catalog {
     }
 
     /**
-     * A space's {@code $embedding} row, format 1: its key; its tables and sources; its element type's code and its
-     * dimensions; whether it is synchronous; each HNSW index's metric (by name), m and efConstruction; whether it has a
-     * threshold, and the threshold's bits; its state (by name).
+     * A space's {@code $embedding} row, format 2: its key; its tables and sources; its element type's code and its
+     * dimensions; whether it is synchronous; each vector index's kind, metric (by name) and parameters (count, then each
+     * name and value, sorted); whether it has a threshold, and the threshold's bits; its state (by name). Format 1,
+     * slice 4's first, had only HNSW indexes, each its metric, m and efConstruction; it is still read.
      */
     static byte[] encodeEmbedding(EmbeddingDef e) {
         ByteWriter out = new ByteWriter();
@@ -516,10 +517,14 @@ public final class Catalog {
         Varint.write(out, e.dims());
         Varint.write(out, e.synchronous() ? 1 : 0);
         Varint.write(out, e.indexes().size());
-        for (EmbeddingDef.Hnsw h : e.indexes()) {
-            text(out, h.metric().name());
-            Varint.write(out, h.m());
-            Varint.write(out, h.efConstruction());
+        for (EmbeddingDef.VectorIndex v : e.indexes()) {
+            text(out, v.kind());
+            text(out, v.metric().name());
+            Varint.write(out, v.params().size());
+            for (Map.Entry<String, String> p : v.params().entrySet()) {
+                text(out, p.getKey());
+                text(out, p.getValue());
+            }
         }
         Varint.write(out, e.threshold() == null ? 0 : 1);
         if (e.threshold() != null) {
@@ -536,7 +541,7 @@ public final class Catalog {
         try {
             ByteReader in = new ByteReader(row);
             long format = Varint.read(in);
-            if (format != EMBEDDING_FORMAT) {
+            if (format != EMBEDDING_FORMAT && format != 1) {
                 throw new StoreCorruptedException("an $embedding row has format " + format);
             }
             String key = text(in);
@@ -551,10 +556,23 @@ public final class Catalog {
             ElementType type = ElementType.ofCode((int) Varint.read(in));
             int dims = (int) Varint.read(in);
             boolean synchronous = Varint.read(in) != 0;
-            List<EmbeddingDef.Hnsw> indexes = new ArrayList<>();
+            List<EmbeddingDef.VectorIndex> indexes = new ArrayList<>();
             for (int n = Varint.readLength(in, in.remaining()); n > 0; n--) {
+                if (format == 1) {
+                    ScoreMode metric = ScoreMode.valueOf(text(in));
+                    indexes.add(EmbeddingDef.Hnsw.of(metric, (int) Varint.read(in), (int) Varint.read(in)));
+                    continue;
+                }
+                String kind = text(in);
                 ScoreMode metric = ScoreMode.valueOf(text(in));
-                indexes.add(new EmbeddingDef.Hnsw(metric, (int) Varint.read(in), (int) Varint.read(in)));
+                Map<String, String> params = new java.util.TreeMap<>();
+                for (int p = Varint.readLength(in, in.remaining()); p > 0; p--) {
+                    String name = text(in);
+                    if (params.put(name, text(in)) != null) {
+                        throw new StoreCorruptedException("an $embedding row names parameter " + name + " twice");
+                    }
+                }
+                indexes.add(new EmbeddingDef.VectorIndex(kind, metric, params));
             }
             Double threshold = null;
             if (Varint.read(in) != 0) {

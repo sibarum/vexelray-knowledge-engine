@@ -47,7 +47,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * one; random nearest searches over scans, filters, subtrees and traversals, in each mode, {@code k} from 1 past the
  * row count; similarity in filters and sorts. The oracle runs each search's input without it, through the engine
  * (whose rows the slice 2 and 3 fuzzers check), then scores each row's vector with the reference kernel and ranks
- * best first, ties by ID. Every path the chooser can force must give exactly that, score for score.
+ * best first, ties by ID. Every flat path the chooser can force must give exactly that, score for score. An HNSW
+ * path (§8.4) must agree on every row it returns, score and visibility, in order, give {@code k} whenever {@code k}
+ * qualify, and find at least 95 % of the reference's rows over all its searches; one that falls back is flat, and exact.
  */
 final class VectorFuzzTest {
 
@@ -191,7 +193,7 @@ final class VectorFuzzTest {
         return out;
     }
 
-    /** The reference: each input row's vector scored by the reference kernel, best first, ties by ID. */
+    /** The reference: each input row's vector scored by the reference kernel, best first, ties by ID, all of them. */
     static List<List<Object>> oracle(Txn t, Search s) {
         QueryResult in = t.query(IrText.parseRel(s.input()));
         record Scored(Id id, float score) {
@@ -211,17 +213,19 @@ final class VectorFuzzTest {
         all.sort((a, b) -> a.score() != b.score() ? (Scoring.better(s.mode(), a.score(), b.score()) ? -1 : 1)
                 : a.id().compareTo(b.id()));
         List<List<Object>> out = new ArrayList<>();
-        for (Scored x : all.subList(0, (int) Math.min(s.k(), all.size()))) {
+        for (Scored x : all) {
             out.add(List.of(x.id(), (double) x.score()));
         }
         return out;
     }
 
     @Test
-    void everyFlatPathRanksAsTheReference() throws java.io.IOException {
+    void everyPathRanksAsTheReference() throws java.io.IOException {
         int worlds = 3;
         int searches = 600;
         Map<String, Integer> seen = new TreeMap<>();
+        long hnswWanted = 0;
+        long hnswFound = 0;
         for (int g = 0; g < worlds; g++) {
             LocalDriver driver = new LocalDriver();
             drivers.add(driver);
@@ -234,10 +238,11 @@ final class VectorFuzzTest {
             for (int n = 0; n < searches / worlds; n++) {
                 Search s = search(r, w);
                 String text = s.rel();
-                List<List<Object>> want;
+                List<List<Object>> all;
                 try (Txn t = e.begin(TxnOptions.snapshot())) {
-                    want = oracle(t, s);
+                    all = oracle(t, s);
                 }
+                List<List<Object>> want = all.subList(0, (int) Math.min(s.k(), all.size()));
                 int[] candidates = {1};
                 for (int k = 0; k < candidates[0]; k++) {
                     int choice = k;
@@ -248,8 +253,22 @@ final class VectorFuzzTest {
                     try (Txn t = e.begin(TxnOptions.snapshot(), chooser)) {
                         String plan = t.explain(IrText.parseRel(text)).toString();
                         QueryResult got = t.query(IrText.parseRel(text));
-                        assertEquals(want, ranked(got), text + "\n" + plan);
-                        seen.merge(plan.contains("flat space") ? "flat space" : "flat input", 1, Integer::sum);
+                        String audit = got.audit().vectors().getFirst();
+                        if (plan.contains(" hnsw ") && !audit.contains("fell back")) {
+                            List<List<Object>> rows = ranked(got);
+                            assertEquals(want.size(), rows.size(), "k whenever k qualify: " + text + "\n" + plan);
+                            assertTrue(all.containsAll(rows), "a row not as the snapshot has it: " + text + "\n" + plan);
+                            List<List<Object>> sorted = new ArrayList<>(rows);
+                            sorted.sort(java.util.Comparator.comparingInt(all::indexOf));
+                            assertEquals(sorted, rows, "best first, ties by ID: " + text);
+                            hnswWanted += want.size();
+                            hnswFound += rows.stream().filter(want::contains).count();
+                            seen.merge("hnsw", 1, Integer::sum);
+                        } else {
+                            assertEquals(want, ranked(got), text + "\n" + plan + audit);
+                            seen.merge(audit.contains("fell back") ? "fell back" : plan.contains("flat space")
+                                    ? "flat space" : "flat input", 1, Integer::sum);
+                        }
                         seen.merge(s.mode().text(), 1, Integer::sum);
                         seen.merge(s.key() + (s.space().equals(s.key()) ? "" : " by base"), 1, Integer::sum);
                         seen.merge(got.rows().size() < s.k() ? "fewer than k" : "k", 1, Integer::sum);
@@ -258,7 +277,9 @@ final class VectorFuzzTest {
             }
             similarity(e, r);
         }
-        for (String what : List.of("flat space", "flat input", "dot", "cosine", "l2", "l2_unit", "doc@v1",
+        assertTrue(hnswFound >= 0.95 * hnswWanted, "HNSW recall " + hnswFound + " of " + hnswWanted);
+        System.out.println("vector fuzzer: " + seen + ", HNSW found " + hnswFound + " of " + hnswWanted);
+        for (String what : List.of("flat space", "flat input", "hnsw", "dot", "cosine", "l2", "l2_unit", "doc@v1",
                 "doc@v1 by base", "doc@v2", "meta@v1", "fewer than k", "k")) {
             assertTrue(seen.getOrDefault(what, 0) >= 10, what + " too rarely: " + seen);
         }

@@ -33,6 +33,21 @@ public final class ManualDriver implements Driver {
         return any;
     }
 
+    /** Calls each step {@code which} takes, by name, once; answers whether any had work. */
+    public boolean stepAll(java.util.function.Predicate<String> which) {
+        boolean any = false;
+        for (Step s : steps) {
+            if (which.test(s.name())) {
+                try {
+                    any |= s.step();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(s.name() + " failed", e);
+                }
+            }
+        }
+        return any;
+    }
+
     /** Steps until no step has work. */
     public void runUntilIdle() {
         while (stepAll()) {

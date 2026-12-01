@@ -1069,6 +1069,45 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     digest of the source fields and the instruction, not the entity's version; scores are computed in `float32`, ties
     ranked by entity ID; a search covers one entity type; HNSW nodes are vector versions with visibility intervals,
     kept current by a step, a query scoring the not-yet-applied tail flat; pre-filter below 2,000 rows or a tenth.
+    *Decided (2026-12-01, slice 4 V4):* the HNSW search beam is ef = max(2k, 128), not max(2k, 64), and the
+    recall bar of 0.95 is held on embedding-like data (clusters in a low-dimensional latent space, projected up, with
+    noise). Data with no structure, isotropic blobs and the uniform cube in all 128 dimensions, is measured as a
+    stress case and not held to it: there any approximate index must visit most of the data for high recall.
+25. **Extensible vector indexing (§5.3, §10).** How far a vector index, and what it means by "near", can be supplied
+    as code rather than built in. Three levels, each larger than the last:
+    1. *Index plugins.* A vector index kind is a plugin, registered in code, never discovered, as §10 requires. HNSW
+       is the first. A plugin only proposes candidates: the engine keeps the pending tail, the exact re-score from
+       the rows at the snapshot, the fallback to flat and "k whenever k qualify", so a plugin can cost recall, never
+       correctness. Declared by a general `@VectorIndex(kind, metric, params)`, with `@Hnsw` as shorthand.
+       *Decided and built (2026-12-01, slice 4 V4):* `VectorIndexPlugin` and `NearestIndex` in
+       `knowledge-index-vector`, given to the shard in `ShardSettings`; an index whose kind has no plugin on this
+       shard is refused at declaration, and a stored one is searched flat.
+    2. *Similarity plugins.* A score mode supplied as code: a name, a direction (higher or lower is better) and a
+       deterministic score function, held to §4's rule that the same inputs give the same bits. This is a different
+       meaning of "near", not a faster one. An index exact in its own similarity is fast and exact together, but
+       only as good as that similarity is at what the embedding meant. *Deferred:* the interface to be designed
+       with level 1, built after slice 4's index files (V5).
+    3. *Element formats.* Vectors stored natively in a representation other than `float32`, `float16` and `int8`
+       (for example integer codes in a tree), which opens `ElementType`, its permanent codes, the stored encoding and
+       the IR's vector literal. *Deferred:* until it is needed, an index plugin computes its own representation from
+       the stored elements and keeps it in its own structure.
+26. **Tree-coded vectors (from `cott-lean`'s mediant tree).** Read a vector as pairs of components, unquotiented
+    (`q + i·p`), and address each pair's direction by its path in the iterated-mediant tree, with a scale. That tree
+    reaches every coprime ray exactly once, a prefix of the path is a cell of the circle, and neighbouring rays are
+    linked (`det = 1`), so a cell's boundary is itself a node and a search can step across it exactly. Gaussian and
+    Eisenstein integers carry the idea to the complex line. Two ways it could serve search, both open:
+    - **A, embeddings designed for it.** A model trained to produce tree codes, whose similarity *is* tree adjacency,
+      which might partition better for classification. That needs level 2 of Q25, and level 3 to store codes natively.
+    - **B, a transform of ordinary vectors.** No transform makes tree distance equal geometric distance in general:
+      a tree metric satisfies the four-point condition, Euclidean point sets do not, and embedding into trees costs
+      distortion growing like log n. What can be exact is search, not distance: the tree's cells give provable bounds
+      on geometric distance, a search prunes by them and re-scores what survives, as metric trees do. Per pair of
+      components, after a rotation that suits the data (PCA, deterministic linear algebra, not a model), this is a
+      product quantiser that needs no training, is deterministic, and refines by prefix.
+    The open risk: the tree's cells are even in hyperbolic measure, not in angle, and whether that helps on real
+    embeddings is for measurement. *Deferred:* an experiment, not a slice step. Measure recall, nodes visited and
+    bytes per vector against `float32` and scalar quantisation, with slice 4's recall harness on embedding-like data,
+    as a level-1 plugin.
 
 ---
 

@@ -73,11 +73,14 @@ public final class Planner {
     private final Catalog.Schema schema;
     private final Function<Catalog.Table, List<SecondaryIndex>> indexes;
     private final Chooser chooser;
+    private final dev.vexelray.knowledge.vector.VectorIndexPlugins plugins;
 
-    private Planner(Catalog.Schema schema, Function<Catalog.Table, List<SecondaryIndex>> indexes, Chooser chooser) {
+    private Planner(Catalog.Schema schema, Function<Catalog.Table, List<SecondaryIndex>> indexes, Chooser chooser,
+                    dev.vexelray.knowledge.vector.VectorIndexPlugins plugins) {
         this.schema = schema;
         this.indexes = indexes;
         this.chooser = chooser;
+        this.plugins = plugins;
     }
 
     /**
@@ -88,7 +91,16 @@ public final class Planner {
      */
     public static Physical plan(Rel query, Catalog.Schema schema, Function<Catalog.Table, List<SecondaryIndex>> indexes,
                                 Chooser chooser) {
-        Planner p = new Planner(schema, indexes, chooser);
+        return plan(query, schema, indexes, chooser, dev.vexelray.knowledge.vector.VectorIndexPlugins.builtIn());
+    }
+
+    /**
+     * The physical plan for {@code query}, its vector searches offered the indexes {@code plugins} can serve
+     * (architecture.md §10, §17 Q25): a declared index whose kind has no plugin here is not offered.
+     */
+    public static Physical plan(Rel query, Catalog.Schema schema, Function<Catalog.Table, List<SecondaryIndex>> indexes,
+                                Chooser chooser, dev.vexelray.knowledge.vector.VectorIndexPlugins plugins) {
+        Planner p = new Planner(schema, indexes, chooser, plugins);
         Physical plan = p.build(query);
         p.checkFetches(plan, plan.scope());
         return plan;
@@ -398,6 +410,19 @@ public final class Planner {
                 rows > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : 2 * rows));
         if (input instanceof Physical.Access a && !(a.path() instanceof Physical.UnderScan)) {
             candidates.add(new Physical.Candidate(new Physical.FlatSpace(), 2 * TABLE_SCAN));
+            for (dev.vexelray.knowledge.api.EmbeddingDef.VectorIndex v : space.indexes()) {
+                dev.vexelray.knowledge.vector.VectorIndexPlugin plugin = plugins.get(v.kind()).orElse(null);
+                if (plugin == null) {
+                    continue;
+                }
+                boolean same = v.metric() == x.mode();
+                int over = dev.vexelray.knowledge.api.EmbeddingDef.OVER_FETCH;
+                long want = same ? x.k() : x.k() > Long.MAX_VALUE / over ? Long.MAX_VALUE : over * x.k();
+                int beam = plugin.beam(v, want);
+                long cost = plugin.cost(v, want);
+                candidates.add(new Physical.Candidate(new Physical.IndexSearch(v.kind(), v.metric(), beam, want,
+                        plugin.describe(v, beam)), same ? cost : cost > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : 2 * cost));
+            }
         }
         int k = chooser.choose(candidates);
         if (k < 0 || k >= candidates.size()) {
@@ -1045,6 +1070,8 @@ public final class Planner {
         return switch (path) {
             case Physical.FlatInput x -> "flat input";
             case Physical.FlatSpace x -> "flat space " + n.vectors().def().name();
+            case Physical.IndexSearch x -> x.label()
+                    + (x.want() == n.k() ? "" : " over-fetch " + x.want());
         };
     }
 

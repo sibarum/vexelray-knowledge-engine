@@ -716,28 +716,63 @@ public final class Executor {
     }
 
     /**
-     * A nearest, flat (slice 4 plan §7.4): every candidate scored, the best {@code k} kept in a bounded heap. By its
-     * input's rows, or by every vector of the space's table, each entity looked up and the input's predicate applied.
+     * A nearest (slice 4 plan §7.4, §7.7): every candidate scored exactly, the best {@code k} kept in a bounded heap.
+     * Flat by its input's rows, or by every vector of the space's table; or by an HNSW graph's answers and the tail it
+     * left out, each re-read at the snapshot and re-scored. A graph that cannot answer at the snapshot, or whose answers
+     * leave fewer than {@code k}, gives way to the flat input: a filter never quietly shrinks a result.
      */
     private Iterator<Map<String, Bound>> nearest(Physical.Nearest n) {
         if (n.k() > maxRows) {
             throw new QueryTooLarge("a nearest " + n.k() + " holds more than " + maxRows + " rows");
         }
-        ScoreMode mode = n.mode();
-        Comparator<Scored> order = (a, b) -> {
-            if (a.score() != b.score()) {
-                return Scoring.better(mode, a.score(), b.score()) ? -1 : 1;
+        String path = Planner.describe(n.path(), n);
+        List<Scored> best;
+        if (n.path() instanceof Physical.IndexSearch h) {
+            Ranked r = indexSearch(n, h);
+            if (r == null) {
+                path += ", fell back to flat input: no index at this snapshot";
+                best = rank(n, open(n.input())).best();
+            } else if (r.best().size() < n.k()) {
+                path += ", fell back to flat input: " + r.best().size() + " of " + n.k() + " found";
+                best = rank(n, open(n.input())).best();
+            } else {
+                best = r.best();
+                path += ": " + r.scored() + " scored, tail " + lastTail;
             }
-            int c = a.id().compareTo(b.id());
-            return c != 0 ? c : Long.compare(a.seq(), b.seq());
-        };
+        } else {
+            Ranked r = rank(n, n.path() instanceof Physical.FlatSpace ? flatSpace(n) : open(n.input()));
+            best = r.best();
+            path += ": " + r.scored() + " scored";
+        }
+        if (!path.contains(" scored")) {
+            path += ": " + scoredLast + " scored";
+        }
+        vectors.add(n.space().key() + " " + n.mode().text() + " " + path);
+        Shape scoreShape = n.scoreAs() == null ? null : n.scope().get(n.scoreAs());
+        return map(best.iterator(), s -> {
+            if (scoreShape == null) {
+                return s.row();
+            }
+            Map<String, Bound> m = new LinkedHashMap<>(s.row());
+            m.put(n.scoreAs(), new Bound(null, scoreShape, Row.of((double) s.score())));
+            return m;
+        });
+    }
+
+    /** A nearest's best rows, best first, and how many vectors it scored. */
+    private record Ranked(List<Scored> best, long scored) {
+    }
+
+    /** How many vectors the last ranking scored, for the audit line. */
+    private long scoredLast;
+
+    /** The best {@code k} of {@code rows} by their source's vector, scored exactly; ties by ID, then arrival. */
+    private Ranked rank(Physical.Nearest n, Iterator<Map<String, Bound>> rows) {
+        ScoreMode mode = n.mode();
+        Comparator<Scored> order = order(mode);
         PriorityQueue<Scored> kept = new PriorityQueue<>(order.reversed());
         long scored = 0;
         long seq = 0;
-        Iterator<Map<String, Bound>> rows = switch (n.path()) {
-            case Physical.FlatInput x -> open(n.input());
-            case Physical.FlatSpace x -> flatSpace(n);
-        };
         while (rows.hasNext()) {
             Map<String, Bound> r = rows.next();
             Bound b = r.get(n.source());
@@ -755,20 +790,80 @@ public final class Executor {
                 kept.poll();
             }
         }
-        vectors.add(n.space().key() + " " + mode.text() + " " + Planner.describe(n.path(), n) + ": " + scored
-                + " scored");
         List<Scored> best = new ArrayList<>(kept);
         best.sort(order);
-        Shape scoreShape = n.scoreAs() == null ? null : n.scope().get(n.scoreAs());
-        return map(best.iterator(), s -> {
-            if (scoreShape == null) {
-                return s.row();
-            }
-            Map<String, Bound> m = new LinkedHashMap<>(s.row());
-            m.put(n.scoreAs(), new Bound(null, scoreShape, Row.of((double) s.score())));
-            return m;
-        });
+        scoredLast = scored;
+        return new Ranked(best, scored);
     }
+
+    private static Comparator<Scored> order(ScoreMode mode) {
+        return (a, b) -> {
+            if (a.score() != b.score()) {
+                return Scoring.better(mode, a.score(), b.score()) ? -1 : 1;
+            }
+            int c = a.id().compareTo(b.id());
+            return c != 0 ? c : Long.compare(a.seq(), b.seq());
+        };
+    }
+
+    /** How many of an index's answers are re-scored at least: the first max(2·want, this). */
+    static final int RESCORE_FLOOR = 64;
+
+    /**
+     * A nearest by a vector index (architecture.md §10): its answers, which pass the scan's predicate, and its tail,
+     * checked the same way, each entity and vector read at the snapshot and scored exactly. Null if no index can
+     * answer.
+     *
+     * <p>Reads are kept down. With no predicate, the index's walk reads no rows: a version it holds visible at the
+     * snapshot is an entity that exists there, its vector row being an extension of it, and the transaction's own
+     * deletes are in the tail. Only the first max(2·want, 64) answers are read and re-scored, which settles ties and near
+     * misses of the index's own measure without reading the whole beam.
+     */
+    private Ranked indexSearch(Physical.Nearest n, Physical.IndexSearch h) {
+        Physical.Access a = (Physical.Access) n.input();
+        Shape shape = a.scope().get(a.as());
+        Map<Id, Map<String, Bound>> passed = new HashMap<>();
+        java.util.function.Function<Id, Map<String, Bound>> entity = id -> {
+            if (passed.containsKey(id)) {
+                return passed.get(id);
+            }
+            Row row = id.classifier() == a.table().id() ? reads.get(a.table(), id) : null;
+            Map<String, Bound> r = row == null ? null : row(a.as(), new Bound(id, shape, row));
+            if (r != null && a.residual() != null && !a.residual().holds(bindings(r))) {
+                r = null;
+            }
+            passed.put(id, r);
+            return r;
+        };
+        java.util.function.Predicate<Id> accept = a.residual() == null ? id -> id.classifier() == a.table().id()
+                : id -> entity.apply(id) != null;
+        dev.vexelray.knowledge.txn.VectorIndexes.Hits hits = reads.vectorSearch(n.vectors(), h.metric(), n.query(),
+                h.beam(), accept);
+        if (hits == null) {
+            return null;
+        }
+        long rescore = Math.max(RESCORE_FLOOR, h.want() > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : 2 * h.want());
+        List<Map<String, Bound>> rows = new ArrayList<>();
+        for (Id id : hits.ids().subList(0, (int) Math.min(rescore, hits.ids().size()))) {
+            Map<String, Bound> r = entity.apply(id);
+            if (r != null) {
+                rows.add(r);
+            }
+        }
+        for (Id id : hits.tail()) {
+            Map<String, Bound> r = entity.apply(id);
+            if (r != null) {
+                rows.add(r);
+            }
+        }
+        rows.sort(Comparator.comparing(r -> r.get(a.as()).id()));       // a fixed arrival order for ties
+        Ranked r = rank(n, rows.iterator());
+        lastTail = hits.tail().size();
+        return r;
+    }
+
+    /** The last index search's tail size, for the audit line. */
+    private int lastTail;
 
     /**
      * The rows of a nearest's input, a scan, found by the space's vector table: each vector's entity looked up by ID,

@@ -86,10 +86,17 @@ public final class Sequencer {
     }
 
     private volatile SystemWriter systemWriter;
+    /** Told each published batch after it is applied, before reads at it are let through (slice 4 plan §7.6). */
+    private volatile java.util.function.Consumer<List<CommitRecord>> applied;
 
     /** Sets what rides in the forces. */
     public void systemWriter(SystemWriter writer) {
         this.systemWriter = writer;
+    }
+
+    /** Sets what is told each published batch, in commit order, after it is applied and before reads at it. */
+    public void applied(java.util.function.Consumer<List<CommitRecord>> listener) {
+        this.applied = listener;
     }
 
     private record Seen(Timestamp time, Outcome outcome) {
@@ -468,6 +475,10 @@ public final class Sequencer {
             store.force();
             for (int i = 0; i < records.size(); i++) {
                 store.apply(records.get(i), at.get(i));
+            }
+            java.util.function.Consumer<List<CommitRecord>> listener = applied;
+            if (listener != null) {
+                listener.accept(records);
             }
         }
         if (!own.isEmpty()) {

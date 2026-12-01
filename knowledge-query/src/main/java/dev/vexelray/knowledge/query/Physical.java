@@ -73,6 +73,18 @@ public sealed interface Physical {
     record FlatSpace() implements VectorPath {
     }
 
+    /**
+     * The space's vector index for {@code metric}, of plugin kind {@code kind} (slice 4 plan §7.5, architecture.md
+     * §10): up to {@code beam} entities that pass the input's predicate, the first max(2·want, 64) of them re-scored
+     * exactly in the query's mode, with the tail scored flat. For a mode other than the metric, {@code want} is an
+     * over-fetch of {@code k}. Fewer than {@code k} rows, or no index at the snapshot, falls back to {@link FlatInput}.
+     *
+     * @param label how {@code EXPLAIN} names it, as its plugin says: {@code hnsw cosine ef 128}
+     */
+    record IndexSearch(String kind, dev.vexelray.knowledge.api.vector.ScoreMode metric, int beam, long want,
+                       String label) implements VectorPath {
+    }
+
     /** A way the planner could read a table, and its estimated cost. */
     record Candidate(Path path, long cost) {
     }

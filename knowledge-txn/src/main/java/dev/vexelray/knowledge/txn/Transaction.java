@@ -745,6 +745,23 @@ final class Transaction implements Txn {
                 EntityType<Object> type = shard.registry.typeOf(t);
                 return type.fromRow(id, shard.registry.mapping(t, type).fromStored(stored));
             }
+
+            @Override
+            public VectorIndexes.Hits vectorSearch(Catalog.Table vectors, dev.vexelray.knowledge.api.vector.ScoreMode metric,
+                                                   Vec query, int beam, java.util.function.Predicate<Id> accept) {
+                java.util.Set<Id> own = new java.util.HashSet<>();
+                for (Written w : rows.values()) {
+                    if (w.table().id() == vectors.id()) {
+                        own.add(w.id());
+                    }
+                }
+                return shard.vectors.search(vectors, metric, query, beam, at, accept, own);
+            }
+
+            @Override
+            public dev.vexelray.knowledge.vector.VectorIndexPlugins vectorPlugins() {
+                return shard.settings.vectorIndexes();
+            }
         };
     }
 

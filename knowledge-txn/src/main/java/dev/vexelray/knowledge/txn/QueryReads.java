@@ -48,4 +48,21 @@ public interface QueryReads {
      * @throws dev.vexelray.knowledge.api.EngineException if none is registered
      */
     Object entity(Catalog.Table t, Id id, Row stored);
+
+    /**
+     * A search of the {@code metric} vector index over the vector table {@code vectors} at the statement's snapshot
+     * (slice 4 plan §7.5): up to {@code beam} entities {@code accept} takes, best first by the index, and the tail to
+     * score flat, which includes the entities whose vectors this transaction wrote. Null if no index can answer at
+     * the snapshot.
+     */
+    default VectorIndexes.Hits vectorSearch(Catalog.Table vectors, dev.vexelray.knowledge.api.vector.ScoreMode metric,
+                                            dev.vexelray.knowledge.api.vector.Vec query, int beam,
+                                            java.util.function.Predicate<Id> accept) {
+        return null;
+    }
+
+    /** The vector index plugins the planner may use (architecture.md §10). */
+    default dev.vexelray.knowledge.vector.VectorIndexPlugins vectorPlugins() {
+        return dev.vexelray.knowledge.vector.VectorIndexPlugins.builtIn();
+    }
 }

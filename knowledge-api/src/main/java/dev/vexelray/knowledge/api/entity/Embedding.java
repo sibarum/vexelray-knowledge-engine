@@ -44,8 +44,11 @@ public @interface Embedding {
     /** Whether a commit inserting an entity, or changing a source, must write its vector too. */
     boolean synchronous() default true;
 
-    /** Its HNSW indexes, one per metric. */
+    /** Its HNSW indexes. With {@link #vectorIndexes()}, at most one index per metric. */
     Hnsw[] indexes() default {};
+
+    /** Its indexes of other kinds, from plugins. */
+    VectorIndex[] vectorIndexes() default {};
 
     /** Its entity-resolution threshold; {@code NaN} for none. */
     double threshold() default Double.NaN;

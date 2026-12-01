@@ -442,11 +442,15 @@ final class ProcessorTest {
         assertTrue(v1.contains("EmbeddingDef(\"doc@v1\",\n                java.util.List.of(\"chunk\"),\n"
                 + "                java.util.List.of(\"text\"),\n"
                 + "                dev.vexelray.knowledge.api.vector.ElementType.FLOAT32, 384, true"), v1);
-        assertTrue(v1.contains("EmbeddingDef.Hnsw(dev.vexelray.knowledge.api.vector.ScoreMode.COSINE, 16, 200)"), v1);
+        assertTrue(v1.contains("EmbeddingDef.VectorIndex(\"hnsw\", dev.vexelray.knowledge.api.vector.ScoreMode.COSINE, "
+                + "java.util.Map.ofEntries(java.util.Map.entry(\"ef_construction\", \"200\"), java.util.Map.entry(\"m\", "
+                + "\"16\")))"), v1);
         assertTrue(v1.contains("Double.valueOf(0.82), dev.vexelray.knowledge.api.vector.EmbeddingState.ACTIVE"), v1);
         String meta = r.generated().get("p.Meta_");
         assertTrue(meta.contains("java.util.List.of(\"doc\", \"cites\")") && meta.contains("INT8, 8, false")
-                && meta.contains("ScoreMode.DOT, 4, 10") && meta.contains("ScoreMode.L2, 16, 200")
+                && meta.contains("ScoreMode.DOT, java.util.Map.ofEntries(java.util.Map.entry(\"ef_construction\", \"10\"), "
+                + "java.util.Map.entry(\"m\", \"4\"))")
+                && meta.contains("ScoreMode.L2, java.util.Map.ofEntries(java.util.Map.entry(\"ef_construction\", \"200\")")
                 && meta.contains("null, dev.vexelray.knowledge.api.vector.EmbeddingState.BUILDING"), meta);
         String schema = r.generated().get("p.PSchema");
         assertTrue(schema.contains("embeddings()") && schema.contains("DocV1_.TYPE") && schema.contains("Meta_.TYPE"),
@@ -474,7 +478,16 @@ final class ProcessorTest {
         spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, type = ElementType.FLOAT32, dims = 0) interface G {}",
                 "1 to 4096 dimensions, not 0");
         spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", indexes = {@Hnsw(metric = ScoreMode.DOT), "
-                + "@Hnsw(metric = ScoreMode.DOT, m = 4)}) interface G {}", "two HNSW indexes for DOT");
+                + "@Hnsw(metric = ScoreMode.DOT, m = 4)}) interface G {}", "two vector indexes for DOT");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", indexes = @Hnsw(metric = ScoreMode.DOT), "
+                + "vectorIndexes = @VectorIndex(kind = \"tree\", metric = ScoreMode.DOT)) interface G {}",
+                "two vector indexes for DOT");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", vectorIndexes = @VectorIndex(kind = \"tree\", "
+                + "metric = ScoreMode.L2, params = \"depth\")) interface G {}", "parameter depth is not name=value");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", vectorIndexes = @VectorIndex(kind = \"tree\", "
+                + "metric = ScoreMode.L2, params = {\"d=1\", \"d=2\"})) interface G {}", "names parameter d twice");
+        spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", vectorIndexes = @VectorIndex(kind = \"Tree!\", "
+                + "metric = ScoreMode.L2)) interface G {}", "vector index kind");
         spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", indexes = @Hnsw(metric = ScoreMode.L2, "
                 + "m = 1)) interface G {}", "HNSW m is 2 to 128, not 1");
         spaceRefused("@Embedding(key = \"d@v1\", of = Doc.class, " + ok + ", state = EmbeddingState.DEFAULT) "

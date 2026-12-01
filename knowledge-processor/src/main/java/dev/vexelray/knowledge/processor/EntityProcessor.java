@@ -945,14 +945,37 @@ public final class EntityProcessor extends AbstractProcessor {
             error(e, s + ": a space is declared ACTIVE or BUILDING, not " + state);
             ok = false;
         }
-        List<EmbeddingDef.Hnsw> indexes = new ArrayList<>();
+        List<EmbeddingDef.VectorIndex> indexes = new ArrayList<>();
         for (AnnotationValue v : list(values.get("indexes"))) {
             Map<String, AnnotationValue> h = values((AnnotationMirror) v.getValue());
             try {
-                indexes.add(new EmbeddingDef.Hnsw(ScoreMode.valueOf(enumName(h.get("metric"))),
+                indexes.add(EmbeddingDef.Hnsw.of(ScoreMode.valueOf(enumName(h.get("metric"))),
                         (Integer) h.get("m").getValue(), (Integer) h.get("efConstruction").getValue()));
             } catch (IllegalArgumentException x) {
                 error(e, s + ": " + x.getMessage());
+                ok = false;
+            }
+        }
+        // Indexes of other kinds: their plugins check the parameters when the space is registered (§17 Q25).
+        for (AnnotationValue v : list(values.get("vectorIndexes"))) {
+            Map<String, AnnotationValue> x = values((AnnotationMirror) v.getValue());
+            String kind = (String) x.get("kind").getValue();
+            Map<String, String> params = new java.util.TreeMap<>();
+            for (AnnotationValue pv : list(x.get("params"))) {
+                String p = (String) pv.getValue();
+                int eq = p.indexOf('=');
+                if (eq <= 0) {
+                    error(e, s + ": vector index " + kind + ": parameter " + p + " is not name=value");
+                    ok = false;
+                } else if (params.put(p.substring(0, eq), p.substring(eq + 1)) != null) {
+                    error(e, s + ": vector index " + kind + " names parameter " + p.substring(0, eq) + " twice");
+                    ok = false;
+                }
+            }
+            try {
+                indexes.add(new EmbeddingDef.VectorIndex(kind, ScoreMode.valueOf(enumName(x.get("metric"))), params));
+            } catch (IllegalArgumentException y) {
+                error(e, s + ": " + y.getMessage());
                 ok = false;
             }
         }
@@ -1016,10 +1039,16 @@ public final class EntityProcessor extends AbstractProcessor {
         s.append("),\n                ").append(vector).append("ElementType.").append(def.type().name()).append(", ")
                 .append(def.dims()).append(", ").append(def.synchronous()).append(",\n                java.util.List.of(");
         for (int i = 0; i < def.indexes().size(); i++) {
-            EmbeddingDef.Hnsw h = def.indexes().get(i);
-            s.append(i == 0 ? "" : ", ").append("new ").append(API).append("EmbeddingDef.Hnsw(").append(vector)
-                    .append("ScoreMode.").append(h.metric().name()).append(", ").append(h.m()).append(", ")
-                    .append(h.efConstruction()).append(')');
+            EmbeddingDef.VectorIndex h = def.indexes().get(i);
+            s.append(i == 0 ? "" : ", ").append("new ").append(API).append("EmbeddingDef.VectorIndex(")
+                    .append(literal(h.kind())).append(", ").append(vector).append("ScoreMode.").append(h.metric().name())
+                    .append(", java.util.Map.ofEntries(");
+            int j = 0;
+            for (Map.Entry<String, String> p : h.params().entrySet()) {
+                s.append(j++ == 0 ? "" : ", ").append("java.util.Map.entry(").append(literal(p.getKey())).append(", ")
+                        .append(literal(p.getValue())).append(')');
+            }
+            s.append("))");
         }
         s.append("),\n                ").append(def.threshold() == null ? "null"
                         : "Double.valueOf(" + Double.toString(def.threshold()) + ")")

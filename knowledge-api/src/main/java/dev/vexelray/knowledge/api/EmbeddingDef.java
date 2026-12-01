@@ -22,43 +22,137 @@ import java.util.Set;
  * @param type        the element type
  * @param dims        the number of dimensions, 1 to {@link Vec#MAX_DIMENSIONS}
  * @param synchronous whether a commit that inserts an entity, or changes a source, must also write its vector
- * @param indexes     its HNSW indexes, at most one per metric; flat search needs none
+ * @param indexes     its vector indexes, at most one per metric; flat search needs none
  * @param threshold   its entity-resolution threshold (architecture.md §5.4), or {@code null}
  * @param state       its state: as declared, or as the catalog holds it now
  */
 public record EmbeddingDef(String key, List<String> tables, List<String> sources, ElementType type, int dims,
-                           boolean synchronous, List<Hnsw> indexes, Double threshold, EmbeddingState state) {
+                           boolean synchronous, List<VectorIndex> indexes, Double threshold, EmbeddingState state) {
 
     /** The prefix of every space's vector tables. */
     public static final String STORAGE_PREFIX = "$vec:";
 
     /**
-     * An HNSW index of a space, for one metric (architecture.md §5.3, slice 4 plan §4).
+     * A vector index of a space, for one metric (architecture.md §10, §17 Q25): an index plugin's kind and its
+     * parameters, which the plugin checks when the space is registered or created. A plugin is registered with the
+     * shard in code; a kind no plugin has is refused.
      *
-     * @param metric         the scoring mode it is built for
-     * @param m              neighbours per node above layer 0 (twice that at layer 0), 2 to 128
-     * @param efConstruction the candidate list while building, at least {@code m}, at most 4,096
+     * @param kind   the plugin's kind: {@code hnsw}, or one registered beside it
+     * @param metric the scoring mode the index is built for; a search in another mode over-fetches and re-scores
+     * @param params the plugin's parameters, by name, kept sorted so the definition has one form
      */
-    public record Hnsw(ScoreMode metric, int m, int efConstruction) {
+    public record VectorIndex(String kind, ScoreMode metric, java.util.Map<String, String> params) {
 
-        public static final int DEFAULT_M = 16;
-        public static final int DEFAULT_EF_CONSTRUCTION = 200;
-
-        public Hnsw {
+        public VectorIndex {
+            Names.check("vector index kind", kind);
             if (metric == null) {
-                throw new IllegalArgumentException("an HNSW index needs a metric");
+                throw new IllegalArgumentException("vector index " + kind + " needs a metric");
             }
-            if (m < 2 || m > 128) {
-                throw new IllegalArgumentException("HNSW m is 2 to 128, not " + m);
+            java.util.TreeMap<String, String> sorted = new java.util.TreeMap<>();
+            for (java.util.Map.Entry<String, String> e : params.entrySet()) {
+                Names.check("vector index parameter", e.getKey());
+                if (e.getValue() == null) {
+                    throw new IllegalArgumentException("vector index " + kind + ": parameter " + e.getKey()
+                            + " has no value");
+                }
+                sorted.put(e.getKey(), e.getValue());
             }
-            if (efConstruction < m || efConstruction > 4096) {
-                throw new IllegalArgumentException("HNSW efConstruction is m to 4096, not " + efConstruction);
-            }
+            params = java.util.Collections.unmodifiableMap(sorted);
         }
 
-        /** An index for {@code metric} with the default parameters. */
-        public static Hnsw of(ScoreMode metric) {
-            return new Hnsw(metric, DEFAULT_M, DEFAULT_EF_CONSTRUCTION);
+        /** The integer parameter {@code name}, or {@code otherwise} if it is not given. */
+        public int intParam(String name, int otherwise) {
+            String v = params.get(name);
+            if (v == null) {
+                return otherwise;
+            }
+            try {
+                return Integer.parseInt(v);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("vector index " + kind + ": parameter " + name + " is not an "
+                        + "integer: " + v);
+            }
+        }
+    }
+
+    /** How many a search in a mode other than an index's metric fetches, per row wanted, to re-score (slice 4 §4). */
+    public static final int OVER_FETCH = 4;
+
+    /**
+     * HNSW, the first vector index plugin's kind (slice 4 plan §4): its parameters {@code m} (neighbours per node
+     * above layer 0, twice that at layer 0; 2 to 128) and {@code ef_construction} (the candidate list while building;
+     * {@code m} to 4,096), and its search beam.
+     */
+    public static final class Hnsw {
+
+        public static final String KIND = "hnsw";
+        public static final int DEFAULT_M = 16;
+        public static final int DEFAULT_EF_CONSTRUCTION = 200;
+        /**
+         * The least search beam (slice 4 plan §4, architecture.md §17 Q24, provisional): a search for k holds
+         * max(2k, this). 128 keeps recall@10 at 0.95 for every metric on embedding-like data.
+         */
+        public static final int EF_FLOOR = 128;
+
+        private Hnsw() {
+        }
+
+        /** The search beam for {@code want} rows: max(2·want, {@link #EF_FLOOR}), at most {@code Integer.MAX_VALUE}. */
+        public static int ef(long want) {
+            return (int) Math.min(Integer.MAX_VALUE, Math.max(2 * want, EF_FLOOR));
+        }
+
+        /** An HNSW index for {@code metric} with the default parameters. */
+        public static VectorIndex of(ScoreMode metric) {
+            return of(metric, DEFAULT_M, DEFAULT_EF_CONSTRUCTION);
+        }
+
+        /**
+         * An HNSW index for {@code metric}.
+         *
+         * @throws IllegalArgumentException if a parameter is out of range
+         */
+        public static VectorIndex of(ScoreMode metric, int m, int efConstruction) {
+            VectorIndex v = new VectorIndex(KIND, metric, java.util.Map.of("m", Integer.toString(m),
+                    "ef_construction", Integer.toString(efConstruction)));
+            List<String> problems = problems(v);
+            if (!problems.isEmpty()) {
+                throw new IllegalArgumentException(String.join("; ", problems));
+            }
+            return v;
+        }
+
+        /** {@code v}'s {@code m}. */
+        public static int m(VectorIndex v) {
+            return v.intParam("m", DEFAULT_M);
+        }
+
+        /** {@code v}'s {@code ef_construction}. */
+        public static int efConstruction(VectorIndex v) {
+            return v.intParam("ef_construction", DEFAULT_EF_CONSTRUCTION);
+        }
+
+        /** What is wrong with an HNSW index's parameters; empty if nothing. */
+        public static List<String> problems(VectorIndex v) {
+            List<String> out = new java.util.ArrayList<>();
+            for (String p : v.params().keySet()) {
+                if (!p.equals("m") && !p.equals("ef_construction")) {
+                    out.add("HNSW has no parameter " + p);
+                }
+            }
+            try {
+                int m = m(v);
+                int ef = efConstruction(v);
+                if (m < 2 || m > 128) {
+                    out.add("HNSW m is 2 to 128, not " + m);
+                }
+                if (ef < m || ef > 4096) {
+                    out.add("HNSW ef_construction is m to 4096, not " + ef);
+                }
+            } catch (IllegalArgumentException e) {
+                out.add(e.getMessage());
+            }
+            return out;
         }
     }
 
@@ -92,9 +186,9 @@ public record EmbeddingDef(String key, List<String> tables, List<String> sources
                     + " dimensions, not " + dims);
         }
         Set<ScoreMode> metrics = new HashSet<>();
-        for (Hnsw h : indexes) {
+        for (VectorIndex h : indexes) {
             if (!metrics.add(h.metric())) {
-                throw new IllegalArgumentException("embedding " + key + " has two HNSW indexes for " + h.metric());
+                throw new IllegalArgumentException("embedding " + key + " has two vector indexes for " + h.metric());
             }
         }
         if (threshold != null && !Double.isFinite(threshold)) {

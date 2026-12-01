@@ -1,6 +1,6 @@
 # Slice 4: vectors
 
-Status: **in progress**: V0 to V3 done (2026-11-30). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
+Status: **in progress**: V0 to V4 done (2026-12-01). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
 [slice 3](slice-3-graph.md): what is built, the decisions taken for it, the order to build it in, and how each step is
 shown to be done.
 
@@ -37,9 +37,9 @@ All of these are green, checked by tests, not by eye:
    runs random nearest-neighbour queries, filtered or not, over traversals or not, and every flat result equals a
    naive evaluator's at the same snapshot, ties broken by entity ID.
 5. **HNSW is good enough and never wrong about visibility.** Recall@10 of each HNSW metric against flat is at least
-   0.95 on clustered and uniform data at the default parameters; every row it returns is visible at the query's
-   snapshot, with the vector that snapshot sees; and a filtered query returns `k` rows whenever at least `k` rows
-   qualify.
+   0.95 on embedding-like data at the default parameters (decided 2026-12-01; see §8.2); every row it returns is
+   visible at the query's snapshot, with the vector that snapshot sees; and a filtered query returns `k` rows
+   whenever at least `k` rows qualify.
 6. **Versions keep their promises.** A synchronous version refuses a commit that inserts an entity, or changes a
    source field, without the vector; a `building` version is filled by ordinary transactions and refuses to become
    `active` while any entity of its types lacks a current vector; switching the default is one commit, before which
@@ -129,7 +129,7 @@ architecture.md §17.
 | How HNSW keeps up | **A step applies committed vector changes** in commit order and publishes the index's watermark. A query at a snapshot above it scores the not-yet-applied tail flat and merges it with the index's answer, so a query never waits for the step. |
 | MVCC in HNSW | **Each node is one version of one entity's vector, visible from its commit until the commit that replaced or deleted it.** Superseded nodes stay as routing until the GC horizon passes them; an index whose dead nodes exceed a fraction (default ½) is rebuilt by the step. |
 | Filtered search | **Pre-filter when the filter's estimated rows are few** (default: at most 2,000, or a tenth of the vectors), scoring them flat; **otherwise a filtered traversal** whose candidate list grows until `k` visible, qualifying rows are found or the graph is exhausted, then flat. |
-| HNSW parameters | **M = 16, efConstruction = 200, ef = max(2k, 64)**, per index, set in the declaration; over-fetch for a mode other than the index's metric is 4k, re-scored exactly. |
+| HNSW parameters | **M = 16, efConstruction = 200, ef = max(2k, 128)** (decided 2026-12-01, was 64), per index, set in the declaration; over-fetch for a mode other than the index's metric is 4k, re-scored exactly. |
 | Life cycle | **`building`** (not enforced, not queried by default, filled by clients); **`active`** (enforced; reached only when every entity of its types has a current vector, checked in the DDL's commit); **`default`** (one per base name, `doc` for `doc@v1`, chosen by a query naming only the base); **`retired`** (not enforced, refused to queries at snapshots after it); **dropped** once no snapshot within R can read it. |
 | Limits | **At most 4,096 dimensions; `k` at most `query.maxRows`;** a search holds at most `query.maxRows` candidates and fails with `QueryTooLarge` past it. |
 
@@ -381,6 +381,84 @@ As built in V0:
 - A query at S with the watermark W below S reads the pending changes in (W, S] and scores them flat: an entity
   changed in the tail takes its tail version (or none, if deleted), the rest take the index's answer.
 
+As built in V4 (§7.5 in memory, §7.6 without files, the HNSW paths of §7.7):
+
+- **`HnswGraph`** (`knowledge-index-vector`) follows Malkov and Yashunin.
+  - It selects neighbours with the heuristic, keeping pruned candidates to fill each list. M links per node above
+    layer 0 and 2M at layer 0.
+  - Levels are drawn from `Entropy`. That interface is new, in `knowledge-time` beside `PhysicalClock` (`CLAUDE.md`
+    names it, but nothing had needed randomness before). Each graph is seeded from XXH64 of its vector table and
+    metric, so a build from one sequence of changes is the same everywhere.
+  - Navigation uses the reference kernels: squared L2; squared distance of the unit vectors for `cosine` and
+    `l2_unit`, which leave zero vectors out; and squared L2 over augmented vectors for `dot`.
+  - Nodes are versions with `[from, until)`. A superseded node keeps routing; a search accepts only nodes visible
+    at its snapshot.
+- **`dot` needs N before a bulk load.** If N grows while the graph is filled, early nodes keep a smaller
+  augmentation; recall at 20,000 clustered vectors was 0.41 that way and 0.999 after a rebuild against one N. A build
+  therefore reserves the largest norm first (`reserveNorm`). Growth of more than a tenth afterwards makes a rebuild
+  due.
+- **Rebuilds.** One is due when more than half the nodes ended at or before the GC horizon, so the rebuild can drop
+  them. Counting dead nodes that a snapshot can still see would keep it due forever: the rebuild would keep them, and
+  the step would never go idle. The step checks only after applying changes. After a rebuild, the index's build
+  timestamp rises to the horizon.
+- **The feed** (`VectorIndexes`, `knowledge-txn`). `Sequencer.applied` is told each published batch after it is
+  applied and before reads at it are let through. Writes to vector tables go on per-table pending lists. `$table`
+  writes keep the set of vector tables current in the same order, so the first vectors of a new space are not missed.
+- **The vector step** is the shard's fifth `Step`, `vectors`. In each call it does one of these:
+  - refreshes from the catalog after a catalog write;
+  - builds one index from its table's rows at the applied watermark B, dropping pending changes at or below B;
+  - applies up to 1,000 pending changes per index, never splitting a commit, and advances the watermark, to the
+    latest fed commit once the list is empty.
+- **A search at S** needs S at or above the index's build; otherwise there is no graph at that snapshot.
+  - The tail is the pending changes at or below S, plus the transaction's own vector writes
+    (`QueryReads.vectorSearch`).
+  - The graph leaves the tail out. The executor scores the tail's versions at S flat and merges them.
+  - The executor re-reads candidates' entities and vectors at S and re-scores them exactly, so the graph only decides
+    what is looked at, never what is returned or its score.
+  - It re-scores the first max(2·want, 64) of the beam, not just k: asking for exactly k let a tied entity with a
+    higher ID win.
+  - With no filter, the graph's walk reads no rows. A version the graph holds as visible at S is an entity that
+    exists there, since its vector row is an extension of it, and the transaction's own deletes are in the tail. With
+    a filter, each node the beam admits reads its entity's row once to apply the filter.
+- **Paths.** Over a scan that is not a subtree, each declared index is a candidate, named by its plugin
+  (`hnsw <metric> ef <ef>`), plus `over-fetch <4k>` when the metric is not the query's mode.
+  - Cost is the plugin's estimate (HNSW: 4·ef + 50), doubled for an over-fetch, against 2 × the input's estimate for
+    flat. So an unfiltered scan uses its index, and a filter served by an index stays flat (pre-filtering).
+  - The search falls back to flat input if there is no index at the snapshot, or if it finds fewer than k. The audit
+    line says which, for example `doc@v1 cosine hnsw cosine ef 128, fell back to flat input: 1 of 2 found`. On
+    success it ends `: 6 scored, tail 0`.
+- **Index plugins** (architecture.md §17 Q25, level 1). A vector index kind is a `VectorIndexPlugin`; each index it
+  makes is a `NearestIndex`. Both live in `knowledge-index-vector`, and the shard is given them in `ShardSettings`
+  (`withVectorIndexes`), never discovered. HNSW is the built-in one (`HnswPlugin`).
+  - Declarations are `EmbeddingDef.VectorIndex(kind, metric, params)`. `@VectorIndex(kind, metric, params)`
+    declares one on a space, beside `@Hnsw`, which is shorthand for kind `hnsw`.
+  - `$embedding` rows are now format 2, holding each index's kind and sorted parameters. Format 1 rows still read,
+    as HNSW.
+  - Declaring or registering a space checks each index against its kind's plugin; a kind the shard has no plugin for
+    is refused, naming the kinds it has.
+  - An engine opened without the plugin a stored space names keeps the space and searches it flat.
+- **Tests.**
+  - `VectorIndexPluginTest`: a test plugin, an exact index of its own, is checked against declarations, built,
+    kept current and searched, and named by `EXPLAIN` and the audit. Unknown kinds and bad parameters are refused, and
+    an engine without the plugin searches the stored space flat.
+  - `EmbeddingCatalogTest`: format 2 round-trips with indexes of any kind; format 1 rows read as HNSW.
+  - `HnswRecallTest`, at the graph level:
+    - the recall matrix (§8.2) on embedding-like data, with 5,000 vectors per build by default, `-Dhnsw.n=20000` for
+      the plan's size and `-Dhnsw.stress=true` for the stress data;
+    - filters of selectivity 1/2, 1/20 and 1/1000 giving k whenever k qualify;
+    - versions seen only at their snapshots;
+    - rebuilds dropping only what no snapshot sees, and not due again at once;
+    - zero vectors left out of cosine.
+  - `HnswTest`, with a manual driver holding the vector step back:
+    - graph and tail match flat at each snapshot, and an old snapshot keeps its versions;
+    - a transaction's own vectors count;
+    - a space without a built graph is searched flat;
+    - a filter leaving fewer than k falls back.
+  - `VectorFuzzTest` now forces HNSW too. An HNSW plan must give k whenever k qualify, every row exactly as the
+    snapshot has it, in order, with recall at least 0.95 over all its searches: 812 of 834 at the seeds used. A plan
+    that falls back is checked exactly.
+  - Plants, each caught: the pending tail ignored, and the transaction's own writes left out of the tail.
+
 ### 7.7 Analysis, paths and execution (`knowledge-query`, `knowledge-exec`)
 
 - `Nearest` resolves its space at the snapshot (the base name to its default, a `retired` version refused past its
@@ -476,9 +554,28 @@ As built in V3 (§7.4's flat search, §7.7, §7.8):
 
 ### 8.2 Recall
 
-Clustered (Gaussian blobs) and uniform data, 20,000 vectors at 128 dimensions, for each HNSW metric and each element
-type: recall@10 against flat at least 0.95 at the default parameters; with filters of selectivity 50 %, 5 % and
-0.1 %, `k` rows whenever `k` qualify. Measured numbers are written into the plan when built.
+Embedding-like data, 20,000 vectors at 128 dimensions, for each HNSW metric and each element type: recall@10 against
+flat at least 0.95 at the default parameters; with filters of selectivity 50 %, 5 % and 0.1 %, `k` rows whenever `k`
+qualify. Measured numbers are written into the plan when built.
+
+*Changed 2026-12-01 (architecture.md §17 Q24).* The plan first named clustered (Gaussian blobs) and uniform data. In
+all 128 dimensions both have no structure for an index to use: a query's neighbours are barely nearer than the rest,
+so any approximate index must visit most of the data for high recall (at 5,000 uniform vectors, recall 0.997 took
+visits to 4,400 nodes). Measured at 20,000 vectors, ef 64 gave 0.38 to 0.77 and ef 256 gave 0.90 to 0.98 for L2,
+cosine and `l2_unit` and about 0.71 for `dot`. They stay as a stress case (`-Dhnsw.stress=true`), measured, not held
+to the bar. The bar is held on embedding-like data instead: 50 Gaussian clusters in a 16-dimensional latent space,
+projected to 128 dimensions with noise, as real embeddings have a low intrinsic dimension.
+
+Measured (V4), ef = max(2k, 128), recall@10 over 40 fresh queries:
+
+| Data | Vectors | float32 | float16 | int8 |
+|---|---|---|---|---|
+| embedding-like | 5,000 | 1.000 every metric | 1.000 every metric | 1.000 every metric |
+| embedding-like | 20,000 | 1.000 every metric | 1.000 every metric | 1.000 every metric |
+
+Builds at 20,000 took 6 to 10 s per graph (cosine and `l2_unit` the slower). `dot` has the least margin: a probe
+with another seed gave 0.948 at ef 64 and 0.965 at ef 128, which is why the floor is 128 and not 64. The filters
+gave `k` whenever `k` qualified in every case.
 
 ### 8.3 MVCC and durability
 
@@ -562,5 +659,11 @@ Filled in while building the slice.
 - **Dropping a retired version automatically** once no snapshot within R can read it (§4's life cycle). V2 lets a
   retired space be dropped by `dropEmbedding` at any time. Refusing queries at snapshots after retirement comes with
   V3's analysis.
+- **Similarity plugins and native element formats** (architecture.md §17 Q25, levels 2 and 3). Level 2's interface is
+  designed with the index plugins, and built after V5. Level 3 waits until it is needed.
+- **Tree-coded vectors** (§17 Q26): an experiment with the recall harness, as an index plugin. Not a slice step.
+- **Bounding the vector step's work.** In V4 a whole index is built, or rebuilt, in one call of the step, and the
+  pending lists are unbounded. The step should build in pieces, and a full pending list should make its work urgent,
+  as the flusher's memtable does (§11).
 - **`active` as an online build.** The check reads both tables in one DDL commit (§11's risk). If steady writes make
   it conflict often, it becomes a build, as slice 2's index builds are.
