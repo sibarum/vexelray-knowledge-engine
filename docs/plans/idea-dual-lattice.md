@@ -118,6 +118,43 @@ lattice, the hexagonal lattice and its two deep-hole shifts, searched by routing
 [proofs/](../../proofs/README.md) (it is elementary). Its higher-dimensional analogue is the open question: the d + 1
 cosets of a lattice in a superlattice, such as A_d in A_d*. Not yet tested: real data, other seeds, more than 2D.
 
+### Results of the dimension-scaling experiment (2026-12-01)
+
+The d + 1 cosets of A_d in A_d* (shifts by its glue vectors; in 2D, exactly the hexagonal triple above) against
+d + 1 square grids with Chan's shifts k/(d+1), for d = 2, 3, 4, 6, 8. Pairs are sampled, not enumerated. Code, method
+and output: [experiments/dual-lattice-nd](../experiments/dual-lattice-nd/).
+
+| d | δ squares (= 1/(2(d+1))) | δ A_d (estimate) | routed miss at s = 5r, squares | routed miss at s = 5r, A_d | ratio |
+|---|---|---|---|---|---|
+| 2 | 0.167 s | 0.179 s | 0.23% | 0.006% | 38× |
+| 3 | 0.125 s | 0.140 s | 0.97% | 0.049% | 20× |
+| 4 | 0.100 s | 0.116 s | 1.61% | 0.110% | 15× |
+| 6 | 0.071 s | 0.086 s | 2.65% | 0.250% | 11× |
+| 8 | 0.056 s | 0.069 s | 3.59% | 0.417% | 9× |
+
+(Uniform continuous data; the clustered and rounded sets agree within a factor of about 1.5.) No pair was ever split
+by all d + 1 partitions of either family, and both families reach zero routed misses once s ≥ r/δ, as the margin
+predicts.
+
+- **The coset family keeps its lead in every dimension tested**, and its margin advantage grows (7% at d = 2, 23% at
+  d = 8). But the routed-miss advantage narrows from 38× to 9×. The kill criterion of the plan is met by the letter
+  (A_d's miss rate grows faster), not in substance (it stays lower).
+- **δ shrinks like 1/d in both families**, as predicted (δ·(d+1) is 0.54 to 0.62 for A_d, exactly ½ for squares).
+- **The decisive number is cost, not misses.** A guaranteed single-cell search needs cells of side r/δ, and the cell
+  holds (r/δ)^d / V_d(1) times the r-ball's volume, so that many times more points than true neighbours:
+
+  | d | 2 | 3 | 4 | 6 | 8 |
+  |---|---|---|---|---|---|
+  | cell side, A_d | 5.6r | 7.1r | 8.6r | 11.6r | 14.6r |
+  | cell volume / ball volume, A_d | 10 | 86 | 1,100 | 480,000 | 5 × 10⁸ |
+  | the same, squares | 12 | 120 | 2,000 | 1.5 × 10⁶ | 2.7 × 10⁹ |
+
+**Verdict: a low-dimensional index.** For d ≤ 3 it is excellent (a cell 10 to 90 times the ball, with a provable
+no-miss guarantee and 20 to 40× fewer routed misses than shifted grids); d = 4 is workable; by d = 6 the guarantee
+costs scanning hundreds of thousands of times more points than it returns. Embeddings would have to be projected to
+3 or 4 dimensions first, which discards most of what they encode. So this direction serves geo, geo × time and small
+feature spaces, not embedding search; the E₈ codec (experiment 3) stays the separate track for vectors.
+
 ## 5. What to prove in [proofs/](../../proofs/README.md), if it goes ahead
 
 None of this is required: the repo requires proofs only for protocol changes, and a vector index is not one (slice 4
