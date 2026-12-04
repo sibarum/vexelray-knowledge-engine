@@ -2,7 +2,10 @@
 
 Status: **idea, not a slice.** Recorded 2026-12-01 from a design conversation. Experiments 1 and 2 ran the same day
 (§4, results): they reject the two-lattice pair and point to three conjugate hexagonal partitions instead, a
-low-dimensional index only. Experiment 3 (the E₈ codec, on GloVe) passed its kill criterion. Nothing here is decided; whether any of
+low-dimensional index only. Experiment 3 (the E₈ codec, on GloVe) passed its kill criterion.
+**Parked 2026-12-03 by the author: vector search uses HNSW (slice 4) for now.** Revisit the E₈ codec when the engine
+needs vector compression or fast filtered scans; first checks then: modern transformer embeddings, the published
+extended RaBitQ, SIMD scan speed, and filtered scans against HNSW by selectivity. Nothing here is decided; whether any of
 it becomes a slice is the author's call, after the experiments in §4. It would sit behind the vector index plugin
 interface (architecture.md §10) beside flat and HNSW, and would need no protocol change.
 
