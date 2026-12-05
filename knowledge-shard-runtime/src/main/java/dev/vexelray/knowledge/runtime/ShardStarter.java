@@ -27,13 +27,13 @@ import java.nio.file.Path;
  * The shard's parts, for a runtime to list as a starter (slice R plan §6.3): the {@code Shard}, opened and recovered
  * before any daemon is built (R-8); the {@code Engine} over it (R-2); the {@code Wakeup} that turns the shard's wakes
  * into {@link Wake} messages (R-5); the settings (R-10); the index plugins, as {@code All<IndexPlugin>}; and the five
- * daemons that host the shard's steps (R-4, §6.2).
+ * daemons that host the shard's steps (R-4, §6.2), with the one that sends its {@link ShardStatus} (R-9).
  *
  * <p>The runtime closes the shard after every daemon has stopped, since it is a provided {@code AutoCloseable}; a
  * recovery that fails throws out of its recipe, which fails the start.
  */
 @Configuration(daemons = {SequencerDaemon.class, FlusherDaemon.class, CompactorDaemon.class, BuilderDaemon.class,
-        VectorsDaemon.class})
+        VectorsDaemon.class, StatusDaemon.class})
 public final class ShardStarter {
 
     public ShardStarter() {

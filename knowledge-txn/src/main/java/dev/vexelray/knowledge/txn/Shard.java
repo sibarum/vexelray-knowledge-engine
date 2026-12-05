@@ -69,6 +69,8 @@ public final class Shard implements AutoCloseable {
     final Wakeup wakeup;
     private final Map<TableDef, List<NamedCheck>> compiledChecks = new ConcurrentHashMap<>();
     private final AtomicLong txnIds;
+    /** The applied watermark as the shard opened: what its recovery reached. */
+    private final Timestamp recoveredTo;
     /** Open snapshots and how many transactions hold each: what holds back the GC horizon. */
     private final ConcurrentSkipListMap<Timestamp, Integer> snapshots = new ConcurrentSkipListMap<>();
 
@@ -82,6 +84,7 @@ public final class Shard implements AutoCloseable {
         this.settings = settings;
         this.wakeup = wakeup;
         this.txnIds = new AtomicLong(hlc.current().wallMicros() << 4);
+        this.recoveredTo = sequencer.appliedWatermark();
         this.vectors = new VectorIndexes(this, catalog.at(store, Timestamp.MAX));
         sequencer.applied(this::applied);
         sequencer.wakeups(() -> wakeup.wake(Step.SEQUENCER), this::published);
@@ -175,6 +178,14 @@ public final class Shard implements AutoCloseable {
         if (vectors.published()) {
             wakeup.wake(Step.VECTORS);
         }
+    }
+
+    /**
+     * What this opening recovered to: the applied watermark as the shard opened, at or above every commit it
+     * recovered; {@link Timestamp#ZERO} for a new shard. Reported upward in a shard's status (slice R plan R-9).
+     */
+    public Timestamp recoveredTo() {
+        return recoveredTo;
     }
 
     /** This shard's settings. */

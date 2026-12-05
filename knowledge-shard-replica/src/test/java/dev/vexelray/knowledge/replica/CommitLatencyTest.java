@@ -1,4 +1,4 @@
-package dev.vexelray.knowledge.server;
+package dev.vexelray.knowledge.replica;
 
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;

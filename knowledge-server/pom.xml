@@ -20,14 +20,20 @@
     <dependencies>
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>
-            <artifactId>knowledge-shard-runtime</artifactId>
+            <artifactId>knowledge-shard-replica</artifactId>
         </dependency>
         <dependency>
             <groupId>dev.vexelray.runtime</groupId>
             <artifactId>vexelray-runtime-host</artifactId>
         </dependency>
         <dependency>
-            <!-- LocalDriver, the baseline the daemons' commit latency is measured against (slice R §1, item 4). -->
+            <!-- The server's spawn of the shard and the link between them (W4); in tests, Runtimes, the two-runtime
+                 harness. -->
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-link</artifactId>
+        </dependency>
+        <dependency>
+            <!-- LocalDriver, for the suites run on daemons (W3) and the shard files the server tests prepare (W4). -->
             <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-testkit</artifactId>
             <scope>test</scope>
@@ -38,12 +44,6 @@
             <artifactId>knowledge-testkit</artifactId>
             <version>${project.version}</version>
             <type>test-jar</type>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <!-- Runtimes, the two-runtime harness the suites' shard is launched through. -->
-            <groupId>dev.vexelray.runtime</groupId>
-            <artifactId>vexelray-runtime-link</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

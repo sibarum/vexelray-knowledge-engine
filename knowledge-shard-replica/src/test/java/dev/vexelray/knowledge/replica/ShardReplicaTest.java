@@ -1,4 +1,4 @@
-package dev.vexelray.knowledge.server;
+package dev.vexelray.knowledge.replica;
 
 import org.junit.jupiter.api.Test;
 
@@ -40,14 +40,14 @@ final class ShardReplicaTest {
 
     @Test
     void theShardReplicaAnswersItsVersion() throws Exception {
-        Properties own = stamp("knowledge-server");
+        Properties own = stamp("knowledge-shard-replica");
         Process p = new ProcessBuilder(java("--version")).redirectErrorStream(true).start();
         List<String> lines;
         try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
             lines = r.lines().toList();
         }
         assertEquals(0, p.waitFor(), lines.toString());
-        assertEquals("dev.vexelray.knowledge:knowledge-server:" + own.getProperty("version") + "@"
+        assertEquals("dev.vexelray.knowledge:knowledge-shard-replica:" + own.getProperty("version") + "@"
                 + own.getProperty("source"), lines.getFirst(), lines.toString());
         Properties shard = stamp("knowledge-shard");
         assertTrue(lines.contains("  dev.vexelray.knowledge:knowledge-shard:" + shard.getProperty("version") + "@"

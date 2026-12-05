@@ -1,4 +1,4 @@
-package dev.vexelray.knowledge.server;
+package dev.vexelray.knowledge.replica;
 
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.runtime.StepDaemon;

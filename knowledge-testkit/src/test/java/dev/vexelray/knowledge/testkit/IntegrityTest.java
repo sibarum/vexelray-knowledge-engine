@@ -130,8 +130,8 @@ final class IntegrityTest {
     }
 
     /**
-     * Four writers of 250 transactions of one or two changes each, and a checker reading snapshots until they are
-     * done; answers the problems found.
+     * Four writers of at least 250 transactions of one or two changes each, and a checker reading snapshots until they
+     * are done; answers the problems found.
      */
     List<String> hammer(List<TableDef> tables, GraphDef graph, Change change, Function<Txn, List<String>> check)
             throws Exception {
@@ -166,7 +166,7 @@ final class IntegrityTest {
             long seed = w;
             writers.add(CompletableFuture.runAsync(() -> {
                 Random r = new Random(seed);
-                for (int n = 0; n < 250; n++) {
+                for (int n = 0; n < 250 || n < 2_500 && !seenEnough(outcomes); n++) {
                     try (Txn t = e.begin(TxnOptions.snapshot())) {
                         Timestamp snapshot = t.snapshot();
                         for (int k = 1 + r.nextInt(2); k > 0; k--) {
@@ -198,11 +198,27 @@ final class IntegrityTest {
             problems.addAll(check.apply(t));
         }
         assertTrue(checks.get() > 10, "too few snapshots checked: " + checks);
-        for (String kind : List.of("Committed", "Conflict", "ConstraintViolated")) {
+        for (String kind : OUTCOMES) {
             assertTrue(outcomes.getOrDefault(kind, new AtomicInteger()).get() > 10,
                     "too few outcomes of " + kind + ": " + outcomes);
         }
         return problems;
+    }
+
+    static final List<String> OUTCOMES = List.of("Committed", "Conflict", "ConstraintViolated");
+
+    /**
+     * Whether every outcome has been seen more than ten times. How many conflicts four writers meet depends on how
+     * their commits interleave, which differs between hosts (a daemon's commit waits for its sequencer's next call),
+     * so the writers go on past their 250 until it holds, up to ten times as many (slice R plan W4).
+     */
+    static boolean seenEnough(Map<String, AtomicInteger> outcomes) {
+        for (String kind : OUTCOMES) {
+            if (outcomes.getOrDefault(kind, new AtomicInteger()).get() <= 10) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** A random row of {@code table} in this view, or null. */

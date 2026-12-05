@@ -50,10 +50,14 @@
         <!-- LocalDriver, FaultyFileIO, ManualClock, history checkers. The one module allowed to own threads. -->
         <module>knowledge-testkit</module>
         <!-- The daemons that host the shard's steps, its starter, settings and status. A library of parts with no
-             entry of its own; with knowledge-server and knowledge-acceptance, the only modules that know the runtime
-             (slice R plan §3). -->
+             entry of its own; with knowledge-shard-replica, knowledge-server and knowledge-acceptance, the only
+             modules that know the runtime (slice R plan §3). -->
         <module>knowledge-shard-runtime</module>
-        <!-- The one binary (slice R, R-3): the server runtime and the shard-replica runtime, picked at launch. -->
+        <!-- The shard-replica runtime's entry, in a module of its own: the runtime compiles one entry per
+             compilation, a child's before its parent's. -->
+        <module>knowledge-shard-replica</module>
+        <!-- The one binary (slice R, R-3): the server runtime, which spawns the shard-replica runtime; the runtime
+             flag picks which runs. -->
         <module>knowledge-server</module>
         <!-- The workload binary; -Pnative builds it with empty reachability config and runs it. -->
         <module>knowledge-acceptance</module>
@@ -158,6 +162,11 @@
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-shard-runtime</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-shard-replica</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

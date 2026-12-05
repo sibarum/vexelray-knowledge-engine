@@ -84,6 +84,11 @@
         </dependency>
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-shard-replica</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-server</artifactId>
             <scope>test</scope>
         </dependency>

@@ -9,7 +9,8 @@ import dev.vexelray.knowledge.index.BTreeIndex;
 import dev.vexelray.knowledge.processor.EntityProcessor;
 import dev.vexelray.knowledge.query.Planner;
 import dev.vexelray.knowledge.runtime.ShardStarter;
-import dev.vexelray.knowledge.server.ShardReplica;
+import dev.vexelray.knowledge.replica.ShardReplica;
+import dev.vexelray.knowledge.server.Server;
 import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.testkit.LocalDriver;
@@ -103,9 +104,12 @@ final class GuardsTest {
             new Module("knowledge-shard-runtime", ShardStarter.class,
                     Set.of("runtime", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding",
                             "time", "api")),
-            new Module("knowledge-server", ShardReplica.class,
-                    Set.of("server", "runtime", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
+            new Module("knowledge-shard-replica", ShardReplica.class,
+                    Set.of("replica", "runtime", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
                             "encoding", "time", "api")),
+            new Module("knowledge-server", Server.class,
+                    Set.of("server", "replica", "runtime", "shard", "exec", "query", "txn", "vector", "index", "expr",
+                            "storage", "encoding", "time", "api")),
             new Module("knowledge-acceptance", Workload.class,
                     Set.of("acceptance", "testkit", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding",
                             "time",
@@ -174,8 +178,8 @@ final class GuardsTest {
     static final List<String> NEVER = List.of("dev/vexelray/gui", "dev/vexelray/framework");
 
     /** The modules that know the runtime: its daemons, and the deployables built on them (slice R plan §3). */
-    static final Set<String> KNOW_THE_RUNTIME = Set.of("knowledge-shard-runtime", "knowledge-server",
-            "knowledge-acceptance");
+    static final Set<String> KNOW_THE_RUNTIME = Set.of("knowledge-shard-runtime", "knowledge-shard-replica",
+            "knowledge-server", "knowledge-acceptance");
 
     /** Whether a constant-pool entry names {@code pkg}: a whole package, with slashes or dots, not a prefix of one. */
     static boolean names(String entry, String pkg) {

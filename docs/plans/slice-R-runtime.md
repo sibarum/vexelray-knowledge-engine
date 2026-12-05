@@ -1,6 +1,6 @@
 # Slice R: the shard on `vexelray-runtime`
 
-Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04, W2 and W3 2026-12-05. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
+Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04, W2 to W4 2026-12-05. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
 the shard hosted by `vexelray-runtime` daemons. It is also where the runtime's own milestone R6
 ([clean-slate.md](../../../vexelray-runtime/docs/plans/clean-slate.md) §4.1) starts. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
@@ -110,7 +110,7 @@ value was measured in W2: **100 µs** (the W2 notes in §10 give the numbers).
 
 ## 5. What the runtime does not have yet
 
-Found while drafting this slice. None blocks it. G2 is recorded in the runtime's plan as its Q22; G4 is its Q9.
+Found while drafting this slice, and G5 to G7 while building it. None blocks it. G2 is recorded in the runtime's plan as its Q22; G4 is its Q9.
 
 | | Gap | For slice R |
 |---|---|---|
@@ -120,6 +120,7 @@ Found while drafting this slice. None blocks it. G2 is recorded in the runtime's
 | **G4** | **One library of parts, two entries** (the runtime's Q9, still open). `knowledge-shard-runtime` has no entry, and the shard replica's and the acceptance binary's runtimes each list its starter. | This slice is the first real use of Q9's shape, and confirms it or finds what is wrong with it. W2 found G5 and G6. |
 | **G5** | **A state topic from a library read as an edge** (found in W2). The processor read a topic's kind only from its initializer, which a class file does not keep, so `Wake`'s key filters were refused in the runtime that lists the starter. | **Fixed in the runtime** (the author, 2026-12-05: fix it there, not around it): `@TopicKind(KEYED_STATE)` on the topic constant, read from the class file and checked against the initializer where the source is seen. |
 | **G6** | **A daemon's key filter generated to nothing** (found in W2). `@Subscribe(key = ...)` on a daemon passed the checks, but the wiring subscribed every key, and atchung's `Pump` had no key filter, so every step daemon heard every step's wakes. | **Fixed in atchung and the runtime**, as G5: `Pump.subscribe(..., keys)` never queues another key, so it never wakes the daemon; `Daemons.mailbox(..., stop, keys)` and the generator pass a daemon's keys. |
+| **G7** | **One runtime entry per compilation** (found in W4). The runtime's processor compiles one entry per compilation, and a child's before its parent's, so the server and shard-replica entries could not share `knowledge-server` as W0 had them. | **A module for the shard-replica entry**, `knowledge-shard-replica`, as the runtime's own spawn acceptance keeps the child in a module of its own. `knowledge-server` depends on it: one binary still (R-3), and `knowledge-shard-runtime` still has no entry (G4). This answers part of the runtime's Q9: an application of several runtimes needs one module per entry. |
 
 This slice raises neither of the runtime's Q18 (quiescence over daemons) nor Q19 (snapshot reads across daemons).
 Its daemons share one `Shard`, and its snapshots are the shard's own. Both arrive with M8 and M9.
@@ -210,7 +211,7 @@ Its daemons share one `Shard`, and its snapshots are the shard's own. Both arriv
 
 ## 9. Architecture guards (`knowledge-architecture`)
 
-1. **Slice 1's rule 4 changes, as slice 1 §9 said it would.** Only `knowledge-shard-runtime`, `knowledge-server` and
+1. **Slice 1's rule 4 changes, as slice 1 §9 said it would.** Only `knowledge-shard-runtime`, `knowledge-shard-replica` (W4),
    `knowledge-acceptance` reference `dev.vexelray.runtime`.
 2. **No engine module references `sibarum.elektroq`.** The links belong to the runtime.
 3. **No main code outside `knowledge-testkit` references `knowledge-testkit`.** This catches the acceptance binary's
@@ -405,6 +406,41 @@ As built in W3 (2026-12-05):
     `ManualDriver` that nobody steps, and a reopen recovers it.
   - With the daemon's rewake planted out, `BuildTest` on daemons fails 6 of its 7 tests.
   - The suites still pass on `LocalDriver` in the testkit.
+
+As built in W4 (2026-12-05):
+
+- **`ShardStatus`** in `knowledge-shard-runtime`: `@IntrabufMessage(name = "knowledge.ShardStatus", compat = FULL)`,
+  holding the shard's name, what the opening recovered to (`Shard.recoveredTo()`, new: the applied watermark as the
+  shard opened), the generator id, and `OPEN` or `CLOSING` (R-9). A state keyed by shard name, so M9's counted shards
+  each keep their own, marked `@TopicKind(KEYED_STATE)` (G5). `StatusDaemon`, listed by `ShardStarter`, sends `OPEN`
+  as the runtime starts, after the shard has recovered in its provider and every daemon is built, and `CLOSING` as it
+  stops (R-8). The name is the setting `knowledge.shard` (`shard`). In a shard-replica runtime run alone, nothing
+  hears it.
+- **The server runtime** in `knowledge-server`: `Server`, `@VexelRuntime(name = "server")` with
+  `@Spawn(runtime = ShardReplica.class, name = "shard", in = CHILD_PROCESS, over = UDS, restarts = 3)`, required.
+  `--spawn.shard.in=same` moves the shard into the server's JVM. Its `ServerStarter` lists the `Supervisor`, a daemon
+  that hears `ShardStatus` and `LinkState` and prints each. The processor finds what the link carries: nothing down,
+  `ShardStatus` up. The shard's settings given to the server (`--knowledge.dir` and the rest) reach the shard, which
+  declares them.
+- **The shard-replica entry moved to a module of its own, `knowledge-shard-replica`** (G7 below), with the tests
+  that run that runtime alone: `ShardReplicaTest`, `StepDaemonsTest`, `CommitLatencyTest` and their `Hosted`.
+  `knowledge-server` depends on it, so the two runtimes are still one binary (R-3), and a child process is `Server`
+  run again with `--runtime=shard`. §9's rule 1 now names four modules that know the runtime:
+  `knowledge-shard-runtime`, `knowledge-shard-replica`, `knowledge-server` and `knowledge-acceptance`.
+- **Found and fixed on the way:** G5 again, in the runtime's own `LinkState`, which a daemon outside the runtime was
+  refused as an edge. Now marked `@TopicKind(KEYED_STATE)` in the runtime (`fc2d5fd` on `develop`, installed with
+  the runtime's Q22 before the engine built on it), as ruled for G5.
+- **Shown by** `ServerTest`, through `Runtimes`, each case with the shard in the server's JVM and as a child process:
+  - A shard with a committed row is prepared on `LocalDriver`. The server is launched with `--knowledge.dir` at it,
+    and hears `OPEN` from `shard`, generator 1, recovered to at least that row's commit timestamp. The link was
+    `connected`, and the server closes in order with status 0.
+  - The shard's log has its header damaged. The shard's recovery fails in its provider (`LogCorruptedException`),
+    which fails its start and so the server's: status 70 in both placements (R-8), and no status heard.
+- **A suite's floor met by timing.** `IntegrityTest` needs more than ten of each outcome from its four writers, and
+  how many conflicts they meet depends on how their commits interleave. On daemons a run met 9 (once in four full
+  runs). Its writers now go on past their 250 transactions, up to 2,500, until every outcome has been seen more than
+  ten times; then 6 runs in 6 on daemons, and on `LocalDriver`. The integrity checks themselves never failed.
+- **Not yet:** a child killed and restarted (W5, §1 item 6).
 
 ---
 
