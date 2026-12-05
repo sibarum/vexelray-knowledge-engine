@@ -456,4 +456,186 @@ public final class HnswGraph implements NearestIndex {
     public static float norm(Vec v) {
         return (float) Math.sqrt(Kernels.squaredNorm(v.widened()));
     }
+
+    // ---- its file (slice 4 plan §7.5) ----
+
+    /** The format {@link #save} writes. */
+    static final int FORMAT = 1;
+
+    /**
+     * Writes the graph, format {@value #FORMAT}: the format; the metric, dimensions, m and efConstruction; the
+     * largest norm and the norm at build; the entry point; the node count; then each node in insertion order: entity
+     * ID, from, until (if any), level, elements as float bits, for {@code dot} its augmentation, and its links per
+     * layer. The coefficient and norm are computed again on load, by the same kernel, so they are the same bits.
+     * Checksums and blocks are the caller's.
+     */
+    @Override
+    public boolean save(java.io.DataOutput out) throws java.io.IOException {
+        out.writeInt(FORMAT);
+        out.writeUTF(metric.text());
+        out.writeInt(dims);
+        out.writeInt(m);
+        out.writeInt(efConstruction);
+        out.writeFloat(maxNorm);
+        out.writeFloat(normAtBuild);
+        out.writeInt(entry);
+        out.writeInt(nodes.size());
+        for (Node n : nodes) {
+            out.writeLong(n.id.high());
+            out.writeLong(n.id.low());
+            writeTs(out, n.from);
+            out.writeBoolean(n.until != null);
+            if (n.until != null) {
+                writeTs(out, n.until);
+            }
+            out.writeByte(n.level());
+            for (float f : n.raw) {
+                out.writeFloat(f);
+            }
+            if (metric == ScoreMode.DOT) {
+                out.writeFloat(n.nav[dims]);
+            }
+            for (int l = 0; l <= n.level(); l++) {
+                out.writeInt(n.counts[l]);
+                for (int i = 0; i < n.counts[l]; i++) {
+                    out.writeInt(n.links[l][i]);
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * A graph read back from what {@link #save} wrote, for an index declared with these parameters; its levels from
+     * now on drawn from {@code entropy}.
+     *
+     * @throws java.io.IOException if the bytes are damaged, of another format, or of another declaration
+     */
+    public static HnswGraph read(ScoreMode metric, int dims, int m, int efConstruction, Entropy entropy,
+                                 java.io.DataInput in) throws java.io.IOException {
+        int format = in.readInt();
+        if (format != FORMAT) {
+            throw new java.io.IOException("HNSW file format " + format + "; this build reads " + FORMAT);
+        }
+        String savedMetric = in.readUTF();
+        int savedDims = in.readInt();
+        int savedM = in.readInt();
+        int savedEf = in.readInt();
+        if (!savedMetric.equals(metric.text()) || savedDims != dims || savedM != m || savedEf != efConstruction) {
+            throw new java.io.IOException("an HNSW file of " + savedMetric + ", " + savedDims + " dimensions, m "
+                    + savedM + ", efConstruction " + savedEf + ", for an index declared otherwise");
+        }
+        HnswGraph g = new HnswGraph(metric, dims, m, efConstruction, entropy);
+        g.maxNorm = in.readFloat();
+        g.normAtBuild = in.readFloat();
+        int entry = in.readInt();
+        int count = in.readInt();
+        if (count < 0 || entry < -1 || entry >= count || (count > 0) != (entry >= 0)) {
+            throw new java.io.IOException("an HNSW file of " + count + " nodes with entry " + entry);
+        }
+        for (int idx = 0; idx < count; idx++) {
+            Id id = new Id(in.readLong(), in.readLong());
+            Timestamp from = readTs(in);
+            Timestamp until = in.readBoolean() ? readTs(in) : null;
+            int level = in.readByte();
+            if (level < 0 || level > MAX_LEVEL) {
+                throw new java.io.IOException("node " + idx + " at level " + level);
+            }
+            float[] raw = new float[dims];
+            for (int i = 0; i < dims; i++) {
+                raw[i] = in.readFloat();
+            }
+            float norm = (float) Math.sqrt(Kernels.squaredNorm(raw));
+            float coef = norm == 0 ? 0 : 1f / norm;
+            float[] nav = raw;
+            if (metric == ScoreMode.DOT) {
+                nav = java.util.Arrays.copyOf(raw, dims + 1);
+                nav[dims] = in.readFloat();
+            }
+            Node n = new Node(id, raw, nav, coef, norm, from, level, m, g.m0);
+            n.until = until;
+            for (int l = 0; l <= level; l++) {
+                int c = in.readInt();
+                if (c < 0 || c > (l == 0 ? g.m0 : m)) {
+                    throw new java.io.IOException("node " + idx + " has " + c + " links at layer " + l);
+                }
+                for (int i = 0; i < c; i++) {
+                    int x = in.readInt();
+                    if (x < 0 || x >= count || x == idx) {
+                        throw new java.io.IOException("node " + idx + " links to " + x + " of " + count);
+                    }
+                    n.links[l][i] = x;
+                }
+                n.counts[l] = c;
+            }
+            g.nodes.add(n);
+            if (until == null) {
+                if (g.live.put(id, idx) != null) {
+                    throw new java.io.IOException("entity " + id + " has two live nodes");
+                }
+            } else {
+                g.dead++;
+            }
+        }
+        for (Node n : g.nodes) {                            // a link to a node is at a layer that node has
+            for (int l = 0; l <= n.level(); l++) {
+                for (int i = 0; i < n.counts[l]; i++) {
+                    if (g.nodes.get(n.links[l][i]).level() < l) {
+                        throw new java.io.IOException("a link at layer " + l + " to a node below it");
+                    }
+                }
+            }
+        }
+        g.entry = entry;
+        return g;
+    }
+
+    private static void writeTs(java.io.DataOutput out, Timestamp t) throws java.io.IOException {
+        out.writeLong(t.wallMicros());
+        out.writeInt(t.logical());
+    }
+
+    private static Timestamp readTs(java.io.DataInput in) throws java.io.IOException {
+        long wall = in.readLong();
+        int logical = in.readInt();
+        try {
+            return new Timestamp(wall, logical);
+        } catch (IllegalArgumentException e) {
+            throw new java.io.IOException("a timestamp " + wall + "." + logical);
+        }
+    }
+
+    /** Each entity's elements in the version visible at {@code at}. For tests. */
+    public Map<Id, float[]> visible(Timestamp at) {
+        Map<Id, float[]> out = new HashMap<>();
+        for (Node n : nodes) {
+            if (n.visibleAt(at) && out.put(n.id, n.raw.clone()) != null) {
+                throw new IllegalStateException("two versions of " + n.id + " visible at " + at);
+            }
+        }
+        return out;
+    }
+
+    /** Whether {@code other} is the same graph, node for node and link for link. For tests. */
+    public boolean sameAs(HnswGraph other) {
+        if (other.nodes.size() != nodes.size() || other.entry != entry || other.dead != dead
+                || Float.compare(other.maxNorm, maxNorm) != 0 || Float.compare(other.normAtBuild, normAtBuild) != 0) {
+            return false;
+        }
+        for (int i = 0; i < nodes.size(); i++) {
+            Node a = nodes.get(i);
+            Node b = other.nodes.get(i);
+            if (!a.id.equals(b.id) || !a.from.equals(b.from) || !java.util.Objects.equals(a.until, b.until)
+                    || a.level() != b.level() || !java.util.Arrays.equals(a.nav, b.nav)
+                    || Float.compare(a.coef, b.coef) != 0) {
+                return false;
+            }
+            for (int l = 0; l <= a.level(); l++) {
+                if (!java.util.Arrays.equals(a.links[l], 0, a.counts[l], b.links[l], 0, b.counts[l])) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
 }

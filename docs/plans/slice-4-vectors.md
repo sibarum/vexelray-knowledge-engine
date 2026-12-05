@@ -1,6 +1,6 @@
 # Slice 4: vectors
 
-Status: **in progress**: V0 to V4 done (2026-12-01). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
+Status: **in progress**: V0 to V4 done (2026-12-01), V5 done (2026-12-04). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
 [slice 3](slice-3-graph.md): what is built, the decisions taken for it, the order to build it in, and how each step is
 shown to be done.
 
@@ -459,6 +459,65 @@ As built in V4 (§7.5 in memory, §7.6 without files, the HNSW paths of §7.7):
     that falls back is checked exactly.
   - Plants, each caught: the pending tail ignored, and the transaction's own writes left out of the tail.
 
+As built in V5 (§7.5's file, §7.6's checkpoints and recovery):
+
+- **One file per space and entity type** (`IndexFileFormat`, `knowledge-txn`), not one per metric. It holds every
+  graph of the space's indexes, because the build timestamp and the watermark belong to the space's indexes together.
+  It is a run of CRC32C frames:
+  - a header: magic `VXKV`, format 1, the vector table, the build and the watermark, and per graph its declaration
+    (kind, metric, sorted parameters), the randomness it has drawn, and its length;
+  - blocks of at most 64 KiB holding the graphs, each in its plugin's own format;
+  - a trailer: the block count, the length and XXH64 of all of it, so a file cut at a block boundary is not whole.
+- **A plugin's own format.** `NearestIndex.save(DataOutput)` and `VectorIndexPlugin.read(…, DataInput)`, both
+  defaulting to "keeps no file". So `knowledge-index-vector` still depends on nothing but the API and time modules.
+  - `HnswGraph` writes format 1: its parameters, the two norms, the entry point, and each node in insertion order
+    (ID, from, until, level, elements as float bits, the `dot` augmentation, links per layer).
+  - A node's coefficient and norm are computed again on load by the same kernel, so a graph read back is the same
+    graph (`sameAs`), and written again gives the same bytes.
+  - A read checks the declaration (metric, dimensions, m, efConstruction), each level, each link count, and that
+    every link is in range and to a node at that layer.
+- **Randomness carries on.** Each graph's `Entropy` counts its draws, and the file keeps the count. A graph read
+  back is given a seeded `Entropy` advanced by that count, so later inserts draw what they would have drawn had it
+  never been written. Determinism across replicas survives a restart.
+- **The manifest names the file** (format 2; format 1 still reads). Each entry is a key (`vectors:<table id>`), the
+  file number (`vix-<n>.vxi`) and the log position its catch-up starts at, its *hold*. `VersionStore` writes the file
+  and forces it, syncs the directory, then switches the manifest and deletes the file it replaced. On open it deletes
+  any index file the manifest does not name.
+- **The log is kept** from the lowest of: the flushed position, every file's hold, and a *pin* the vector indexes
+  give the store. Recovery reads from there too, and every commit it holds is fed to the pending lists as at runtime;
+  a load or a build drops what it already holds.
+  - The pin is the segment of the oldest pending change, or of the latest commit fed. A checkpoint's hold is the same
+    position for its own table, so a hold is never in a segment already deleted. Without the pin, a first checkpoint
+    taken with several batches still pending names a deleted segment, and the shard cannot open
+    (`aFirstCheckpointWithChangesPendingFindsItsLog`, shown red with the pin removed).
+- **When the step checkpoints** (`CheckpointPolicy` in `ShardSettings`): after a build or a rebuild, and otherwise
+  every 10,000 changes, or every 60 s with at least one change. That is one file per call of the step. Graphs are
+  written under the index's read lock, so searches go on.
+- **On open**, the step loads each index from its file before anything else. It builds from the rows instead when:
+  - the file is missing, damaged or of another format;
+  - it is of another declaration, or another table;
+  - it lacks a graph the shard has a plugin for, or the plugin reads it and leaves bytes over.
+  An index of a kind that keeps no file is rebuilt on every open and its file, if any, forgotten.
+- **Forgetting.** Once every index is loaded or built, files of spaces dropped or no longer indexed are forgotten:
+  the manifest no longer names them, and they hold back no log.
+- **Tests.**
+  - `HnswFileTest`: every metric round-trips, and stays the same as a graph never written under the same later
+    changes; an empty graph round-trips; another declaration, format, a cut, or a link out of range is refused.
+  - `IndexFileFormatTest`: round trips across block boundaries; every cut and every flipped byte refused.
+  - `IndexFilesTest` (storage): named files survive a reopen and others go; the log is kept from the oldest hold,
+    file or pin, and released when it moves on; a format 1 manifest still reads.
+  - `VectorFileTest`, with a manual driver:
+    - a restart loads every index;
+    - one held back while 300 commits are flushed and the log rolls is caught up from the log it held;
+    - a damaged file, and then missing files, are rebuilt;
+    - a dropped space forgets its file;
+    - the pin case above.
+    In each, every graph holds exactly the rows' vectors, and searches as flat does.
+  - `VectorCrashTest` (§8.3): slice 1's crash suite with vector rows. It runs 30 seeds, a checkpoint every 1 to 30
+    changes. In half of them `doc@v9` is created, built and first saved inside the crash phase. After recovery:
+    every acknowledged insert is there, and every graph, loaded or rebuilt, holds exactly the rows' vectors.
+  - Plant, caught: the manifest ignoring index files' holds (the catch-up loses the changes behind the flush).
+
 ### 7.7 Analysis, paths and execution (`knowledge-query`, `knowledge-exec`)
 
 - `Nearest` resolves its space at the snapshot (the base name to its default, a `retired` version refused past its
@@ -667,3 +726,7 @@ Filled in while building the slice.
   as the flusher's memtable does (§11).
 - **`active` as an online build.** The check reads both tables in one DDL commit (§11's risk). If steady writes make
   it conflict often, it becomes a build, as slice 2's index builds are.
+- **Streaming index files.** In V5 a checkpoint is built in memory, about twice the graphs' size, and a load reads
+  the whole file. Both should stream block by block once indexes grow large. The format already allows it.
+- **Checkpoints in pieces.** A checkpoint writes a whole index in one call of the step, like a build (the item above
+  on bounding the step's work).

@@ -1073,6 +1073,10 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     recall bar of 0.95 is held on embedding-like data (clusters in a low-dimensional latent space, projected up, with
     noise). Data with no structure, isotropic blobs and the uniform cube in all 128 dimensions, is measured as a
     stress case and not held to it: there any approximate index must visit most of the data for high recall.
+    *Provisional (2026-12-04, slice 4 V5):* an index is checkpointed to its file after every build and rebuild, and
+    otherwise every 10,000 changes or 60 s with at least one; the file is one per space and entity type, holding
+    every graph of its indexes, and the manifest (now format 2) names it with the log position its catch-up starts
+    at, so the log is kept from there.
 25. **Extensible vector indexing (§5.3, §10).** How far a vector index, and what it means by "near", can be supplied
     as code rather than built in. Three levels, each larger than the last:
     1. *Index plugins.* A vector index kind is a plugin, registered in code, never discovered, as §10 requires. HNSW

@@ -75,7 +75,8 @@ public final class LogRecovery {
 
     /**
      * Reads the segments numbered {@code from} and up. Those below are skipped unread and listed as obsolete: the
-     * version store passes the segment its manifest covers to, so segments wholly flushed are never read again, and a
+     * version store passes the first segment its manifest needs (the one holding the last flushed commit, or an earlier
+     * one an index file's catch-up starts in), so segments wholly flushed are never read again, and a
      * crash that kept only some of their deletions leaves no gap that looks like damage.
      *
      * @throws LogCorruptedException if the log is damaged beyond a torn tail, or segment {@code from} is missing
@@ -92,7 +93,8 @@ public final class LogRecovery {
             }
         }
         if (from > 0 && (segments.isEmpty() || segments.getFirst() != from)) {
-            throw new LogCorruptedException("segment " + from + ", which holds the last flushed commit, is missing");
+            throw new LogCorruptedException("segment " + from + ", the first the manifest needs (its last flushed "
+                    + "commit or an index file's catch-up), is missing");
         }
         if (segments.isEmpty()) {
             return new Recovered(List.of(), 0, new Tail(TailState.NONE, 0, 0, 0, 0), List.of());

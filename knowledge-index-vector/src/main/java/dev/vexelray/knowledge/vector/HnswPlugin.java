@@ -45,4 +45,11 @@ public final class HnswPlugin implements VectorIndexPlugin {
         return new HnswGraph(index.metric(), space.dims(), EmbeddingDef.Hnsw.m(index),
                 EmbeddingDef.Hnsw.efConstruction(index), entropy);
     }
+
+    @Override
+    public NearestIndex read(EmbeddingDef space, EmbeddingDef.VectorIndex index, Entropy entropy,
+                             java.io.DataInput in) throws java.io.IOException {
+        return HnswGraph.read(index.metric(), space.dims(), EmbeddingDef.Hnsw.m(index),
+                EmbeddingDef.Hnsw.efConstruction(index), entropy, in);
+    }
 }

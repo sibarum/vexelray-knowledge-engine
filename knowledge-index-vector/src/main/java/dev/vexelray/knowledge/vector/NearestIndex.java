@@ -60,4 +60,13 @@ public interface NearestIndex {
 
     /** A new index holding what a snapshot at or above {@code horizon} may read. */
     NearestIndex rebuilt(Timestamp horizon, Entropy entropy);
+
+    /**
+     * Writes the index in its own versioned format, for its plugin's {@link VectorIndexPlugin#read} to read back
+     * (slice 4 plan §7.5); answers false, writing nothing, if this kind keeps no file and is rebuilt from the rows on
+     * every open. The engine frames, checksums and switches the file.
+     */
+    default boolean save(java.io.DataOutput out) throws java.io.IOException {
+        return false;
+    }
 }

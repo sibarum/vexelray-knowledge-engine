@@ -87,15 +87,18 @@ public final class Sequencer {
 
     private volatile SystemWriter systemWriter;
     /** Told each published batch after it is applied, before reads at it are let through (slice 4 plan §7.6). */
-    private volatile java.util.function.Consumer<List<CommitRecord>> applied;
+    private volatile java.util.function.BiConsumer<List<CommitRecord>, List<LogPosition>> applied;
 
     /** Sets what rides in the forces. */
     public void systemWriter(SystemWriter writer) {
         this.systemWriter = writer;
     }
 
-    /** Sets what is told each published batch, in commit order, after it is applied and before reads at it. */
-    public void applied(java.util.function.Consumer<List<CommitRecord>> listener) {
+    /**
+     * Sets what is told each published batch, in commit order, with each record's log position, after it is applied
+     * and before reads at it.
+     */
+    public void applied(java.util.function.BiConsumer<List<CommitRecord>, List<LogPosition>> listener) {
         this.applied = listener;
     }
 
@@ -476,9 +479,9 @@ public final class Sequencer {
             for (int i = 0; i < records.size(); i++) {
                 store.apply(records.get(i), at.get(i));
             }
-            java.util.function.Consumer<List<CommitRecord>> listener = applied;
+            java.util.function.BiConsumer<List<CommitRecord>, List<LogPosition>> listener = applied;
             if (listener != null) {
-                listener.accept(records);
+                listener.accept(records, at);
             }
         }
         if (!own.isEmpty()) {

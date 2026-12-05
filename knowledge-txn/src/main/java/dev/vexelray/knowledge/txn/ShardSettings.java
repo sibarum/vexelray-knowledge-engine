@@ -22,53 +22,61 @@ import dev.vexelray.knowledge.vector.VectorIndexPlugins;
  *                        a sort, a hash join's build side, a grouping, a distinct or a reach's visited nodes;
  *                        1,000,000
  * @param vectorIndexes   the vector index plugins (architecture.md §10, §17 Q25): HNSW, and any given in code
+ * @param checkpoints     when the vector step checkpoints an index to its file (slice 4 plan §7.6)
  */
 public record ShardSettings(PhysicalClock clock, StoreConfig store, SequencerConfig sequencer, long maxOffsetMicros,
                             long retentionMicros, int generatorId, long waitMillis, AuditSink audit, long maxRows,
-                            VectorIndexPlugins vectorIndexes) {
+                            VectorIndexPlugins vectorIndexes, CheckpointPolicy checkpoints) {
 
     /** The slice 1 defaults on the system clock. */
     public static ShardSettings defaults() {
         return new ShardSettings(PhysicalClock.system(), StoreConfig.DEFAULT, SequencerConfig.DEFAULT, 500_000L,
-                300_000_000L, 1, 30_000L, null, 1_000_000L, VectorIndexPlugins.builtIn());
+                300_000_000L, 1, 30_000L, null, 1_000_000L, VectorIndexPlugins.builtIn(),
+                CheckpointPolicy.DEFAULT);
     }
 
     public ShardSettings with(PhysicalClock clock) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, vectorIndexes);
+                waitMillis, audit, maxRows, vectorIndexes, checkpoints);
     }
 
     public ShardSettings with(StoreConfig store) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, vectorIndexes);
+                waitMillis, audit, maxRows, vectorIndexes, checkpoints);
     }
 
     /** The same with retention R, in microseconds. */
     public ShardSettings withRetention(long retentionMicros) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, vectorIndexes);
+                waitMillis, audit, maxRows, vectorIndexes, checkpoints);
     }
 
     /** The same with an audit sink. */
     public ShardSettings with(AuditSink audit) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, vectorIndexes);
+                waitMillis, audit, maxRows, vectorIndexes, checkpoints);
     }
 
     /** The same with {@code query.maxRows}. */
     public ShardSettings withMaxRows(long maxRows) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, vectorIndexes);
+                waitMillis, audit, maxRows, vectorIndexes, checkpoints);
     }
 
     public ShardSettings with(SequencerConfig sequencer) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, vectorIndexes);
+                waitMillis, audit, maxRows, vectorIndexes, checkpoints);
     }
 
     /** The same with {@code plugins} beside the built-in vector index plugins. */
     public ShardSettings withVectorIndexes(VectorIndexPlugin... plugins) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, vectorIndexes.with(plugins));
+                waitMillis, audit, maxRows, vectorIndexes.with(plugins), checkpoints);
+    }
+
+    /** The same with the vector step checkpointing by {@code checkpoints}. */
+    public ShardSettings with(CheckpointPolicy checkpoints) {
+        return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
+                waitMillis, audit, maxRows, vectorIndexes, checkpoints);
     }
 }

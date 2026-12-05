@@ -33,12 +33,17 @@ import java.util.concurrent.atomic.AtomicInteger;
  *       frozen ones and the segments, newest first. Whether a snapshot may be read yet (the applied watermark) is
  *       the caller's business.</li>
  *   <li><b>{@link #flushStep()}</b> writes the oldest frozen memtable as a segment, then a manifest naming it and the
- *       log position it covers, then deletes log segments wholly covered.</li>
+ *       log position it covers, then deletes log segments nothing needs: wholly covered, below every index file's
+ *       hold, and below the {@linkplain #logPin pin}.</li>
+ *   <li><b>Index files</b> (slice 4 plan §7.5) are derived structures checkpointed by their owners:
+ *       {@link #writeIndexFile} writes one, {@link #switchIndexFile} names it in the manifest with the log position its
+ *       catch-up starts at, and the replaced one is deleted. The store never reads them on open.</li>
  *   <li><b>{@link #compactStep(Timestamp)}</b> merges a size-tiered run of segments into one, keeping for each key
  *       every version above the GC horizon and the newest at or below it, and dropping that one too if it is a
  *       tombstone and the run reaches the oldest segment, so it hides nothing older.</li>
- *   <li><b>{@link #open}</b> recovers: reads the manifest, deletes files it does not name, opens the segments, and
- *       replays the log after the covered position.</li>
+ *   <li><b>{@link #open}</b> recovers: reads the manifest, deletes segments and index files it does not name, opens
+ *       the segments, reads the log from the first segment the manifest needs, and replays it after the covered
+ *       position.</li>
  * </ul>
  *
  * After an {@link IOException} from a write, a force or a step, the store is failed and refuses further writes and
@@ -116,6 +121,7 @@ public final class VersionStore implements Closeable {
     private volatile View view;
     private Manifest manifest;
     private long nextSegment;
+    private long nextIndexFile = 1;
     private final List<Segment> obsolete = new ArrayList<>();
     private volatile boolean failed;
 
@@ -140,7 +146,12 @@ public final class VersionStore implements Closeable {
         io.delete(Manifest.TEMP);
         Manifest manifest = Manifest.read(io);
         Set<Long> live = new HashSet<>(manifest.segments());
+        Set<Long> liveIndexes = new HashSet<>();
+        for (IndexFile f : manifest.indexFiles()) {
+            liveIndexes.add(f.number());
+        }
         long highest = 0;
+        long highestIndex = 0;
         for (String name : io.list()) {
             long n = SegmentFile.number(name);
             if (n > 0) {
@@ -149,6 +160,16 @@ public final class VersionStore implements Closeable {
                     io.delete(name);          // a flush or compaction that never reached the manifest, or an obsolete one
                 }
             }
+            long x = indexFileNumber(name);
+            if (x > 0) {
+                highestIndex = Math.max(highestIndex, x);
+                if (!liveIndexes.contains(x)) {
+                    io.delete(name);          // a checkpoint that never reached the manifest, or a replaced one
+                }
+            }
+        }
+        for (long x : liveIndexes) {
+            highestIndex = Math.max(highestIndex, x);
         }
         List<Segment> segments = new ArrayList<>();
         try {
@@ -162,12 +183,13 @@ public final class VersionStore implements Closeable {
             }
             io.syncDirectory();
             LogPosition covered = manifest.covered();
-            LogRecovery.Recovered rec = LogRecovery.recover(io, config.log(), covered == null ? 0 : covered.segment());
+            LogRecovery.Recovered rec = LogRecovery.recover(io, config.log(), manifest.logFrom());
             for (long n : rec.obsolete()) {
                 io.delete(LogFormat.segmentName(n));
             }
             LogWriter log = LogWriter.open(io, config.log(), rec);
             VersionStore store = new VersionStore(io, config, log, rec, manifest, segments, highest + 1);
+            store.nextIndexFile = highestIndex + 1;
             for (LogRecord r : rec.records()) {
                 if (r.type() == LogFormat.COMMIT && (covered == null || r.position().compareTo(covered) > 0)) {
                     store.applyRecovered(r.commit(), r.position());
@@ -447,14 +469,7 @@ public final class VersionStore implements Closeable {
                 frozen.remove(m);
                 view = new View(v.active, List.copyOf(frozen), List.copyOf(segments));
             }
-            if (covered != null) {
-                for (String name : io.list()) {
-                    long s = LogFormat.segmentNumber(name);
-                    if (s > 0 && s < covered.segment()) {
-                        io.delete(name);
-                    }
-                }
-            }
+            deleteLogBefore(logFrom());
             return true;
         } catch (IOException | RuntimeException e) {
             failed = true;
@@ -663,6 +678,128 @@ public final class VersionStore implements Closeable {
 
     private static List<Long> numbers(List<Segment> segments) {
         return segments.stream().map(s -> s.file.number()).toList();
+    }
+
+    /** The first log segment still needed: by a flush, an index file, or the owner of the log pin. */
+    private long logFrom() {
+        long from;
+        synchronized (this) {
+            from = manifest.logFrom();
+        }
+        java.util.function.LongSupplier pin = logPin;
+        return pin == null ? from : Math.min(from, pin.getAsLong());
+    }
+
+    private volatile java.util.function.LongSupplier logPin;
+
+    /**
+     * Keeps the log from the segment {@code pin} answers on, as well as what the manifest needs: for an owner that may
+     * yet name a position there in an index file. Its answer must never fall: a segment deleted is gone.
+     */
+    public void logPin(java.util.function.LongSupplier pin) {
+        this.logPin = pin;
+    }
+
+    /** Deletes the log segments below {@code from}: those no flush and no index file needs any more. */
+    private void deleteLogBefore(long from) throws IOException {
+        for (String name : io.list()) {
+            long s = LogFormat.segmentNumber(name);
+            if (s > 0 && s < from) {
+                io.delete(name);
+            }
+        }
+    }
+
+    // ---- index files (slice 4 plan §7.5) ----
+
+    private static final String INDEX_PREFIX = "vix-";
+    private static final String INDEX_SUFFIX = ".vxi";
+    private static final int INDEX_DIGITS = 16;
+
+    /** The name of index file {@code number}. */
+    public static String indexFileName(long number) {
+        if (number < 1) {
+            throw new IllegalArgumentException("index file " + number);
+        }
+        String digits = Long.toString(number);
+        return INDEX_PREFIX + "0".repeat(Math.max(0, INDEX_DIGITS - digits.length())) + digits + INDEX_SUFFIX;
+    }
+
+    /** The index file number in a file name, or -1. */
+    static long indexFileNumber(String name) {
+        if (!name.startsWith(INDEX_PREFIX) || !name.endsWith(INDEX_SUFFIX)
+                || name.length() != INDEX_PREFIX.length() + INDEX_DIGITS + INDEX_SUFFIX.length()) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(name.substring(INDEX_PREFIX.length(), INDEX_PREFIX.length() + INDEX_DIGITS));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /** The live index files, as the manifest names them. */
+    public synchronized List<IndexFile> indexFiles() {
+        return manifest.indexFiles();
+    }
+
+    /**
+     * Writes {@code bytes} as a new index file, durably, and answers its number. Nothing names it yet: a crash before
+     * {@link #switchIndexFile} leaves it for the next open to delete.
+     */
+    public long writeIndexFile(byte[] bytes) throws IOException {
+        alive();
+        long n;
+        synchronized (this) {
+            n = nextIndexFile++;
+        }
+        try {
+            String name = indexFileName(n);
+            try (dev.vexelray.knowledge.storage.io.AppendFile f = io.create(name)) {
+                f.append(bytes);
+                f.force();
+            }
+            io.syncDirectory();                   // the file's name is durable before a manifest names it
+            return n;
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
+    /** Index file {@code number}, whole. */
+    public byte[] readIndexFile(long number) throws IOException {
+        return io.readAll(indexFileName(number));
+    }
+
+    /**
+     * Makes {@code number} {@code key}'s index file, its catch-up starting in the log at {@code hold}, in one manifest
+     * replacement; or, with {@code number} 0, forgets {@code key}'s file. The file it replaces is deleted, and so is
+     * any log segment nothing needs any more.
+     */
+    public void switchIndexFile(String key, long number, LogPosition hold) throws IOException {
+        alive();
+        try {
+            IndexFile old;
+            synchronized (this) {
+                old = manifest.indexFile(key);
+                Manifest next = manifest.withIndexFile(key, number == 0 ? null : new IndexFile(key, number, hold));
+                next.write(io);
+                manifest = next;
+            }
+            if (old != null && old.number() != number) {
+                io.delete(indexFileName(old.number()));
+            }
+            deleteLogBefore(logFrom());
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
+    /** The segment the log is being written to: where a commit applied from now on will be. */
+    public long logSegment() {
+        return log.segment();
     }
 
     // ---- for tests and the shard ----

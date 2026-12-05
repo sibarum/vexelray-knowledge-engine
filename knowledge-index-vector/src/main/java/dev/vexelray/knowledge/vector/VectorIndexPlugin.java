@@ -33,4 +33,16 @@ public interface VectorIndexPlugin {
 
     /** An empty index of {@code space}'s vectors as {@code index} declares it, its randomness from {@code entropy}. */
     NearestIndex create(EmbeddingDef space, EmbeddingDef.VectorIndex index, Entropy entropy);
+
+    /**
+     * An index read back from what its {@link NearestIndex#save} wrote, for {@code index} on {@code space}, its
+     * randomness from now on from {@code entropy}. The engine rebuilds from the rows if this throws.
+     *
+     * @throws java.io.IOException if the bytes are damaged, of another format, or of another declaration; always, for
+     *                             a kind that keeps no file
+     */
+    default NearestIndex read(EmbeddingDef space, EmbeddingDef.VectorIndex index, Entropy entropy,
+                              java.io.DataInput in) throws java.io.IOException {
+        throw new java.io.IOException(kind() + " indexes keep no file");
+    }
 }
