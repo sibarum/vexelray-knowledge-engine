@@ -188,11 +188,35 @@ public final class VectorIndexes {
         }
     }
 
+    /** Guarded by {@code feed}: whether a catalog write was fed since the last {@link #published}. */
+    private boolean catalogFed;
+    /** Guarded by {@code feed}: whether a change went on a pending list since the last {@link #published}. */
+    private boolean queued;
+
+    /**
+     * Called by the shard after each publish, once reads at it are let through: a catalog write fed is a catalog
+     * change only now, since {@link #refresh} reads the catalog at the applied watermark, and a refresh between the
+     * feed and the publish would miss it.
+     *
+     * @return whether this step has work from the batch, so is to be woken (slice R plan §6.1)
+     */
+    boolean published() {
+        synchronized (feed) {
+            boolean work = queued || catalogFed;
+            queued = false;
+            if (catalogFed) {
+                catalogFed = false;
+                catalogChanged = true;
+            }
+            return work;
+        }
+    }
+
     /** One commit onto the pending lists. Under {@code feed}, or in the constructor. */
     private void feed(CommitRecord r, LogPosition pos) {
         for (CommitRecord.Write w : r.writes()) {
             if (w.objectId() == SystemObjects.TABLE) {
-                catalogChanged = true;
+                catalogFed = true;
                 if (w.isTombstone()) {
                     pending.remove((Integer) Keys.decode(w.key()).getFirst());
                 } else {
@@ -207,12 +231,13 @@ public final class VectorIndexes {
                     }
                 }
             } else if (w.objectId() == SystemObjects.EMBEDDING) {
-                catalogChanged = true;
+                catalogFed = true;
             } else {
                 ArrayDeque<Change> q = pending.get(w.objectId());
                 if (q != null) {
                     q.add(new Change(r.commitTs(), (Id) Keys.decode(w.key()).getLast(),
                             w.isTombstone() ? null : w.value(), pos));
+                    queued = true;
                 }
             }
         }

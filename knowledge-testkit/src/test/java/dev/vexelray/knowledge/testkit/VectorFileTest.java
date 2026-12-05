@@ -105,6 +105,10 @@ final class VectorFileTest {
     }
 
     Vec random() {
+        return random(r);
+    }
+
+    static Vec random(Random r) {
         return Vec.float32((float) r.nextGaussian(), (float) r.nextGaussian(), (float) r.nextGaussian(),
                 1 + r.nextFloat());
     }

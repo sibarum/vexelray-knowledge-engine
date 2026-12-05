@@ -131,6 +131,19 @@ final class IndexBuilder {
         }
     }
 
+    /**
+     * Whether this step waits for the applied watermark: it was refused a read, or a commit wrote the catalog, so a
+     * build may have been registered there that it can see only once the commit is readable. The shard wakes it
+     * after each publish while this holds.
+     */
+    volatile boolean awaitingRead;
+
+    /** {@code pending}, which this step waits for, waking it once complete. */
+    private <T> CompletableFuture<T> woken(CompletableFuture<T> pending) {
+        pending.whenComplete((x, e) -> shard.wakeup.wake(Step.BUILDER));
+        return pending;
+    }
+
     private static byte[] buildKey(int table, String name) {
         return Keys.encode(List.of(ColumnType.INT4, ColumnType.TEXT), List.of(table, name));
     }
@@ -151,9 +164,13 @@ final class IndexBuilder {
      */
     synchronized boolean step() throws IOException {
         Timestamp now = shard.hlc.now();
+        // Set before the check and cleared only after it passes: a publish that lets the read through after the check
+        // failed finds it set, and wakes this step again (slice R plan §6.1).
+        awaitingRead = true;
         if (!shard.sequencer.canRead(now)) {
             return false;
         }
+        awaitingRead = false;
         Catalog.Schema s = shard.catalog.at(shard.store, now);
         for (Catalog.Table t : s.byId().values()) {
             for (String name : t.building()) {
@@ -239,7 +256,7 @@ final class IndexBuilder {
                 b.cursor = last;
                 CommitRecord.Write row = new CommitRecord.Write(SystemObjects.BUILD, buildKey(b.table, b.name),
                         progress(b.at, last));
-                b.pending = shard.sequencer.backfill(index.rebuild(rows.iterator()), b.at, row);
+                b.pending = woken(shard.sequencer.backfill(index.rebuild(rows.iterator()), b.at, row));
             }
             b.phase = done ? Phase.VALIDATE : Phase.SCAN;
             return;
@@ -296,8 +313,8 @@ final class IndexBuilder {
         List<CommitRecord.Write> writes = List.of(
                 new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(), Catalog.encode(next)),
                 CommitRecord.Write.delete(SystemObjects.BUILD, buildKey(b.table, b.name)));
-        b.pending = shard.sequencer.submit(new CommitRequest(shard.nextTxnId(), null, now, shard.hlc.current(), false,
-                false, writes, List.of(), List.of(), List.of()));
+        b.pending = woken(shard.sequencer.submit(new CommitRequest(shard.nextTxnId(), null, now, shard.hlc.current(), false,
+                false, writes, List.of(), List.of(), List.of())));
         b.phase = Phase.FINISHING;
     }
 

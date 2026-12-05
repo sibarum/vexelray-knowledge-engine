@@ -124,6 +124,8 @@ public final class VersionStore implements Closeable {
     private long nextIndexFile = 1;
     private final List<Segment> obsolete = new ArrayList<>();
     private volatile boolean failed;
+    private volatile Runnable frozenWake = () -> { };
+    private volatile Runnable segmentWake = () -> { };
 
     private VersionStore(FileIO io, StoreConfig config, LogWriter log, LogRecovery.Recovered recovered,
                          Manifest manifest, List<Segment> segments, long nextSegment) {
@@ -260,6 +262,18 @@ public final class VersionStore implements Closeable {
         frozen.add(v.active);
         frozen.addAll(v.frozen);
         view = new View(new Memtable(), List.copyOf(frozen), v.segments);
+        frozenWake.run();
+    }
+
+    /**
+     * Sets what is told when work is queued for the flusher, {@code frozen}, after a memtable is frozen, and for the
+     * compactor, {@code segment}, after a flush writes a segment (slice R plan §6.1). Neither is told of what
+     * {@link #open} recovered: whoever opens the store wakes both once. Each is called from the thread that queued
+     * the work, perhaps holding this store's lock, and must not block.
+     */
+    public void wakeups(Runnable frozen, Runnable segment) {
+        this.frozenWake = frozen;
+        this.segmentWake = segment;
     }
 
     // ---- reading: anyone's ----
@@ -470,6 +484,9 @@ public final class VersionStore implements Closeable {
                 view = new View(v.active, List.copyOf(frozen), List.copyOf(segments));
             }
             deleteLogBefore(logFrom());
+            if (segment != null) {
+                segmentWake.run();
+            }
             return true;
         } catch (IOException | RuntimeException e) {
             failed = true;

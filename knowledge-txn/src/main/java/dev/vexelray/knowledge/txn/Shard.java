@@ -27,7 +27,8 @@ import dev.vexelray.knowledge.encoding.RowCodec;
 import dev.vexelray.knowledge.expr.Compiled;
 import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.expr.ExprException;
-import dev.vexelray.knowledge.index.BTreeIndex;
+import dev.vexelray.knowledge.index.IndexPlugin;
+import dev.vexelray.knowledge.index.IndexPlugins;
 import dev.vexelray.knowledge.index.SecondaryIndex;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
@@ -65,21 +66,27 @@ public final class Shard implements AutoCloseable {
     final Registry registry = new Registry();
     final IndexBuilder builder = new IndexBuilder(this);
     final VectorIndexes vectors;
+    final Wakeup wakeup;
     private final Map<TableDef, List<NamedCheck>> compiledChecks = new ConcurrentHashMap<>();
     private final AtomicLong txnIds;
     /** Open snapshots and how many transactions hold each: what holds back the GC horizon. */
     private final ConcurrentSkipListMap<Timestamp, Integer> snapshots = new ConcurrentSkipListMap<>();
 
-    private Shard(VersionStore store, Sequencer sequencer, IdGenerator generator, Hlc hlc, ShardSettings settings)
+    private Shard(VersionStore store, Sequencer sequencer, IdGenerator generator, Hlc hlc, ShardSettings settings,
+                  Wakeup wakeup)
             throws IOException {
         this.store = store;
         this.sequencer = sequencer;
         this.generator = generator;
         this.hlc = hlc;
         this.settings = settings;
+        this.wakeup = wakeup;
         this.txnIds = new AtomicLong(hlc.current().wallMicros() << 4);
         this.vectors = new VectorIndexes(this, catalog.at(store, Timestamp.MAX));
-        sequencer.applied(vectors::applied);
+        sequencer.applied(this::applied);
+        sequencer.wakeups(() -> wakeup.wake(Step.SEQUENCER), this::published);
+        store.wakeups(() -> wakeup.wake(Step.FLUSHER), () -> wakeup.wake(Step.COMPACTOR));
+        generator.renewal(() -> wakeup.wake(Step.SEQUENCER));
     }
 
     /**
@@ -92,6 +99,15 @@ public final class Shard implements AutoCloseable {
      * served nothing and does not wait. The clock also restarts above every commit timestamp the log still holds.
      */
     public static Shard open(FileIO io, ShardSettings settings) throws IOException {
+        return open(io, settings, Wakeup.NONE);
+    }
+
+    /**
+     * Opens the shard in {@code io}, recovering it, telling {@code wakeup} whenever work is queued for one of its
+     * {@link #steps()} (slice R plan §6.1), and once for each step as it opens. Otherwise as {@link #open(FileIO,
+     * ShardSettings)}.
+     */
+    public static Shard open(FileIO io, ShardSettings settings, Wakeup wakeup) throws IOException {
         VersionStore store = VersionStore.open(io, settings.store());
         try {
             Timestamp floor = Timestamp.ZERO;
@@ -116,8 +132,11 @@ public final class Shard implements AutoCloseable {
             IdGenerator generator = IdGenerator.open(store, settings.clock(), settings.generatorId(), hlc.now(),
                     settings.waitMillis());
             sequencer.systemWriter(generator);
-            self[0] = new Shard(store, sequencer, generator, hlc, settings);
+            self[0] = new Shard(store, sequencer, generator, hlc, settings, wakeup);
             self[0].builder.recover();
+            for (String step : Step.NAMES) {
+                wakeup.wake(step);          // what recovery left: frozen memtables, segments, builds, the vector feed
+            }
             return self[0];
         } catch (IOException | RuntimeException e) {
             store.close();
@@ -128,11 +147,39 @@ public final class Shard implements AutoCloseable {
     /** The sequencer, the flusher, the compactor, the index builder and the vector indexes' step, for a driver. */
     public List<Step> steps() {
         return List.of(
-                new Step("sequencer", sequencer::step),
-                new Step("flusher", store::flushStep),
-                new Step("compactor", () -> store.compactStep(horizon())),
-                new Step("builder", builder::step),
-                new Step("vectors", vectors::step));
+                new Step(Step.SEQUENCER, sequencer::step),
+                new Step(Step.FLUSHER, store::flushStep),
+                new Step(Step.COMPACTOR, () -> store.compactStep(horizon())),
+                new Step(Step.BUILDER, builder::step),
+                new Step(Step.VECTORS, vectors::step));
+    }
+
+    /** A published batch, applied: onto the vector step's pending lists; a catalog write may register a build. */
+    private void applied(List<CommitRecord> records, List<dev.vexelray.knowledge.storage.log.LogPosition> positions) {
+        vectors.applied(records, positions);
+        for (CommitRecord r : records) {
+            for (CommitRecord.Write w : r.writes()) {
+                if (w.objectId() == SystemObjects.TABLE) {
+                    builder.awaitingRead = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /** After a publish, once reads at it are let through: wakes the steps that wait for that. */
+    private void published() {
+        if (builder.awaitingRead) {
+            wakeup.wake(Step.BUILDER);
+        }
+        if (vectors.published()) {
+            wakeup.wake(Step.VECTORS);
+        }
+    }
+
+    /** This shard's settings. */
+    public ShardSettings settings() {
+        return settings;
     }
 
     /** The HNSW indexes (slice 4 plan §7.5). */
@@ -767,13 +814,21 @@ public final class Shard implements AutoCloseable {
         });
     }
 
-    /** The indexes of {@code table}, as the B-tree plugin makes them: registered here in code (slice 1 plan §7.6). */
+    /**
+     * The indexes of {@code table}, as the settings' plugins make them (slice R plan §6.3). An index definition names
+     * no kind yet, so each is of {@link IndexPlugins#DEFAULT_KIND}.
+     */
     List<SecondaryIndex> indexes(Catalog.Table table) {
         List<SecondaryIndex> out = new ArrayList<>();
         List<IndexDef> all = table.def().allIndexes();
+        if (all.isEmpty()) {
+            return out;
+        }
+        IndexPlugin plugin = settings.indexes().get(IndexPlugins.DEFAULT_KIND).orElseThrow(() ->
+                new EngineException("no index plugin of kind " + IndexPlugins.DEFAULT_KIND + "; this shard has "
+                        + settings.indexes().kinds()));
         for (int i = 0; i < all.size(); i++) {
-            out.add(BTreeIndex.PLUGIN.create(table.indexIds().get(i), all.get(i), table.def(),
-                    sequencer::appliedWatermark));
+            out.add(plugin.create(table.indexIds().get(i), all.get(i), table.def(), sequencer::appliedWatermark));
         }
         return out;
     }

@@ -102,6 +102,19 @@ public final class Sequencer {
         this.applied = listener;
     }
 
+    private volatile Runnable queuedWake = () -> { };
+    private volatile Runnable publishedWake = () -> { };
+
+    /**
+     * Sets what is told when work is queued for this sequencer's step, {@code queued}: after a commit or a backfill is
+     * queued (slice R plan §6.1); and what is told after each publish, once reads at its timestamps are let through,
+     * {@code published}: when work that waits for the applied watermark may go on. Each must not block.
+     */
+    public void wakeups(Runnable queued, Runnable published) {
+        this.queuedWake = queued;
+        this.publishedWake = published;
+    }
+
     private record Seen(Timestamp time, Outcome outcome) {
     }
 
@@ -143,6 +156,7 @@ public final class Sequencer {
             durable.completeExceptionally(new IOException("the sequencer has failed; reopen the shard"));
         } else {
             backfills.add(new Backfill(List.copyOf(entries), at, progress, durable));
+            queuedWake.run();
         }
         return durable;
     }
@@ -194,6 +208,7 @@ public final class Sequencer {
             answer.completeExceptionally(new IOException("the sequencer has failed; reopen the shard"));
         } else {
             queue.add(new Submitted(request, answer));
+            queuedWake.run();
         }
         return answer;
     }
@@ -505,6 +520,9 @@ public final class Sequencer {
             published.signalAll();
         } finally {
             lock.unlock();
+        }
+        if (!records.isEmpty()) {
+            publishedWake.run();
         }
     }
 

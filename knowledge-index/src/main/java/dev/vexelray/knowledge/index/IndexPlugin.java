@@ -7,8 +7,9 @@ import dev.vexelray.knowledge.api.Timestamp;
 import java.util.function.Supplier;
 
 /**
- * A kind of index (architecture.md §10). Plugins are never discovered: in slice 1 the shard names its one plugin,
- * {@link BTreeIndex#PLUGIN}, in code; under {@code vexelray-runtime} the registry becomes {@code All<IndexPlugin>}.
+ * A kind of index (architecture.md §10). Plugins are never discovered: a shard is given them as a list,
+ * {@link IndexPlugins}, which is {@link BTreeIndex#PLUGIN} unless code says otherwise; under {@code vexelray-runtime}
+ * the list is an {@code All<IndexPlugin>}.
  */
 public interface IndexPlugin {
 

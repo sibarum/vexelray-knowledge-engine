@@ -20,21 +20,32 @@ import java.nio.file.Path;
 import java.util.Optional;
 
 /**
- * One shard as an {@link Engine} (slice 1 plan §5): storage, indexes and transactions wired together, its steps handed
- * to a {@link Driver}. What a shard-replica runtime's daemons will host later.
+ * One shard as an {@link Engine} (slice 1 plan §5): storage, indexes and transactions wired together. Either it opens
+ * the shard and hands its steps to a {@link Driver}, and closes both; or it is built over a shard opened, driven and
+ * closed by something else (slice R plan §6.3): on {@code vexelray-runtime}, the provider of the shard and its step
+ * daemons.
  */
 public final class ShardEngine implements Engine {
 
     private final Shard shard;
+    /** The driver this engine started and closes, with the shard; null over a shard it does not own. */
     private final Driver driver;
     private final dev.vexelray.knowledge.api.query.AuditSink audit;
     private final long maxRows;
 
-    private ShardEngine(Shard shard, Driver driver, dev.vexelray.knowledge.api.query.AuditSink audit, long maxRows) {
-        this.audit = audit;
-        this.maxRows = maxRows;
+    private ShardEngine(Shard shard, Driver driver) {
         this.shard = shard;
         this.driver = driver;
+        this.audit = shard.settings().audit();
+        this.maxRows = shard.settings().maxRows();
+    }
+
+    /**
+     * An engine over {@code shard}, which is open and whose steps something else calls. Closing this engine leaves
+     * the shard open: its owner closes it.
+     */
+    public ShardEngine(Shard shard) {
+        this(shard, null);
     }
 
     /** Opens, recovering, the shard in {@code dir}, and starts {@code driver} on its steps. */
@@ -42,11 +53,14 @@ public final class ShardEngine implements Engine {
         return open(new DirectoryFileIO(dir), settings, driver);
     }
 
-    /** Opens, recovering, the shard in {@code io}, and starts {@code driver} on its steps. */
+    /**
+     * Opens, recovering, the shard in {@code io}, telling {@code driver}'s {@link Driver#wakeup() wakeup} of the work
+     * queued for its steps, and starts {@code driver} on them.
+     */
     public static ShardEngine open(FileIO io, ShardSettings settings, Driver driver) throws IOException {
-        Shard shard = Shard.open(io, settings);
+        Shard shard = Shard.open(io, settings, driver.wakeup());
         driver.start(shard.steps());
-        return new ShardEngine(shard, driver, settings.audit(), settings.maxRows());
+        return new ShardEngine(shard, driver);
     }
 
     @Override
@@ -92,9 +106,15 @@ public final class ShardEngine implements Engine {
         return shard;
     }
 
-    /** Stops the driver and closes the shard. Commits acknowledged are durable; the next open recovers them. */
+    /**
+     * Stops the driver and closes the shard, if this engine opened them; over a shard it does not own, does nothing.
+     * Commits acknowledged are durable; the next open recovers them.
+     */
     @Override
     public void close() {
+        if (driver == null) {
+            return;
+        }
         driver.close();
         try {
             shard.close();

@@ -89,6 +89,17 @@ public final class IdGenerator implements Sequencer.SystemWriter {
         return g;
     }
 
+    private volatile Runnable renewal = () -> { };
+
+    /**
+     * Sets what is told when an allocation finds the reservation due for renewal (slice R plan §6.1): the sequencer's
+     * wake, since the renewal rides in its next force. A reservation runs low with time, not with work queued, but it
+     * matters only to an allocation, so the allocation tells. Called holding this generator's lock; must not block.
+     */
+    public void renewal(Runnable renewal) {
+        this.renewal = renewal;
+    }
+
     /** This shard's generator id. */
     public int id() {
         return generator;
@@ -108,6 +119,9 @@ public final class IdGenerator implements Sequencer.SystemWriter {
                 millis++;                       // sequence exhausted: borrow the next millisecond
                 seq = 0;
             }
+        }
+        if (wants()) {
+            renewal.run();
         }
         long deadline = System.nanoTime() + waitMillis * 1_000_000L;
         while (millis > reserved) {

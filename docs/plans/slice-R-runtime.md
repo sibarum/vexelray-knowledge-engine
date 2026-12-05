@@ -1,6 +1,6 @@
 # Slice R: the shard on `vexelray-runtime`
 
-Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 done 2026-12-04. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
+Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
 the shard hosted by `vexelray-runtime` daemons. It is also where the runtime's own milestone R6
 ([clean-slate.md](../../../vexelray-runtime/docs/plans/clean-slate.md) §4.1) starts. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
@@ -265,6 +265,51 @@ As built in W0 (2026-12-04):
     `ShardReplicaWiring` constructs no thread and reflects on nothing.
   - Each is shown red on a planted string or reference and quiet on look-alikes (`dev.vexelray.runtimes`,
     `sibarum.elektroquant`), and the runtime is shown allowed in exactly the three modules.
+
+As built in W1 (2026-12-04):
+
+- **`Wakeup`** in `-txn`: `wake(String step)`, with `Wakeup.NONE` for drivers that poll. The step names are
+  constants on `Step` (`SEQUENCER`, `FLUSHER`, `COMPACTOR`, `BUILDER`, `VECTORS`, and `Step.NAMES` in `steps()`
+  order). `Shard.open(io, settings, wakeup)` takes one; `Shard.open(io, settings)` passes `NONE`. `knowledge-storage`
+  knows no step names: `VersionStore.wakeups(frozen, segment)` takes two `Runnable`s, which the shard maps to names.
+- **The paths that wake**, each after queueing:
+  - **sequencer:** a commit handed in (`Sequencer.submit`, which every commit, DDL, registration and build finish
+    goes through); a backfill batch queued (`Sequencer.backfill`); and an allocation that finds the ID reservation
+    due for renewal (`IdGenerator.renewal`). A reservation runs low with time, not with work, but it matters only to
+    an allocation, so the allocation tells.
+  - **flusher:** a memtable frozen (`VersionStore.freeze`, also from `apply`).
+  - **compactor:** a flush that wrote a segment.
+  - **builder:** a commit that writes `$table` (it may register a build), and a read the builder was refused at its
+    clock; both wake it *after the publish*, once reads at the commit are let through
+    (`Sequencer.wakeups(queued, published)`). A wake at the applied listener would be too early: the builder would be
+    refused the read and never woken again. Also its pending backfill or finishing commit completing
+    (`whenComplete`).
+  - **vectors:** a commit's vector changes fed, or a catalog write fed, again after the publish.
+  - **every step, once, as the shard opens:** what recovery left (frozen memtables, segments to merge, builds to
+    resume, the vector feed to catch up) was queued before anyone could be told.
+- **A race found and closed:** the vector step's `refresh` reads the catalog at the applied watermark, but the feed
+  marked the catalog changed from the applied listener, which runs before the watermark moves. A refresh in between
+  missed a new space and cleared the mark, under `LocalDriver` too. The mark is now set after the publish
+  (`VectorIndexes.published`).
+- **Not woken by work, so for W2's timer (R-7):** the compactor's horizon moving with time, and the vector step's
+  checkpoint by age (`CheckpointPolicy.micros`) and rebuild below the horizon. None strands a commit; each waits for
+  the next write until the timer exists.
+- **`ShardEngine(Shard)`:** an engine over a shard opened, driven and closed by something else; closing it leaves
+  the shard open. `ShardEngine.open` passes its driver's `Driver.wakeup()` (default `NONE`) to `Shard.open`.
+  `Shard.settings()` is public for it.
+- **The index plugins as a list:** `IndexPlugins` in `knowledge-index`, as `VectorIndexPlugins`: `builtIn()` is the
+  B-tree, `of(List)` refuses two of one kind. `ShardSettings` carries it (`indexes`, `withIndexes(List)`), which the
+  runtime's `All<IndexPlugin>` will fill. An index definition names no kind yet, so each index is of
+  `IndexPlugins.DEFAULT_KIND` (`btree`); a shard without it refuses tables with indexes.
+- **Shown by** `WakeTest`:
+  - Each path with a recording wakeup and `ManualDriver`, over a `ShardEngine(Shard)`. A plant removing any one of
+    the nine wakes above fails it.
+  - A workload over all five steps (registration, an embedding with HNSW, enough rows to flush and compact, an online
+    index and check, vector churn), then a restart, on the testkit's new `WakeDriver`, which steps only on wakes and
+    rewakes a step that reports more work, as the daemons will (R-6). It finishes; the indexes equal the rows; an idle
+    shard calls no step for 200 ms. With the builder's future wake planted out, the online build stalls until its
+    30 s timeout; with the vector wake out, the graphs fall behind the rows.
+  - The slice 1–4 suites run unchanged on `LocalDriver`, which ignores wakes.
 
 ---
 
