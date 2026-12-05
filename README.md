@@ -9,6 +9,7 @@ built from it change in one atomic commit. Built as a network of portable daemon
 - [docs/plans/slice-2-objects-and-queries.md](docs/plans/slice-2-objects-and-queries.md): the second slice, done.
 - [docs/plans/slice-3-graph.md](docs/plans/slice-3-graph.md): the third slice, the graph, done.
 - [docs/plans/slice-4-vectors.md](docs/plans/slice-4-vectors.md): the fourth slice, vectors, done.
+- [docs/plans/slice-R-runtime.md](docs/plans/slice-R-runtime.md): slice R, the shard on `vexelray-runtime` daemons, in progress.
 - [proofs/](proofs/README.md): Lean proofs of the commit protocol and clock bounds, and an executable model of it.
 
 ## Status
@@ -48,7 +49,9 @@ snapshots and across restarts. The workload's vector half runs as a native binar
 
 ## Build
 
-JDK 25 (GraalVM for `-Pnative`) and Maven 3.9.
+JDK 25 (GraalVM for `-Pnative`) and Maven 3.9. Since slice R, also these sibling checkouts installed to the local
+repository first, each with `mvn install`: `vexelray-build` (the `identify` and `isolate` goals every module runs),
+`intrabuf`, `atchung` and `vexelray-runtime`.
 
 ```
 mvn verify              # every module's tests and the architecture guards

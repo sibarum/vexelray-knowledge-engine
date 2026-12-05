@@ -1,6 +1,6 @@
 # Slice R: the shard on `vexelray-runtime`
 
-Status: **planned** (2026-11-30): drafted, and its decisions ruled as recommended by the author the same day (§4). This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
+Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 done 2026-12-04. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
 the shard hosted by `vexelray-runtime` daemons. It is also where the runtime's own milestone R6
 ([clean-slate.md](../../../vexelray-runtime/docs/plans/clean-slate.md) §4.1) starts. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
@@ -186,8 +186,8 @@ Its daemons share one `Shard`, and its snapshots are the shard's own. Both arriv
 | `knowledge-storage` | The flusher's and compactor's queueing paths wake (through the `Wakeup` `Shard` hands down) |
 | `knowledge-shard` | `ShardEngine` over an open `Shard`, without a driver |
 | `knowledge-index` | `IndexPlugin`s reach `Shard` as a list instead of being named in its code |
-| **`knowledge-shard-runtime`** (new) | The step daemons, `ShardStarter`, `Wake`, `ShardStatus`, the shard-replica entry, settings |
-| **`knowledge-server`** (new) | The server entry, its `@Spawn`, `Supervisor`; the native binary |
+| **`knowledge-shard-runtime`** (new) | The step daemons, `ShardStarter`, `Wake`, `ShardStatus`, settings |
+| **`knowledge-server`** (new) | The server entry, its `@Spawn`, `Supervisor`; the shard-replica entry (R-3, G4); the native binary |
 | `knowledge-acceptance` | The workloads as daemons; the acceptance server; no `knowledge-testkit` in main code |
 | `knowledge-architecture` | The guards of §9 |
 
@@ -234,6 +234,37 @@ Each step ends with `mvn verify` green and a commit on `develop`. Slice R starts
 | **W4** | The server runtime; `ShardStatus`; the placement setting | Status reaches the server both ways round; a failed recovery is a failed start |
 | **W5** | The acceptance binary on daemons, native; the kill test through a restart | §1, items 5 and 6 |
 | **W6** | architecture.md and the runtime's plan say what was built, with the measured frame and latency | The docs say what was built |
+
+**Since this plan was written, slice 4 added a fifth step:** the vector step (`VectorIndexes`, slice 4 plan §7.6),
+which keeps the HNSW indexes current and checkpoints them. Wherever this plan says four steps or four daemons, read
+five: W1 gives the vector step's queueing path a wake too (a commit's vector changes fed to the pending lists), and
+W2 gives it a daemon. Like the compactor, its work can run long (a whole build or rebuild in one call, slice 4 plan
+§13), so it sets `busy` (G1).
+
+As built in W0 (2026-12-04):
+
+- **The stack installed locally:** atchung (`eab9c31`) and the runtime (`3e4eb3d`), each with `mvn install` on
+  `develop`. The root pom names them by property (`vexelray.runtime.version`, `atchung.version`,
+  `intrabuf.version`) and manages the runtime's `-api`, `-core`, `-host`, `-link` and `-testing`.
+- **`vexelray-build-maven-plugin`** 0.2.1-SNAPSHOT runs `identify` and `isolate` on every module from the root
+  pom. `isolate` finds nothing to move: the engine has no platform-specific line.
+- **`knowledge-shard-runtime`** holds `ShardStarter`, an empty `@Configuration`, in package
+  `dev.vexelray.knowledge.runtime` (the module's last name part, as for every module).
+- **`knowledge-server`** holds `ShardReplica`, `@VexelRuntime(name = "shard", starters = ShardStarter.class)`.
+  This plan's §7 put the shard-replica entry in `knowledge-shard-runtime`, but §2 and G4 say that module has no entry,
+  and R-3 makes server and shard replica one binary, so the entry is here. The runtime's processor writes
+  `ShardReplicaWiring`. `ShardReplicaTest` runs it with `--version`: the first line is `knowledge-server` at its
+  stamped source, and the stack lists `knowledge-shard` at its own, `knowledge-shard-runtime` and the runtime's core.
+- **Guards** (`GuardsTest`, §9):
+  - Rule 1: guard 4 now lets `knowledge-shard-runtime`, `knowledge-server` and `knowledge-acceptance` name
+    `dev.vexelray.runtime`. Every module is still refused the GUI and the framework.
+  - Rule 2: no module names `sibarum.elektroq`.
+  - Rule 3: no main code outside `knowledge-testkit` names it, with `knowledge-acceptance` excepted by name
+    (`TESTKIT_UNTIL_W5`) until W5 takes it off `LocalDriver`.
+  - Rule 4 holds by guard 3, which now scans the two new modules. Generated wirings are scanned like every class:
+    `ShardReplicaWiring` constructs no thread and reflects on nothing.
+  - Each is shown red on a planted string or reference and quiet on look-alikes (`dev.vexelray.runtimes`,
+    `sibarum.elektroquant`), and the runtime is shown allowed in exactly the three modules.
 
 ---
 

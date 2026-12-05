@@ -49,6 +49,12 @@
         <module>knowledge-shard</module>
         <!-- LocalDriver, FaultyFileIO, ManualClock, history checkers. The one module allowed to own threads. -->
         <module>knowledge-testkit</module>
+        <!-- The daemons that host the shard's steps, its starter, settings and status. A library of parts with no
+             entry of its own; with knowledge-server and knowledge-acceptance, the only modules that know the runtime
+             (slice R plan §3). -->
+        <module>knowledge-shard-runtime</module>
+        <!-- The one binary (slice R, R-3): the server runtime and the shard-replica runtime, picked at launch. -->
+        <module>knowledge-server</module>
         <!-- The workload binary; -Pnative builds it with empty reachability config and runs it. -->
         <module>knowledge-acceptance</module>
         <!-- Guards by constant pool. Test scope only. -->
@@ -76,6 +82,10 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <junit.version>5.11.4</junit.version>
         <native.maven.plugin.version>0.10.3</native.maven.plugin.version>
+        <!-- The stack the daemon and deployable modules build on (slice R). Installed locally, as CLAUDE.md says. -->
+        <vexelray.runtime.version>0.1.0-SNAPSHOT</vexelray.runtime.version>
+        <atchung.version>1.5-SNAPSHOT</atchung.version>
+        <intrabuf.version>0.1.4-SNAPSHOT</intrabuf.version>
     </properties>
 
     <dependencyManagement>
@@ -147,8 +157,53 @@
             </dependency>
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-shard-runtime</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-server</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-acceptance</artifactId>
                 <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.runtime</groupId>
+                <artifactId>vexelray-runtime-api</artifactId>
+                <version>${vexelray.runtime.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.runtime</groupId>
+                <artifactId>vexelray-runtime-core</artifactId>
+                <version>${vexelray.runtime.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.runtime</groupId>
+                <artifactId>vexelray-runtime-host</artifactId>
+                <version>${vexelray.runtime.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.runtime</groupId>
+                <artifactId>vexelray-runtime-link</artifactId>
+                <version>${vexelray.runtime.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.runtime</groupId>
+                <artifactId>vexelray-runtime-testing</artifactId>
+                <version>${vexelray.runtime.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>sibarum.atchung</groupId>
+                <artifactId>atchung-core</artifactId>
+                <version>${atchung.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>sibarum.intrabuf</groupId>
+                <artifactId>intrabuf-runtime</artifactId>
+                <version>${intrabuf.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.junit</groupId>
@@ -196,5 +251,23 @@
                 </plugin>
             </plugins>
         </pluginManagement>
+        <plugins>
+            <!-- As every sibling (the runtime's Q6, adopted at slice R's W0): stamps each module with the exact source
+                 of its binaries, so a runtime built on them can say what it was built from; and keeps platform-specific lines
+                 out of shared code. See vexelray-build/README.md. -->
+            <plugin>
+                <groupId>dev.vexelray.build</groupId>
+                <artifactId>vexelray-build-maven-plugin</artifactId>
+                <version>0.2.1-SNAPSHOT</version>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>identify</goal>
+                            <goal>isolate</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
     </build>
 </project>

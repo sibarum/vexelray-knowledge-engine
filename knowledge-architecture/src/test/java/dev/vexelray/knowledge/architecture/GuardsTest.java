@@ -8,6 +8,8 @@ import dev.vexelray.knowledge.exec.Executor;
 import dev.vexelray.knowledge.index.BTreeIndex;
 import dev.vexelray.knowledge.processor.EntityProcessor;
 import dev.vexelray.knowledge.query.Planner;
+import dev.vexelray.knowledge.runtime.ShardStarter;
+import dev.vexelray.knowledge.server.ShardReplica;
 import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.testkit.LocalDriver;
@@ -38,9 +40,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li>no reflection or runtime discovery: {@code java.lang.reflect} (which holds {@code Proxy}),
  *       {@code Class.forName}, {@code ServiceLoader};</li>
  *   <li>no module but {@code knowledge-testkit} constructs a thread, an executor, a fork-join pool or a timer;</li>
- *   <li>nothing names {@code dev.vexelray.runtime}, {@code dev.vexelray.gui} or {@code dev.vexelray.framework}, not
- *       even as a string, until the runtime is adopted (then this becomes "only daemon and deployable modules").</li>
+ *   <li>nothing names {@code dev.vexelray.gui} or {@code dev.vexelray.framework}, not even as a string; and, since
+ *       slice R (its rule 1), only the daemon and deployable modules name {@code dev.vexelray.runtime}.</li>
  * </ol>
+ *
+ * And slice R's (plan §9): rule 1 is guard 4 above; rule 2, no module names elektro-Q ({@code sibarum.elektroq}),
+ * whose links are the runtime's; rule 3, no main code outside {@code knowledge-testkit} names it, the acceptance
+ * binary excepted until W5; rule 4, guard 3 above, which now covers the daemon modules too: their threads are the
+ * runtime's, never constructed.
  *
  * And slice 2's (plan §9): guard 5, {@code knowledge-api} JDK-only with the IR in it, is guard 1 over the API's
  * classes; guard 6, the code {@code knowledge-processor} generates references nothing but {@code knowledge-api}, the
@@ -93,6 +100,12 @@ final class GuardsTest {
             new Module("knowledge-testkit", LocalDriver.class,
                     Set.of("testkit", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time",
                             "api")),
+            new Module("knowledge-shard-runtime", ShardStarter.class,
+                    Set.of("runtime", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding",
+                            "time", "api")),
+            new Module("knowledge-server", ShardReplica.class,
+                    Set.of("server", "runtime", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
+                            "encoding", "time", "api")),
             new Module("knowledge-acceptance", Workload.class,
                     Set.of("acceptance", "testkit", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding",
                             "time",
@@ -154,18 +167,67 @@ final class GuardsTest {
         return found;
     }
 
-    /** Names of the rest of the stack, which the engine does not depend on yet. */
-    static final List<String> NOT_YET = List.of("dev/vexelray/runtime", "dev/vexelray/gui", "dev/vexelray/framework");
+    /** The runtime, which only the daemon and deployable modules may name (slice R plan §9, rule 1). */
+    static final String RUNTIME = "dev/vexelray/runtime";
 
-    /** Guard 4: the rest of the stack, named anywhere, including as a string with dots. */
-    static List<String> stack(ConstantPool pool) {
+    /** Names of the rest of the stack, which no engine module names. */
+    static final List<String> NEVER = List.of("dev/vexelray/gui", "dev/vexelray/framework");
+
+    /** The modules that know the runtime: its daemons, and the deployables built on them (slice R plan §3). */
+    static final Set<String> KNOW_THE_RUNTIME = Set.of("knowledge-shard-runtime", "knowledge-server",
+            "knowledge-acceptance");
+
+    /** Whether a constant-pool entry names {@code pkg}: a whole package, with slashes or dots, not a prefix of one. */
+    static boolean names(String entry, String pkg) {
+        String slashed = entry.replace('.', '/');
+        return slashed.contains(pkg + "/") || slashed.endsWith(pkg);
+    }
+
+    /**
+     * Guard 4, now slice R's rule 1: the GUI and the framework, named anywhere, including as a string with dots; and
+     * the runtime, named outside the modules that know it.
+     */
+    static List<String> stack(Module module, ConstantPool pool) {
         List<String> found = new ArrayList<>();
         for (String entry : pool.utf8()) {
-            String slashed = entry.replace('.', '/');
-            for (String f : NOT_YET) {
-                if (slashed.contains(f + "/") || slashed.endsWith(f)) {     // a whole package, not a prefix of one
+            for (String f : NEVER) {
+                if (names(entry, f)) {
                     found.add(entry);
                 }
+            }
+            if (!KNOW_THE_RUNTIME.contains(module.name()) && names(entry, RUNTIME)) {
+                found.add(entry);
+            }
+        }
+        return found;
+    }
+
+    /** Slice R's rule 2: elektro-Q, named anywhere. Links are the runtime's, in its {@code -link} module. */
+    static List<String> wire(ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        for (String entry : pool.utf8()) {
+            if (names(entry, "sibarum/elektroq")) {
+                found.add(entry);
+            }
+        }
+        return found;
+    }
+
+    /**
+     * Main code allowed to name {@code knowledge-testkit} for now: the acceptance binary runs on its
+     * {@code LocalDriver} until slice R's W5 puts it on daemons, which empties this.
+     */
+    static final Set<String> TESTKIT_UNTIL_W5 = Set.of("knowledge-acceptance");
+
+    /** Slice R's rule 3: main code outside {@code knowledge-testkit} naming it. */
+    static List<String> testkit(Module module, ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        if (module.name().equals("knowledge-testkit") || TESTKIT_UNTIL_W5.contains(module.name())) {
+            return found;
+        }
+        for (String c : pool.classes()) {
+            if (c.startsWith(ENGINE + "testkit/")) {
+                found.add(c);
             }
         }
         return found;
@@ -270,8 +332,20 @@ final class GuardsTest {
     }
 
     @Test
-    void nothingNamesTheRuntimeTheGuiOrTheFramework() {
-        List<String> v = scan(MODULES, m -> GuardsTest::stack);
+    void onlyTheDaemonAndDeployableModulesNameTheRuntimeAndNoneTheGuiOrTheFramework() {
+        List<String> v = scan(MODULES, m -> pool -> stack(m, pool));
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
+    void noModuleNamesElektroQ() {
+        List<String> v = scan(MODULES, m -> GuardsTest::wire);
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
+    void noMainCodeOutsideTheTestkitNamesIt() {
+        List<String> v = scan(MODULES, m -> pool -> testkit(m, pool));
         assertTrue(v.isEmpty(), String.join("\n", v));
     }
 
@@ -335,6 +409,11 @@ final class GuardsTest {
     @SuppressWarnings("unused")
     static final class Planted {
         static final String RUNTIME = "dev.vexelray.runtime.api.Daemon";
+        static final String WIRE = "sibarum.elektroq.Netcode";
+
+        static Object testkit() {
+            return LocalDriver.class;
+        }
 
         static Object upward() {
             return ShardEngine.class;
@@ -381,6 +460,7 @@ final class GuardsTest {
     @SuppressWarnings("unused")
     static final class LookAlikes {
         static final String NEAR = "dev.vexelray.runtimes";
+        static final String NEAR_WIRE = "sibarum.elektroquant";
 
         static Object charset() {
             return Charset.forName("UTF-8");
@@ -530,9 +610,42 @@ final class GuardsTest {
         assertEquals(List.of(), threads(ConstantPool.of(LookAlikes.class)), "currentThread constructs nothing");
     }
 
+    static Module module(String name) {
+        return MODULES.stream().filter(m -> m.name().equals(name)).findFirst().orElseThrow();
+    }
+
     @Test
-    void guard4SeesTheRuntimeNamedAsAString() {
-        assertEquals(List.of("dev.vexelray.runtime.api.Daemon"), stack(ConstantPool.of(Planted.class)));
-        assertEquals(List.of(), stack(ConstantPool.of(LookAlikes.class)));
+    void rule1SeesTheRuntimeNamedAsAStringOutsideTheModulesThatKnowIt() {
+        assertEquals(List.of("dev.vexelray.runtime.api.Daemon"),
+                stack(module("knowledge-shard"), ConstantPool.of(Planted.class)), "a library");
+        for (String knows : KNOW_THE_RUNTIME) {
+            assertEquals(List.of(), stack(module(knows), ConstantPool.of(Planted.class)), knows + " may");
+        }
+        assertEquals(List.of(), stack(module("knowledge-shard"), ConstantPool.of(LookAlikes.class)));
+    }
+
+    /** The GUI named in a daemon module, planted: no module may. Never run. */
+    @SuppressWarnings("unused")
+    static final class PlantedGui {
+        static final String GUI = "dev.vexelray.gui.Window";
+    }
+
+    @Test
+    void guard4SeesTheGuiEvenWhereTheRuntimeIsAllowed() {
+        assertEquals(List.of("dev.vexelray.gui.Window"),
+                stack(module("knowledge-shard-runtime"), ConstantPool.of(PlantedGui.class)));
+    }
+
+    @Test
+    void rule2SeesElektroQNamedAsAString() {
+        assertEquals(List.of("sibarum.elektroq.Netcode"), wire(ConstantPool.of(Planted.class)));
+        assertEquals(List.of(), wire(ConstantPool.of(LookAlikes.class)));
+    }
+
+    @Test
+    void rule3SeesTheTestkitInMainCodeOutsideIt() {
+        assertEquals(List.of("dev/vexelray/knowledge/testkit/LocalDriver"),
+                testkit(module("knowledge-server"), ConstantPool.of(Planted.class)));
+        assertEquals(List.of(), testkit(module("knowledge-testkit"), ConstantPool.of(Planted.class)), "its own");
     }
 }

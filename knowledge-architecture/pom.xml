@@ -77,6 +77,16 @@
             <artifactId>knowledge-acceptance</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-shard-runtime</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-server</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
