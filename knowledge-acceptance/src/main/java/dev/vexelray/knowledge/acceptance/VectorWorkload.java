@@ -22,13 +22,10 @@ import dev.vexelray.knowledge.api.vector.EmbeddingState;
 import dev.vexelray.knowledge.api.vector.ScoreMode;
 import dev.vexelray.knowledge.api.vector.Vec;
 import dev.vexelray.knowledge.expr.IrText;
-import dev.vexelray.knowledge.shard.ShardEngine;
-import dev.vexelray.knowledge.testkit.LocalDriver;
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.vector.Scoring;
 
-import java.io.IOException;
 import java.math.BigDecimal;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -98,7 +95,7 @@ final class VectorWorkload {
     }
 
     /** Products 0 to 99 with both versions; three customers, each having bought ten of them. */
-    static void populate(ShardEngine e) {
+    static void populate(Engine e) {
         check(e.register(ModelSchema.INSTANCE));
         commit(e, t -> {
             for (int i = 0; i < PRODUCTS; i++) {
@@ -124,7 +121,7 @@ final class VectorWorkload {
      * Re-embeds products 0 to 19 in both versions, deletes 90 to 99, inserts 100 to 109; then makes {@code product@v2}
      * active and the default, demoting {@code product@v1}.
      */
-    static void change(ShardEngine e) {
+    static void change(Engine e) {
         commit(e, t -> {
             for (int i = 0; i < 20; i++) {
                 Ref<Product> p = bySku(t, "v-" + i);
@@ -183,7 +180,7 @@ final class VectorWorkload {
     }
 
     /** Waits until a search by the default's index is answered by it, not by the fallback, after an open. */
-    static void awaitIndexes(ShardEngine e, String key) {
+    static void awaitIndexes(Engine e, String key) {
         long deadline = System.nanoTime() + 60_000_000_000L;
         String ir = "(nearest (scan product p) p " + key + " dot " + text(key.equals("product@v1") ? v1(0) : v2(0))
                 + " 3 s)";
@@ -207,7 +204,7 @@ final class VectorWorkload {
     }
 
     /** Every check, with {@code product@v1} the default or, once {@code changed}, {@code product@v2}. */
-    static void verify(ShardEngine e, boolean changed) {
+    static void verify(Engine e, boolean changed) {
         check(e.register(ModelSchema.INSTANCE));
         String def = changed ? "product@v2" : "product@v1";
         String other = changed ? "product@v1" : "product@v2";
@@ -264,20 +261,25 @@ final class VectorWorkload {
         }
     }
 
-    /** The whole vector run: populate, verify, restart, verify, change, verify, restart, verify. */
-    static void run(Path dir) throws IOException {
-        try (ShardEngine e = ShardEngine.open(dir, Workload.SETTINGS, new LocalDriver())) {
-            populate(e);
-            verify(e, false);
+    /**
+     * One phase of the vector run, each on a shard restarted since the last: 1 populates and verifies; 2 verifies,
+     * changes and verifies; 3 verifies.
+     */
+    static String phase(Engine e, int phase) {
+        switch (phase) {
+            case 1 -> {
+                populate(e);
+                verify(e, false);
+            }
+            case 2 -> {
+                verify(e, false);
+                change(e);
+                verify(e, true);
+            }
+            case 3 -> verify(e, true);
+            default -> throw new IllegalArgumentException("the vector run has no phase " + phase);
         }
-        try (ShardEngine e = ShardEngine.open(dir, Workload.SETTINGS, new LocalDriver())) {
-            verify(e, false);
-            change(e);
-            verify(e, true);
-        }
-        try (ShardEngine e = ShardEngine.open(dir, Workload.SETTINGS, new LocalDriver())) {
-            verify(e, true);
-        }
+        return "vectors";
     }
 
     // ---- the kill test's vectors ----
@@ -290,7 +292,7 @@ final class VectorWorkload {
     }
 
     /** What a killed writer left: one product per whole batch, each found first by its own vector, in the graph. */
-    static void verifyKilled(ShardEngine e, long batches) {
+    static void verifyKilled(Engine e, long batches) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             List<Product> written = t.query(Query.from(Product_.TYPE).where(Product_.sku.startsWith("w-"))).list();
             expect(batches, (long) written.size(), "the writer's products");

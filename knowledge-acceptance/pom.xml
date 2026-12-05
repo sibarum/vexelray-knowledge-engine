@@ -13,23 +13,18 @@
     <artifactId>knowledge-acceptance</artifactId>
 
     <description>
-        The workload binary (slice 1 plan §8.4), run as a JVM program by the tests and, with -Pnative, built as a
-        native binary with empty reachability config and run the same way. In S0 it is a smoke run of the JDK
-        pieces the engine leans on.
+        The acceptance workload (slice 1 plan §8.4, grown with each slice) and the shard-replica runtime it runs in, as a
+        daemon on the shard's engine (slice R plan §6.5). knowledge-workload spawns that runtime and is the binary.
     </description>
-
-    <properties>
-        <native.image>knowledge-workload</native.image>
-    </properties>
 
     <dependencies>
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>
-            <artifactId>knowledge-shard</artifactId>
+            <artifactId>knowledge-shard-runtime</artifactId>
         </dependency>
         <dependency>
-            <groupId>dev.vexelray.knowledge</groupId>
-            <artifactId>knowledge-testkit</artifactId>
+            <groupId>sibarum.intrabuf</groupId>
+            <artifactId>intrabuf-runtime</artifactId>
         </dependency>
         <!-- Compiles the workload's entities (slice 2 §7.2): provided, so never on the runtime class path, nor in the
              native image. -->
@@ -46,77 +41,27 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
                 <configuration>
-                    <!-- JDK 23+ runs processors found on the class path only when asked. -->
-                    <proc>full</proc>
-                </configuration>
-            </plugin>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-surefire-plugin</artifactId>
-                <configuration>
-                    <excludes>
-                        <exclude>**/*NativeTest.java</exclude>
-                    </excludes>
+                    <!-- The engine's processor writes the entities' codecs; the runtime's, the shard runtime's wiring;
+                         intrabuf's, the workload's messages' codecs. Compile time only. -->
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>dev.vexelray.knowledge</groupId>
+                            <artifactId>knowledge-processor</artifactId>
+                            <version>${project.version}</version>
+                        </path>
+                        <path>
+                            <groupId>dev.vexelray.runtime</groupId>
+                            <artifactId>vexelray-runtime-processor</artifactId>
+                            <version>${vexelray.runtime.version}</version>
+                        </path>
+                        <path>
+                            <groupId>sibarum.intrabuf</groupId>
+                            <artifactId>intrabuf-processor</artifactId>
+                            <version>${intrabuf.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
                 </configuration>
             </plugin>
         </plugins>
     </build>
-
-    <profiles>
-        <!-- mvn -Pnative verify: the binary, built with empty reachability config, then run by WorkloadNativeTest. -->
-        <profile>
-            <id>native</id>
-            <build>
-                <plugins>
-                    <plugin>
-                        <groupId>org.graalvm.buildtools</groupId>
-                        <artifactId>native-maven-plugin</artifactId>
-                        <version>${native.maven.plugin.version}</version>
-                        <extensions>true</extensions>
-                        <executions>
-                            <execution>
-                                <id>build-native</id>
-                                <phase>package</phase>
-                                <goals>
-                                    <goal>compile-no-fork</goal>
-                                </goals>
-                            </execution>
-                        </executions>
-                        <configuration>
-                            <imageName>${native.image}</imageName>
-                            <mainClass>dev.vexelray.knowledge.acceptance.Workload</mainClass>
-                            <fallback>false</fallback>
-                            <!-- Empty reachability config: no metadata repository, no agent, nothing under
-                                 META-INF/native-image. -->
-                            <metadataRepository>
-                                <enabled>false</enabled>
-                            </metadataRepository>
-                        </configuration>
-                    </plugin>
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-surefire-plugin</artifactId>
-                        <executions>
-                            <execution>
-                                <id>native-test</id>
-                                <phase>integration-test</phase>
-                                <goals>
-                                    <goal>test</goal>
-                                </goals>
-                                <configuration>
-                                    <excludes combine.self="override"/>
-                                    <includes>
-                                        <include>**/*NativeTest.java</include>
-                                    </includes>
-                                    <systemPropertyVariables>
-                                        <native.binary>${project.build.directory}/${native.image}</native.binary>
-                                    </systemPropertyVariables>
-                                </configuration>
-                            </execution>
-                        </executions>
-                    </plugin>
-                </plugins>
-            </build>
-        </profile>
-    </profiles>
 </project>

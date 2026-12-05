@@ -50,8 +50,8 @@
         <!-- LocalDriver, FaultyFileIO, ManualClock, history checkers. The one module allowed to own threads. -->
         <module>knowledge-testkit</module>
         <!-- The daemons that host the shard's steps, its starter, settings and status. A library of parts with no
-             entry of its own; with knowledge-shard-replica, knowledge-server and knowledge-acceptance, the only
-             modules that know the runtime (slice R plan §3). -->
+             entry of its own; with knowledge-shard-replica, knowledge-server, knowledge-acceptance and
+             knowledge-workload, the only modules that know the runtime (slice R plan §3). -->
         <module>knowledge-shard-runtime</module>
         <!-- The shard-replica runtime's entry, in a module of its own: the runtime compiles one entry per
              compilation, a child's before its parent's. -->
@@ -59,8 +59,11 @@
         <!-- The one binary (slice R, R-3): the server runtime, which spawns the shard-replica runtime; the runtime
              flag picks which runs. -->
         <module>knowledge-server</module>
-        <!-- The workload binary; -Pnative builds it with empty reachability config and runs it. -->
+        <!-- The workload's daemons and its shard runtime's entry, which lists ShardStarter and the workload. -->
         <module>knowledge-acceptance</module>
+        <!-- The acceptance binary: a server that spawns the workload's shard runtime. In a module of its own, as the
+             runtime compiles one entry per compilation (G7); -Pnative builds it with empty reachability config. -->
+        <module>knowledge-workload</module>
         <!-- Guards by constant pool. Test scope only. -->
         <module>knowledge-architecture</module>
     </modules>
@@ -177,6 +180,11 @@
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-acceptance</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-workload</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

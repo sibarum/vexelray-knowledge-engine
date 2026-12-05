@@ -17,6 +17,7 @@ import dev.vexelray.knowledge.testkit.LocalDriver;
 import dev.vexelray.knowledge.time.Hlc;
 import dev.vexelray.knowledge.txn.Sequencer;
 import dev.vexelray.knowledge.vector.Kernels;
+import dev.vexelray.knowledge.workload.WorkloadServer;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.Charset;
@@ -47,7 +48,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * And slice R's (plan §9): rule 1 is guard 4 above; rule 2, no module names elektro-Q ({@code sibarum.elektroq}),
  * whose links are the runtime's; rule 3, no main code outside {@code knowledge-testkit} names it, the acceptance
- * binary excepted until W5; rule 4, guard 3 above, which now covers the daemon modules too: their threads are the
+ * binary included since W5; rule 4, guard 3 above, which now covers the daemon modules too: their threads are the
  * runtime's, never constructed.
  *
  * And slice 2's (plan §9): guard 5, {@code knowledge-api} JDK-only with the IR in it, is guard 1 over the API's
@@ -111,9 +112,11 @@ final class GuardsTest {
                     Set.of("server", "replica", "runtime", "shard", "exec", "query", "txn", "vector", "index", "expr",
                             "storage", "encoding", "time", "api")),
             new Module("knowledge-acceptance", Workload.class,
-                    Set.of("acceptance", "testkit", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding",
-                            "time",
-                            "api")));
+                    Set.of("acceptance", "runtime", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
+                            "encoding", "time", "api")),
+            new Module("knowledge-workload", WorkloadServer.class,
+                    Set.of("workload", "acceptance", "server", "replica", "runtime", "shard", "exec", "query", "txn",
+                            "vector", "index", "expr", "storage", "encoding", "time", "api")));
 
     static final String ENGINE = "dev/vexelray/knowledge/";
 
@@ -179,7 +182,7 @@ final class GuardsTest {
 
     /** The modules that know the runtime: its daemons, and the deployables built on them (slice R plan §3). */
     static final Set<String> KNOW_THE_RUNTIME = Set.of("knowledge-shard-runtime", "knowledge-shard-replica",
-            "knowledge-server", "knowledge-acceptance");
+            "knowledge-server", "knowledge-acceptance", "knowledge-workload");
 
     /** Whether a constant-pool entry names {@code pkg}: a whole package, with slashes or dots, not a prefix of one. */
     static boolean names(String entry, String pkg) {
@@ -217,16 +220,10 @@ final class GuardsTest {
         return found;
     }
 
-    /**
-     * Main code allowed to name {@code knowledge-testkit} for now: the acceptance binary runs on its
-     * {@code LocalDriver} until slice R's W5 puts it on daemons, which empties this.
-     */
-    static final Set<String> TESTKIT_UNTIL_W5 = Set.of("knowledge-acceptance");
-
     /** Slice R's rule 3: main code outside {@code knowledge-testkit} naming it. */
     static List<String> testkit(Module module, ConstantPool pool) {
         List<String> found = new ArrayList<>();
-        if (module.name().equals("knowledge-testkit") || TESTKIT_UNTIL_W5.contains(module.name())) {
+        if (module.name().equals("knowledge-testkit")) {
             return found;
         }
         for (String c : pool.classes()) {

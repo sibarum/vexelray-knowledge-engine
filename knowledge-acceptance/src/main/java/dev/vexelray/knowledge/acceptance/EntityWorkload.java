@@ -25,7 +25,7 @@ import dev.vexelray.knowledge.acceptance.model.Rep_;
 import dev.vexelray.knowledge.acceptance.model.Vip;
 import dev.vexelray.knowledge.acceptance.model.Vip_;
 import dev.vexelray.knowledge.expr.IrText;
-import dev.vexelray.knowledge.shard.ShardEngine;
+import dev.vexelray.knowledge.api.Engine;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -49,7 +49,7 @@ final class EntityWorkload {
     private EntityWorkload() {
     }
 
-    static void commit(ShardEngine e, Consumer<Txn> body) {
+    static void commit(Engine e, Consumer<Txn> body) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             body.accept(t);
             check(t.commit(CommitOptions.none()));
@@ -78,7 +78,7 @@ final class EntityWorkload {
     }
 
     /** Writes the data: every region, rep, product, customer, order and line, and a VIP customer per region. */
-    static void populate(ShardEngine e) {
+    static void populate(Engine e) {
         check(e.register(ModelSchema.INSTANCE));
         List<Ref<Product>> products = new ArrayList<>();
         commit(e, t -> {
@@ -114,7 +114,7 @@ final class EntityWorkload {
     }
 
     /** Checks the data with queries: counts, a join along each reference, the aggregates, an extension, a subtree. */
-    static void verify(ShardEngine e, int regions) {
+    static void verify(Engine e, int regions) {
         check(e.register(ModelSchema.INSTANCE));
         int lines = regions * CUSTOMERS * ORDERS * LINES;
         try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -164,7 +164,7 @@ final class EntityWorkload {
      * Deletes under each rule: a rep (SET_NULL clears the customers' references), a product (RESTRICT: refused while
      * lines refer to it), a region (CASCADE: its customers, their VIP extensions, orders and lines go too).
      */
-    static void deletes(ShardEngine e) {
+    static void deletes(Engine e) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             Rep rep = t.query(Query.from(Rep_.TYPE)).list().getFirst();
             t.delete(rep.id());
@@ -184,26 +184,31 @@ final class EntityWorkload {
                 .getFirst().id()));
     }
 
-    /** The whole entity run: populate, verify, restart, verify, delete, restart, verify. */
-    static void run(java.nio.file.Path dir) throws java.io.IOException {
-        try (ShardEngine e = ShardEngine.open(dir, Workload.SETTINGS, new dev.vexelray.knowledge.testkit.LocalDriver())) {
-            populate(e);
-            verify(e, REGIONS);
+    /**
+     * One phase of the entity run, each on a shard restarted since the last: 1 populates and verifies; 2 verifies,
+     * deletes and verifies; 3 verifies.
+     */
+    static String phase(Engine e, int phase) {
+        switch (phase) {
+            case 1 -> {
+                populate(e);
+                verify(e, REGIONS);
+            }
+            case 2 -> {
+                verify(e, REGIONS);
+                deletes(e);
+                verify(e, REGIONS - 1);
+            }
+            case 3 -> verify(e, REGIONS - 1);
+            default -> throw new IllegalArgumentException("the entity run has no phase " + phase);
         }
-        try (ShardEngine e = ShardEngine.open(dir, Workload.SETTINGS, new dev.vexelray.knowledge.testkit.LocalDriver())) {
-            verify(e, REGIONS);
-            deletes(e);
-            verify(e, REGIONS - 1);
-        }
-        try (ShardEngine e = ShardEngine.open(dir, Workload.SETTINGS, new dev.vexelray.knowledge.testkit.LocalDriver())) {
-            verify(e, REGIONS - 1);
-        }
+        return "entities";
     }
 
     // ---- the kill test's entities ----
 
     /** The customer and product a killed writer's orders belong to, made once. */
-    static Ref<Customer>[] ensure(ShardEngine e, Ref<Product>[] product) {
+    static Ref<Customer>[] ensure(Engine e, Ref<Product>[] product) {
         check(e.register(ModelSchema.INSTANCE));
         @SuppressWarnings("unchecked") Ref<Customer>[] customer = new Ref[1];
         try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -236,7 +241,7 @@ final class EntityWorkload {
     }
 
     /** What a killed writer left: one order per whole batch, each with all its lines, every reference resolving. */
-    static void verifyKilled(ShardEngine e, long batches, int lines) {
+    static void verifyKilled(Engine e, long batches, int lines) {
         if (batches == 0) {
             return;
         }

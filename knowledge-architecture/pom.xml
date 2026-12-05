@@ -79,6 +79,11 @@
         </dependency>
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-workload</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-shard-runtime</artifactId>
             <scope>test</scope>
         </dependency>

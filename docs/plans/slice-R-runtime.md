@@ -1,6 +1,6 @@
 # Slice R: the shard on `vexelray-runtime`
 
-Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04, W2 to W4 2026-12-05. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
+Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04, W2 to W5 2026-12-05. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
 the shard hosted by `vexelray-runtime` daemons. It is also where the runtime's own milestone R6
 ([clean-slate.md](../../../vexelray-runtime/docs/plans/clean-slate.md) §4.1) starts. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
@@ -191,7 +191,8 @@ Its daemons share one `Shard`, and its snapshots are the shard's own. Both arriv
 | `knowledge-index` | `IndexPlugin`s reach `Shard` as a list instead of being named in its code |
 | **`knowledge-shard-runtime`** (new) | The step daemons, `ShardStarter`, `Wake`, `ShardStatus`, settings |
 | **`knowledge-server`** (new) | The server entry, its `@Spawn`, `Supervisor`; the shard-replica entry (R-3, G4); the native binary |
-| `knowledge-acceptance` | The workloads as daemons; the acceptance server; no `knowledge-testkit` in main code |
+| `knowledge-acceptance` | The workloads as daemons and their runtime's entry; no `knowledge-testkit` in main code |
+| **`knowledge-workload`** (new, W5) | The acceptance server, which spawns the workload's runtime; the native binary |
 | `knowledge-architecture` | The guards of §9 |
 
 ---
@@ -205,14 +206,14 @@ Its daemons share one `Shard`, and its snapshots are the shard's own. Both arriv
 - **Latency:** a lone commit and a commit storm, on each host, with the numbers recorded in this plan at W2 (§1, item 4).
 - **Spawn:** the server with the shard in-JVM and as a child; the shard's status reaches the server; a recovery that
   fails is a failed start, seen by the parent.
-- **Native:** §1, items 5 and 6, in `knowledge-acceptance` with `-Pnative`.
+- **Native:** §1, items 5 and 6, in `knowledge-workload` (W5) with `-Pnative`.
 
 ---
 
 ## 9. Architecture guards (`knowledge-architecture`)
 
 1. **Slice 1's rule 4 changes, as slice 1 §9 said it would.** Only `knowledge-shard-runtime`, `knowledge-shard-replica` (W4),
-   `knowledge-acceptance` reference `dev.vexelray.runtime`.
+   `knowledge-server`, `knowledge-acceptance` and `knowledge-workload` (W5) reference `dev.vexelray.runtime`.
 2. **No engine module references `sibarum.elektroq`.** The links belong to the runtime.
 3. **No main code outside `knowledge-testkit` references `knowledge-testkit`.** This catches the acceptance binary's
    `LocalDriver` today.
@@ -441,6 +442,36 @@ As built in W4 (2026-12-05):
   runs). Its writers now go on past their 250 transactions, up to 2,500, until every outcome has been seen more than
   ten times; then 6 runs in 6 on daemons, and on `LocalDriver`. The integrity checks themselves never failed.
 - **Not yet:** a child killed and restarted (W5, §1 item 6).
+
+As built in W5 (2026-12-05):
+
+- **The workloads on daemons** (`knowledge-acceptance`). The entity, graph and vector workloads and the kill test's
+  writer take an `Engine` instead of opening a `ShardEngine` on `LocalDriver`; `knowledge-testkit` is gone from main
+  code, and §9's rule 3 no longer excepts anything (`TESTKIT_UNTIL_W5` removed). `WorkloadDaemon` runs a part's phase
+  and sends a `WorkloadResult` state up. The kill test's writer re-sends itself a local `Go` after each batch and
+  prints `acked <n>`, so it never holds its frame. `WorkloadShard`, `@VexelRuntime(name = "shard")`, lists
+  `ShardStarter` and `WorkloadStarter`, whose `@Provides ShardSettings` overrides `ShardStarter`'s `@Default`.
+- **The acceptance server in a module of its own, `knowledge-workload`** (G7 again: one runtime entry per
+  compilation). `WorkloadServer`, `@VexelRuntime(name = "acceptance")`, spawns `WorkloadShard` as `shard`: a child
+  process over UDS with three restarts, or in its JVM with `--spawn.shard.in=same`. It lists the server's
+  `ServerStarter`, so the `Supervisor` prints the shard's status and the link's state, and a `Conductor` that hears
+  the `WorkloadResult`, prints `ok <part> <phase> <found>` and stops the host with status 0, or prints the failure
+  and stops with status 1.
+- **Phases instead of in-process reopenings.** Each part's restarts are now runs of the binary. A part (`things`,
+  `entities`, `vectors`) runs in three phases, each a launch on the store the last one left. The slice 1 to 4
+  workloads' checks are unchanged.
+- **The kill test drives the runtime** (§1 item 6). `--workload.part=kill --workload.phase=write` runs the writer in
+  the child. The test reads `[shard] acked <n>` relayed by the server. It kills the child's process three times
+  mid-workload. Each time the server reports the link lost, restarts the shard, and hears its `OPEN` again, and the
+  acks resume above the last. Then the whole tree is killed, and `--workload.phase=verify` finds at least every
+  acknowledged row, in whole commits. A killed shard's last acks can arrive after the kill, since the child's output
+  and the server's own lines take different paths, so a round counts acks only after its `OPEN`.
+- **Found and fixed on the way:** `knowledge-processor`'s `EntityProcessor` claimed every annotation (`*` and
+  `return true`). In a module that also runs the runtime's and intrabuf's processors, they then saw nothing: no
+  wiring, no codecs. It now claims nothing.
+- **Shown by** `WorkloadTest` on the JVM program and `WorkloadNativeTest` on the binary from `mvn -Pnative verify`
+  (empty reachability config): every part's three phases with the shard in the server's process and as a child, and
+  the kill test with three restarts. The JVM kill test passed 4 runs out of 4.
 
 ---
 

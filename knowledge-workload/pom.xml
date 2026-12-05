@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>dev.vexelray.knowledge</groupId>
+        <artifactId>vexelray-knowledge-engine</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>knowledge-workload</artifactId>
+
+    <description>
+        The acceptance binary (slice R plan §6.5): an acceptance server that spawns knowledge-acceptance's workload
+        shard, in its JVM or as a child process from the same binary, and ends with the workload's result. Run as a JVM
+        program by the tests and, with -Pnative, built as a native binary with empty reachability config and run the
+        same way, the kill test included.
+    </description>
+
+    <properties>
+        <native.image>knowledge-workload</native.image>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-acceptance</artifactId>
+        </dependency>
+        <dependency>
+            <!-- The server's Supervisor, which prints the shard's status and the link's state. -->
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-server</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-host</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-link</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <!-- The runtime's processor writes the server's wiring beside its entry. Compile time only. -->
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>dev.vexelray.runtime</groupId>
+                            <artifactId>vexelray-runtime-processor</artifactId>
+                            <version>${vexelray.runtime.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <excludes>
+                        <exclude>**/*NativeTest.java</exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <!-- mvn -Pnative verify: the binary, built with empty reachability config, then run by WorkloadNativeTest. -->
+        <profile>
+            <id>native</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.graalvm.buildtools</groupId>
+                        <artifactId>native-maven-plugin</artifactId>
+                        <version>${native.maven.plugin.version}</version>
+                        <extensions>true</extensions>
+                        <executions>
+                            <execution>
+                                <id>build-native</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>compile-no-fork</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <imageName>${native.image}</imageName>
+                            <mainClass>dev.vexelray.knowledge.workload.WorkloadServer</mainClass>
+                            <fallback>false</fallback>
+                            <!-- Empty reachability config: no metadata repository, no agent, nothing under
+                                 META-INF/native-image. -->
+                            <metadataRepository>
+                                <enabled>false</enabled>
+                            </metadataRepository>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>native-test</id>
+                                <phase>integration-test</phase>
+                                <goals>
+                                    <goal>test</goal>
+                                </goals>
+                                <configuration>
+                                    <excludes combine.self="override"/>
+                                    <includes>
+                                        <include>**/*NativeTest.java</include>
+                                    </includes>
+                                    <systemPropertyVariables>
+                                        <native.binary>${project.build.directory}/${native.image}</native.binary>
+                                    </systemPropertyVariables>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>

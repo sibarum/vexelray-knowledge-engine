@@ -16,7 +16,7 @@ import dev.vexelray.knowledge.acceptance.model.Product_;
 import dev.vexelray.knowledge.acceptance.model.Referred;
 import dev.vexelray.knowledge.acceptance.model.Referred_;
 import dev.vexelray.knowledge.expr.IrText;
-import dev.vexelray.knowledge.shard.ShardEngine;
+import dev.vexelray.knowledge.api.Engine;
 
 import java.util.List;
 import java.util.Set;
@@ -54,7 +54,7 @@ final class GraphWorkload {
     }
 
     /** Writes the edges, after {@link EntityWorkload#populate}. */
-    static void populate(ShardEngine e) {
+    static void populate(Engine e) {
         commit(e, t -> {
             List<Ref<Customer>> cs = customers(t);
             List<Ref<Product>> ps = products(t);
@@ -75,7 +75,7 @@ final class GraphWorkload {
     }
 
     /** Checks the graph when the last {@code regions} regions are left, the first deleted with their edges. */
-    static void verify(ShardEngine e, int regions) {
+    static void verify(Engine e, int regions) {
         int lo = (REGIONS - regions) * CUSTOMERS;
         int hi = REGIONS * CUSTOMERS;                        // customers lo to hi - 1 are left
         int n = hi - lo;
@@ -144,7 +144,7 @@ final class GraphWorkload {
     }
 
     /** What a killed writer left: one purchase per whole batch, numbered as its order is, found by a hop. */
-    static void verifyKilled(ShardEngine e, long batches) {
+    static void verifyKilled(Engine e, long batches) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             List<Product> products = t.query(Query.from(Customer_.TYPE).where(Customer_.name.eq("writer"))
                     .hop(Market_.bought)).list();

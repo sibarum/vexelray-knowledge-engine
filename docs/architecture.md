@@ -871,8 +871,8 @@ enforces it. Modules fall into three layers, and only the top two ever depend on
 **Daemons and wire** (depend on `vexelray-runtime`): `knowledge-shard-runtime`, `knowledge-gateway`,
 `knowledge-index-node`, `knowledge-wire` (intrabuf messages), `knowledge-client`.
 
-**Deployables and checks:** `knowledge-embedded`, `knowledge-server`, `knowledge-acceptance` (native workload
-binaries), `knowledge-architecture` (guards, test scope).
+**Deployables and checks:** `knowledge-embedded`, `knowledge-server`, `knowledge-workload` (the native acceptance
+binary), `knowledge-architecture` (guards, test scope).
 
 ---
 

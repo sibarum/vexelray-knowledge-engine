@@ -192,7 +192,9 @@ public final class EntityProcessor extends AbstractProcessor {
                     graphSchemas.get(p.getKey()), spaceSchemas.get(p.getKey()));
             schemasWritten.add(p.getKey());
         }
-        return true;
+        // Claims nothing: it sees every type, and a claim would hide the runtime's and intrabuf's annotations from
+        // their processors in the same compilation.
+        return false;
     }
 
     // ---- reading ----

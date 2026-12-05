@@ -55,6 +55,6 @@ repository first, each with `mvn install`: `vexelray-build` (the `identify` and 
 
 ```
 mvn verify              # every module's tests and the architecture guards
-mvn -Pnative verify     # also builds knowledge-acceptance as a native binary and runs it
+mvn -Pnative verify     # also builds knowledge-workload, the acceptance binary, natively and runs it
 mvn verify -pl knowledge-txn -Dtest=DifferentialTest "-Dknowledge.lean=<absolute path to proofs/>"   # against the Lean model
 ```
