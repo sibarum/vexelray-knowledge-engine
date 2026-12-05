@@ -40,6 +40,18 @@
                     <proc>full</proc>
                 </configuration>
             </plugin>
+            <plugin>
+                <!-- The suites as a test jar, so knowledge-server runs them again on daemons (slice R plan W3). -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
 </project>

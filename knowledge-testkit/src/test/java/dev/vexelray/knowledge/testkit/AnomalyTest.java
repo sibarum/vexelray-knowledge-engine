@@ -41,7 +41,7 @@ final class AnomalyTest {
     @Test
     void noUpdateIsLost() throws Exception {
         LocalDriver driver = new LocalDriver();
-        try (ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+        try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
             e.ddl(Ddl.createTable(COUNTER));
             Id id;
             try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -96,7 +96,7 @@ final class AnomalyTest {
     @Test
     void everySnapshotIsConsistent() throws Exception {
         LocalDriver driver = new LocalDriver();
-        try (ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+        try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
             e.ddl(Ddl.createTable(ACCOUNT));
             List<Id> accounts = new ArrayList<>();
             try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -186,7 +186,7 @@ final class AnomalyTest {
     @Test
     void indexScansAreConsistentSnapshots() throws Exception {
         LocalDriver driver = new LocalDriver();
-        try (ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+        try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
             e.ddl(Ddl.createTable(ITEM));
             List<Id> items = new ArrayList<>();
             try (Txn t = e.begin(TxnOptions.snapshot())) {

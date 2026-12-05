@@ -57,7 +57,7 @@ final class RegistrationTest {
 
     ShardEngine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = ShardEngine.open(io, EngineTest.SETTINGS, driver);
+        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(e);
         return e;
     }
@@ -167,7 +167,7 @@ final class RegistrationTest {
     /** A second engine, in its own files. */
     ShardEngine open2() throws IOException {
         LocalDriver d = new LocalDriver();
-        ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, d);
+        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, d);
         open.add(e);
         return e;
     }

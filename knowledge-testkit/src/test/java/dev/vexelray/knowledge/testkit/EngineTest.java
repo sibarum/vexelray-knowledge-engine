@@ -49,7 +49,7 @@ final class EngineTest {
 
     ShardEngine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = ShardEngine.open(io, SETTINGS, driver);
+        ShardEngine e = Hosts.open(io, SETTINGS, driver);
         open.add(e);
         return e;
     }

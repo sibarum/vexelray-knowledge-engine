@@ -56,7 +56,7 @@ final class BuildTest {
     ShardEngine open(FaultyFileIO io) throws IOException {
         LocalDriver d = new LocalDriver();
         drivers.add(d);
-        ShardEngine e = ShardEngine.open(io, EngineTest.SETTINGS, d);
+        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, d);
         open.add(e);
         return e;
     }
@@ -317,7 +317,7 @@ final class BuildTest {
         for (int seed = 0; seed < 16; seed++) {             // each reopen waits out max_offset
             Random r = new Random(seed);
             FaultyFileIO io = new FaultyFileIO();
-            try (ShardEngine setup = ShardEngine.open(io, EngineTest.SETTINGS, new LocalDriver())) {
+            try (ShardEngine setup = Hosts.open(io, EngineTest.SETTINGS, new LocalDriver())) {
                 setup.ddl(Ddl.createTable(ITEM));
                 fill(setup, 900, 1, 2, 3, null, 4);
             }

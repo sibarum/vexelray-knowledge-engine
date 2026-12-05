@@ -161,7 +161,7 @@ final class VectorIndexPluginTest {
     }
 
     ShardEngine open(ShardSettings settings) throws IOException {
-        ShardEngine e = ShardEngine.open(io, settings, new LocalDriver());
+        ShardEngine e = Hosts.open(io, settings, new LocalDriver());
         open.add(e);
         assertTrue(e.register(KbSchema.INSTANCE).committed());
         return e;

@@ -136,7 +136,7 @@ final class IntegrityTest {
     List<String> hammer(List<TableDef> tables, GraphDef graph, Change change, Function<Txn, List<String>> check)
             throws Exception {
         driver = new LocalDriver();
-        ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
         open.add(e);
         e.ddl(Ddl.createTable(HOT));
         tables.forEach(r -> assertTrue(e.ddl(Ddl.createTable(r)).committed(), r.name()));

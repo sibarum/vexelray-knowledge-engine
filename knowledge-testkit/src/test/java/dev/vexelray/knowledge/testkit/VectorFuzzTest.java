@@ -233,7 +233,7 @@ final class VectorFuzzTest {
         for (int g = 0; g < worlds; g++) {
             LocalDriver driver = new LocalDriver();
             drivers.add(driver);
-            ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+            ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
             open.add(e);
             assertTrue(e.register(KbSchema.INSTANCE).committed());
             assertTrue(e.ddl(Ddl.setEmbeddingState("doc@v1", EmbeddingState.DEFAULT)).committed());
@@ -335,6 +335,7 @@ final class VectorFuzzTest {
                 if (round == 6) {                                    // a restart: no snapshot outlives it
                     held.forEach(h -> h.txn().close());
                     held.clear();
+                    awaitSaved(e);                                   // or an index is built again, not loaded
                     open.remove(e);
                     e.close();
                     e = open(io, settings);
@@ -398,10 +399,29 @@ final class VectorFuzzTest {
         }
     }
 
+    /**
+     * Waits until every vector index has its file. The step writes it after the build, which on a daemon is the next
+     * frame's call, so a restart right after a build would find no file and build again (slice R plan W3).
+     */
+    static void awaitSaved(ShardEngine e) {
+        long deadline = System.nanoTime() + 30_000_000_000L;
+        while (!e.shard().vectors().saved()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("the vector indexes were never saved");
+            }
+            try {
+                Thread.sleep(1);
+            } catch (InterruptedException x) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("interrupted waiting for the vector indexes' files");
+            }
+        }
+    }
+
     ShardEngine open(FaultyFileIO io, ShardSettings settings) throws java.io.IOException {
         LocalDriver driver = new LocalDriver();
         drivers.add(driver);
-        ShardEngine e = ShardEngine.open(io, settings, driver);
+        ShardEngine e = Hosts.open(io, settings, driver);
         open.add(e);
         return e;
     }

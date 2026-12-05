@@ -9,6 +9,7 @@ import sibarum.atchung.Sender;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A daemon hosting one of the shard's steps (slice R plan §6.2, R-6): on a wake it calls the step once, and if the
@@ -27,6 +28,7 @@ public abstract class StepDaemon {
     private final Sender<Wake> again;
     private final Wake self;
     private final AtomicLong calls = new AtomicLong();
+    private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
     protected StepDaemon(Shard shard, String name, Sender<Wake> again) {
         this.step = shard.steps().stream().filter(s -> s.name().equals(name)).findFirst()
@@ -43,6 +45,18 @@ public abstract class StepDaemon {
     /** How many times the step has been called: what shows an idle shard calls nothing. */
     public final long calls() {
         return calls.get();
+    }
+
+    /**
+     * The first failure of the step, or null: it is thrown on to the runtime's fault handling as well, and kept here
+     * for whoever reads the daemon, as {@code LocalDriver.failure()} keeps a driver's.
+     */
+    public final Throwable failure() {
+        return failure.get();
+    }
+
+    private void failed(Throwable t) {
+        failure.compareAndSet(null, t);
     }
 
     @Started
@@ -70,7 +84,12 @@ public abstract class StepDaemon {
         try {
             more = step.step();
         } catch (IOException e) {
-            throw new UncheckedIOException("the " + name() + " step failed", e);
+            UncheckedIOException x = new UncheckedIOException("the " + name() + " step failed", e);
+            failed(x);
+            throw x;
+        } catch (RuntimeException | Error e) {
+            failed(e);
+            throw e;
         } finally {
             calls.incrementAndGet();
         }

@@ -101,7 +101,7 @@ public final class VectorIndexes {
         /** Physical time of the last checkpoint, or of the load. */
         long savedAtMicros;
         /** Whether a checkpoint is due whatever the policy says: after a build or a rebuild. */
-        boolean saveDue;
+        volatile boolean saveDue;
         /** Whether some graph keeps no file, so the index is rebuilt on every open and never checkpointed. */
         boolean fileless;
 
@@ -665,6 +665,29 @@ public final class VectorIndexes {
     /** How many indexes were built from their rows since open. For tests. */
     public int builds() {
         return builds.get();
+    }
+
+    /**
+     * Whether every index the catalog names is ready and has its file: no catalog change waits for a refresh, and no
+     * index waits for the checkpoint its build or rebuild is owed. An index closed before that is built again on the
+     * next open, not loaded. For tests that restart a shard to see its indexes come back from their files: the step
+     * that writes the file may come a frame after the build, on a daemon (slice R plan W3).
+     */
+    public boolean saved() {
+        if (catalogChanged) {
+            return false;
+        }
+        for (TableIndex ti : indexes.values()) {
+            ti.lock.readLock().lock();
+            try {
+                if (!ti.ready || ti.saveDue && !ti.fileless) {
+                    return false;
+                }
+            } finally {
+                ti.lock.readLock().unlock();
+            }
+        }
+        return true;
     }
 
     /**

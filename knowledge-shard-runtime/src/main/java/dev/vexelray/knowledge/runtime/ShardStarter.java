@@ -5,6 +5,7 @@ import dev.vexelray.knowledge.index.BTreeIndex;
 import dev.vexelray.knowledge.index.IndexPlugin;
 import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
+import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.storage.log.LogConfig;
 import dev.vexelray.knowledge.storage.store.StoreConfig;
 import dev.vexelray.knowledge.txn.SequencerConfig;
@@ -13,6 +14,7 @@ import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.knowledge.txn.Wakeup;
 import dev.vexelray.runtime.api.All;
 import dev.vexelray.runtime.api.Configuration;
+import dev.vexelray.runtime.api.Default;
 import dev.vexelray.runtime.api.Provides;
 import dev.vexelray.runtime.api.Setting;
 import sibarum.atchung.Sender;
@@ -54,9 +56,11 @@ public final class ShardStarter {
 
     /**
      * The shard's settings (R-10), each with the engine's default. Durations are spelled as the runtime's are
-     * ({@code 500ms}, {@code 5m}); sizes are bytes.
+     * ({@code 500ms}, {@code 5m}); sizes are bytes. A default: a runtime that provides its own settings replaces it,
+     * as the suites' runtime does (slice R plan W3).
      */
     @Provides
+    @Default
     public ShardSettings settings(@Setting(value = "knowledge.maxOffset", def = "500ms") String maxOffset,
                                   @Setting(value = "knowledge.retention", def = "5m") String retention,
                                   @Setting(value = "knowledge.generator", def = "1") int generator,
@@ -81,16 +85,29 @@ public final class ShardStarter {
     }
 
     /**
-     * The shard in {@code knowledge.dir}, opened and recovered here, before any daemon is built (R-8). Its opening wakes
-     * every step, before any daemon hears, so each daemon calls its step once as it starts.
+     * The shard's files: the directory {@code knowledge.dir}. A default: a runtime that provides its own {@code FileIO}
+     * replaces it, as the suites' runtime does with their in-memory files (slice R plan W3).
      */
     @Provides
-    public Shard shard(@Setting(value = "knowledge.dir", def = "data") String dir, ShardSettings settings,
-                       Wakeup wakeup) {
+    @Default
+    public FileIO files(@Setting(value = "knowledge.dir", def = "data") String dir) {
         try {
-            return Shard.open(new DirectoryFileIO(Path.of(dir)), settings, wakeup);
+            return new DirectoryFileIO(Path.of(dir));
         } catch (IOException e) {
-            throw new UncheckedIOException("could not open the shard in " + dir, e);
+            throw new UncheckedIOException("could not open the shard's directory " + dir, e);
+        }
+    }
+
+    /**
+     * The shard in its files, opened and recovered here, before any daemon is built (R-8). Its opening wakes every
+     * step, before any daemon hears, so each daemon calls its step once as it starts.
+     */
+    @Provides
+    public Shard shard(FileIO files, ShardSettings settings, Wakeup wakeup) {
+        try {
+            return Shard.open(files, settings, wakeup);
+        } catch (IOException e) {
+            throw new UncheckedIOException("could not open the shard", e);
         }
     }
 

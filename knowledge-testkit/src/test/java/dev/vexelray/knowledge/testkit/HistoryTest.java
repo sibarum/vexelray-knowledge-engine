@@ -42,7 +42,7 @@ final class HistoryTest {
     void recordedHistoriesAreSnapshotIsolated() throws Exception {
         for (long seed = 0; seed < 3; seed++) {
             LocalDriver driver = new LocalDriver();
-            try (ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+            try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
                 e.ddl(Ddl.createTable(REG));
                 List<Id> regs = new ArrayList<>();
                 Map<Id, Long> initial = new HashMap<>();
@@ -132,7 +132,7 @@ final class HistoryTest {
     @Test
     void writeSkewIsPossibleUnderSnapshot() throws Exception {
         LocalDriver driver = new LocalDriver();
-        try (ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+        try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
             e.ddl(Ddl.createTable(DOCTOR));
             Id alice;
             Id bob;

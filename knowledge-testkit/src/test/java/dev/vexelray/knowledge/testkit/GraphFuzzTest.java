@@ -656,7 +656,7 @@ final class GraphFuzzTest {
         Map<String, Integer> seen = new TreeMap<>();
         for (int g = 0; g < graphs; g++) {
             driver = new LocalDriver();
-            ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+            ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
             open.add(e);
             DEFS.forEach(d -> e.ddl(Ddl.createTable(d)));
             assertTrue(e.ddl(Ddl.createGraph(G)).committed());

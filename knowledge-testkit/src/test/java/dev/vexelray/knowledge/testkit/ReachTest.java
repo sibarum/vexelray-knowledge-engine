@@ -55,7 +55,7 @@ final class ReachTest {
     ShardEngine open(ShardSettings settings) {
         driver = new LocalDriver();
         try {
-            ShardEngine e = ShardEngine.open(new FaultyFileIO(), settings, driver);
+            ShardEngine e = Hosts.open(new FaultyFileIO(), settings, driver);
             open.add(e);
             for (TableDef d : List.of(V, E, C)) {
                 e.ddl(Ddl.createTable(d));

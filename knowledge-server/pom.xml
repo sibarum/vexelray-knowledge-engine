@@ -32,10 +32,69 @@
             <artifactId>knowledge-testkit</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <!-- The suites, run again here on daemons (slice R plan W3). -->
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-testkit</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <!-- Runtimes, the two-runtime harness the suites' shard is launched through. -->
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-link</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
         <plugins>
+            <plugin>
+                <!-- Slice R plan W3, §1 item 3: the testkit's suites from its test jar, each engine they open on the
+                     step daemons of a shard-replica runtime (DaemonHost, the testkit's Hosts.Host service here). The
+                     crash suites and the step-by-step ones drive a ManualDriver by hand, so they stay in the testkit. -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>suites-on-daemons</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <dependenciesToScan>
+                                <dependency>dev.vexelray.knowledge:knowledge-testkit:test-jar:tests</dependency>
+                            </dependenciesToScan>
+                            <includes>
+                                <include>dev/vexelray/knowledge/testkit/AnomalyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/BuildTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EdgeTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EngineTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EntityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GraphFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GraphTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HistoryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HopTest</include>
+                                <include>dev/vexelray/knowledge/testkit/IndexTest</include>
+                                <include>dev/vexelray/knowledge/testkit/IntegrityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/QueryFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/QueryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/ReachTest</include>
+                                <include>dev/vexelray/knowledge/testkit/RegistrationTest</include>
+                                <include>dev/vexelray/knowledge/testkit/TypedTraversalTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorIndexPluginTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorQueryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorTest</include>
+                            </includes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>

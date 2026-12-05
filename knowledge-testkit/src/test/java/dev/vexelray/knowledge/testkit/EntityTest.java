@@ -69,7 +69,7 @@ final class EntityTest {
 
     ShardEngine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = ShardEngine.open(io, EngineTest.SETTINGS, driver);
+        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(ShopSchema.INSTANCE).committed());
         return e;

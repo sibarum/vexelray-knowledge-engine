@@ -30,12 +30,15 @@ public final class ShardEngine implements Engine {
     private final Shard shard;
     /** The driver this engine started and closes, with the shard; null over a shard it does not own. */
     private final Driver driver;
+    /** What closing this engine closes instead, over a shard something else owns; null if nothing. */
+    private final AutoCloseable owner;
     private final dev.vexelray.knowledge.api.query.AuditSink audit;
     private final long maxRows;
 
-    private ShardEngine(Shard shard, Driver driver) {
+    private ShardEngine(Shard shard, Driver driver, AutoCloseable owner) {
         this.shard = shard;
         this.driver = driver;
+        this.owner = owner;
         this.audit = shard.settings().audit();
         this.maxRows = shard.settings().maxRows();
     }
@@ -45,7 +48,16 @@ public final class ShardEngine implements Engine {
      * the shard open: its owner closes it.
      */
     public ShardEngine(Shard shard) {
-        this(shard, null);
+        this(shard, null, null);
+    }
+
+    /**
+     * An engine over {@code shard}, which is open and belongs to {@code owner}: closing this engine closes the owner,
+     * which closes the shard. For handing an engine over a runtime's shard to code that closes what it opened, as the
+     * suites do (slice R plan W3).
+     */
+    public ShardEngine(Shard shard, AutoCloseable owner) {
+        this(shard, null, java.util.Objects.requireNonNull(owner, "owner"));
     }
 
     /** Opens, recovering, the shard in {@code dir}, and starts {@code driver} on its steps. */
@@ -60,7 +72,7 @@ public final class ShardEngine implements Engine {
     public static ShardEngine open(FileIO io, ShardSettings settings, Driver driver) throws IOException {
         Shard shard = Shard.open(io, settings, driver.wakeup());
         driver.start(shard.steps());
-        return new ShardEngine(shard, driver);
+        return new ShardEngine(shard, driver, null);
     }
 
     @Override
@@ -107,11 +119,22 @@ public final class ShardEngine implements Engine {
     }
 
     /**
-     * Stops the driver and closes the shard, if this engine opened them; over a shard it does not own, does nothing.
-     * Commits acknowledged are durable; the next open recovers them.
+     * Stops the driver and closes the shard, if this engine opened them. Over a shard it does not own, closes the
+     * shard's owner if it was given one, and otherwise does nothing. Commits acknowledged are durable; the next open
+     * recovers them.
      */
     @Override
     public void close() {
+        if (owner != null) {
+            try {
+                owner.close();
+            } catch (RuntimeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new EngineException("closing the shard's owner", e);
+            }
+            return;
+        }
         if (driver == null) {
             return;
         }

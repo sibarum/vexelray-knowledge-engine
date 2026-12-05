@@ -54,7 +54,7 @@ final class QueryTest {
 
     ShardEngine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(ShopSchema.INSTANCE).committed());
         assertTrue(e.register(TreeSchema.INSTANCE).committed());
@@ -156,7 +156,7 @@ final class QueryTest {
     void everyQueryIsAuditedToTheSink() throws IOException {
         List<AuditRecord> records = new java.util.concurrent.CopyOnWriteArrayList<>();
         LocalDriver d = new LocalDriver();
-        ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS.with(records::add), d);
+        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS.with(records::add), d);
         open.add(e);
         assertTrue(e.register(ShopSchema.INSTANCE).committed());
         assertTrue(EntityTest.commit(e, t -> {

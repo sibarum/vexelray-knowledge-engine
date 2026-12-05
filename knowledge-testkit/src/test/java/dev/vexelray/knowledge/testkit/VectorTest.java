@@ -56,7 +56,7 @@ final class VectorTest {
 
     ShardEngine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine engine = ShardEngine.open(io, EngineTest.SETTINGS, driver);
+        ShardEngine engine = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(engine);
         assertTrue(engine.register(KbSchema.INSTANCE).committed());
         return engine;

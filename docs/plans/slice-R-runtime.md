@@ -1,6 +1,6 @@
 # Slice R: the shard on `vexelray-runtime`
 
-Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04, W2 2026-12-05. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
+Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04, W2 and W3 2026-12-05. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
 the shard hosted by `vexelray-runtime` daemons. It is also where the runtime's own milestone R6
 ([clean-slate.md](../../../vexelray-runtime/docs/plans/clean-slate.md) §4.1) starts. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
@@ -367,6 +367,44 @@ As built in W2 (2026-12-05):
   - `DurationsTest` in `knowledge-shard-runtime`.
 - **Not yet:** `ShardStatus` and the server (W4); the suites through `Runtimes` (W3); the acceptance binary and native
   (W5). The shard-replica runtime runs standalone and answers `--version` as at W0.
+
+As built in W3 (2026-12-05):
+
+- **One set of suites, two hosts.** The suites open their engine through `Hosts.open(io, settings, driver)` in the
+  testkit's test sources, in place of `ShardEngine.open`; nothing else in them changed. With no host registered it is
+  `ShardEngine.open` on the suite's `LocalDriver`, as before. `knowledge-testkit` now builds a test jar, and
+  `knowledge-server` runs it a second time (surefire execution `suites-on-daemons`, `dependenciesToScan`) with
+  `DaemonHost` registered as the testkit's `Hosts.Host` service. The suite's driver is then never started.
+- **`DaemonHost`** launches, for each engine a suite opens, a `SuiteShard` runtime through the runtime's `Runtimes`.
+  That runtime lists `ShardStarter` and a test `SuiteStarter`, which provides the suite's `FileIO` (its in-memory
+  `FaultyFileIO`) and its `ShardSettings`, handed over in the JVM under a key the runtime is launched with. Everything
+  else, the daemons, wakes, timer, and the shard opened in a provider and closed after the daemons, is the
+  production code. Closing the engine stops the runtime. It fails the test if a step failed on its daemon
+  (`StepDaemon.failure()`, new, as `LocalDriver.failure()`) or the runtime closed with a status other than 0.
+- **What that needed in main code:**
+  - `ShardStarter.files` provides the `FileIO` (`knowledge.dir`, a `DirectoryFileIO`), and `ShardStarter.settings`
+    is now `@Default`, so a runtime replaces them by providing its own. `ShardStarter.shard` takes the `FileIO`.
+  - `ShardEngine(Shard, AutoCloseable owner)`: an engine whose close closes the owner, here the runtime.
+  - `VectorIndexes.saved()`, below.
+- **The suites on daemons:** `AnomalyTest`, `BuildTest`, `EdgeTest`, `EmbeddingTest`, `EngineTest`, `EntityTest`,
+  `GraphFuzzTest`, `GraphTest`, `HierarchyTest`, `HistoryTest`, `HopTest`, `IndexTest`, `IntegrityTest`,
+  `QueryFuzzTest`, `QueryTest`, `ReachTest`, `RegistrationTest`, `TypedTraversalTest`, `VectorFuzzTest`,
+  `VectorIndexPluginTest`, `VectorQueryTest` and `VectorTest`: 104 tests, with the history checkers finding no
+  anomaly. The crash suites (`EngineCrashTest`, `EntityCrashTest`, `VectorCrashTest`) and the step-by-step ones
+  (`WakeTest`, `HnswTest`, `VectorFileTest`) step a `ManualDriver` by hand, and stay on the testkit only. So do the
+  parts of `BuildTest` and `VectorTest` that do the same.
+- **One suite assumed a polling driver.** `VectorFuzzTest.churnOldSnapshotsAndRestarts` restarts the shard and
+  expects both vector indexes loaded from their files. A vector index is written to its file on the step call after
+  its build. `LocalDriver` makes that call at once, but a daemon makes it a frame later, so a restart inside that
+  frame found one index with no file and built it again (2 runs in 6). Building again is correct; the test's
+  expectation was not safe on any driver. The test now waits for `VectorIndexes.saved()` before it restarts: every
+  index ready, and none still owed the file write that follows a build. It then passed 8 runs in 8. Its
+  `hold("vectors", …)` does nothing on daemons, and it still saw every case it counts, the graph's tail included.
+- **Shown by:**
+  - `DaemonHostTest`: in `knowledge-server` the host is `DaemonHost`. A commit through it completes with a
+    `ManualDriver` that nobody steps, and a reopen recovers it.
+  - With the daemon's rewake planted out, `BuildTest` on daemons fails 6 of its 7 tests.
+  - The suites still pass on `LocalDriver` in the testkit.
 
 ---
 

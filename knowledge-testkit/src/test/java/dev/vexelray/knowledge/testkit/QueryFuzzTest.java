@@ -598,7 +598,7 @@ final class QueryFuzzTest {
     void everyPlanAgreesWithTheNaiveEvaluator() throws IOException {
         int queries = Integer.getInteger("knowledge.query.fuzz", 2_000);
         driver = new LocalDriver();
-        ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
         open.add(e);
         e.ddl(Ddl.createTable(ACCT));
         e.ddl(Ddl.createTable(ITEM));

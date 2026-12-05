@@ -42,7 +42,7 @@ final class TypedTraversalTest {
 
     void open() throws IOException {
         driver = new LocalDriver();
-        e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+        e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(GraphSchema.INSTANCE).committed());
         w = EdgeTest.world(e);

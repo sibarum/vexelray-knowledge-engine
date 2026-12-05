@@ -61,7 +61,7 @@ final class VectorQueryTest {
     @BeforeEach
     void setUp() throws IOException {
         driver = new LocalDriver();
-        e = ShardEngine.open(io, EngineTest.SETTINGS, driver);
+        e = Hosts.open(io, EngineTest.SETTINGS, driver);
         assertTrue(e.register(KbSchema.INSTANCE).committed());
         c.add(null);
         try (Txn t = e.begin(TxnOptions.snapshot())) {

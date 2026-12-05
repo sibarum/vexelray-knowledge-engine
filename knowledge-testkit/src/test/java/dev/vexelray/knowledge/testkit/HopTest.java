@@ -31,7 +31,7 @@ final class HopTest {
 
     ShardEngine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = ShardEngine.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(GraphSchema.INSTANCE).committed());
         return e;
