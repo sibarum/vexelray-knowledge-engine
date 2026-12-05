@@ -8,7 +8,7 @@ built from it change in one atomic commit. Built as a network of portable daemon
 - [docs/plans/slice-1-single-node-core.md](docs/plans/slice-1-single-node-core.md): the first slice, done.
 - [docs/plans/slice-2-objects-and-queries.md](docs/plans/slice-2-objects-and-queries.md): the second slice, done.
 - [docs/plans/slice-3-graph.md](docs/plans/slice-3-graph.md): the third slice, the graph, done.
-- [docs/plans/slice-4-vectors.md](docs/plans/slice-4-vectors.md): the fourth slice, vectors, planned.
+- [docs/plans/slice-4-vectors.md](docs/plans/slice-4-vectors.md): the fourth slice, vectors, done.
 - [proofs/](proofs/README.md): Lean proofs of the commit protocol and clock bounds, and an executable model of it.
 
 ## Status
@@ -36,6 +36,15 @@ already keeps and shown in `EXPLAIN`; typed queries traverse too (`Query.hop`, `
 generated edge labels). A graph fuzzer checks every traversal plan, under slice 2's operators too, against a naive
 evaluator; the integrity and crash suites cover edges; and the workload's graph half runs as a native binary, through
 the kill test. See the [slice plan](docs/plans/slice-3-graph.md).
+
+Slice 4, vectors, is done. `@Embedding` declares embedding versions over entity types, in `float32`, `float16` or
+`int8`. Vectors are rows under their entity, written in the same transactions. Synchronous versions are enforced at
+commit, and switching the default is one catalog commit. Four scoring modes give the same bits as a fixed-order
+reference kernel. `Nearest` and `Similarity` are in the IR and the typed API, searched flat or by HNSW indexes. The
+indexes are kept current from the commits, versioned by snapshot, checkpointed to files and caught up from the log.
+A vector fuzzer checks every flat path exactly, and every HNSW path for visibility and recall, under churn, at old
+snapshots and across restarts. The workload's vector half runs as a native binary, through the kill test. See the
+[slice plan](docs/plans/slice-4-vectors.md).
 
 ## Build
 

@@ -1,6 +1,6 @@
 # Slice 4: vectors
 
-Status: **in progress**: V0 to V4 done (2026-12-01), V5 done (2026-12-04). Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
+Status: **done** (2026-12-04): V0 to V4 done 2026-12-01, V5 and V6 done 2026-12-04. Planned 2026-11-30. This is the fourth slice of [architecture.md](../architecture.md), after
 [slice 3](slice-3-graph.md): what is built, the decisions taken for it, the order to build it in, and how each step is
 shown to be done.
 
@@ -470,8 +470,8 @@ As built in V5 (§7.5's file, §7.6's checkpoints and recovery):
   - a trailer: the block count, the length and XXH64 of all of it, so a file cut at a block boundary is not whole.
 - **A plugin's own format.** `NearestIndex.save(DataOutput)` and `VectorIndexPlugin.read(…, DataInput)`, both
   defaulting to "keeps no file". So `knowledge-index-vector` still depends on nothing but the API and time modules.
-  - `HnswGraph` writes format 1: its parameters, the two norms, the entry point, and each node in insertion order
-    (ID, from, until, level, elements as float bits, the `dot` augmentation, links per layer).
+  - `HnswGraph` writes format 1 (format 2 since V6, §8.5): its parameters, the two norms, the entry point, and each
+    node in insertion order (ID, from, until, level, elements as float bits, the `dot` augmentation, links per layer).
   - A node's coefficient and norm are computed again on load by the same kernel, so a graph read back is the same
     graph (`sameAs`), and written again gives the same bytes.
   - A read checks the declaration (metric, dimensions, m, efConstruction), each level, each link count, and that
@@ -656,6 +656,52 @@ on every row it returns (score and visibility) and meet a recall bound.
 The acceptance workload's vector half, built native with empty reachability config, through slice 1's kill test. A
 separate small native image using `jdk.incubator.vector` records whether the Vector API builds and runs under
 native-image with empty config (Q6); it is a check, not part of the workload.
+
+As built in V6 (§8.3 and §8.4 in full, §8.5, §9's guards 9 and 10):
+
+- **The workload's vector half** (`VectorWorkload`, `knowledge-acceptance`). Two versions over `Product`:
+  `product@v1` (`float32`, 8 dimensions, HNSW `cosine` and `l2`) and `product@v2` (`int8`, 8 dimensions, HNSW `dot`),
+  both declared `building`.
+  - It writes 100 products with both vectors, and three customers who each bought ten. Then it makes v1 `active`
+    and the default.
+  - It checks every vector, and searches each mode by the base name, the other version by key, filtered, and as a
+    traversal ranked by similarity. The typed `Query.nearest` is searched too. Each search is checked against an
+    exact reference (`Scoring`, ties by ID) and must take the path it expects: HNSW for scans, flat for the traversal.
+  - Then it restarts, re-embeds 20 products, deletes 10, adds 10, makes v2 the default and checks again, and does so
+    once more after another restart.
+  - The kill test's writer adds a product with its v1 vector to every batch. After the kill, each product must be
+    there with its vector, and must be found by HNSW as the reference finds it.
+  - Plants, each caught: a filtered search checked against the unfiltered reference, and the killed writer's search
+    checked in another mode.
+- **The fuzzer in full** (`VectorFuzzTest.churnOldSnapshotsAndRestarts`). Three worlds of twelve rounds each.
+  - Each round holds a snapshot with four searches and the reference for each. Then it commits churn: re-embeddings
+    in every space, unembeddings of `doc@v2` and `meta@v1`, deletes and new chunks. In half the rounds the vector step
+    is held behind the churn (`LocalDriver.hold`), so the graph answers with a pending tail.
+  - It runs twelve fresh searches by every path. It then searches every held snapshot again, also by every path, and
+    each must give exactly what its reference gave when it was taken.
+  - A restart at round six loads both HNSW indexes from their files (checkpoints every 10 changes) and builds none.
+  - At the seeds used, HNSW found every reference row: 2,199 of 2,199 under churn (35 searches with a tail, 67 of
+    held snapshots), and 915 of 915 in the first fuzzer.
+  - Plant, caught: the graph's walk accepting entities that are in the tail.
+- **A zero vector found through a graph of another metric** (found by the churn fuzzer). A `cosine` or `l2_unit`
+  graph cannot place a zero vector, so V4 left it out. A `dot` or `l2` search by over-fetch through that graph then
+  could never return it, though those modes score it: 162 of 2,103 reference rows were missed under churn, and the
+  22 of 834 that V4 recorded were mostly this too.
+  - Now the graph keeps a zero vector as a node of level 0 with no links, which steers nothing.
+    `NearestIndex.Found.unplaced` reports those visible at the snapshot and accepted by the filter.
+  - The executor scores them with the tail in `dot` and `l2`, and not in `cosine` or `l2_unit`, where they have no
+    score.
+  - A zero query in a `cosine` or `l2_unit` graph has no direction. The graph answers nothing, so the search falls
+    back to flat; before, it could return k unordered zero vectors.
+  - `HnswGraph` writes format 2, which holds these nodes. A format 1 file is rebuilt from the rows. A read checks
+    that a zero vector has no links and that nothing links to it.
+  - Tests: `HnswRecallTest` and `HnswFileTest` at the graph level, and `HnswTest.aZeroVectorIsFoundThroughAGraphOfAnotherMetric`
+    in the engine. The latter was shown red with the executor ignoring `unplaced`.
+- **Guards 9 and 10** (`GuardsTest`). Guard 9 refuses `jdk/incubator/vector/*` classes and `Math.fma` or
+  `StrictMath.fma` anywhere in main code. It is shown red on `PlantedSimd`, a test class compiled with
+  `--add-modules jdk.incubator.vector` in `knowledge-architecture` only. Guard 10 holds generated space metamodels,
+  recognised by the `SpaceType` they declare, to guard 6. It is shown red on a planted one naming the engine. The
+  generated-code guard now also sees at least two spaces.
 
 ---
 

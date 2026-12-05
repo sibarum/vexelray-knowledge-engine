@@ -210,7 +210,7 @@ final class EntityWorkload {
             List<Customer> cs = t.query(Query.from(Customer_.TYPE)).list();
             if (!cs.isEmpty()) {
                 customer[0] = cs.getFirst().id();
-                product[0] = t.query(Query.from(Product_.TYPE)).list().getFirst().id();
+                product[0] = t.query(Query.from(Product_.TYPE).where(Product_.sku.eq("widget"))).list().getFirst().id();
                 return customer;
             }
         }

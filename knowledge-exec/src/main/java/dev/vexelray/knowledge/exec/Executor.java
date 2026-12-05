@@ -810,7 +810,8 @@ public final class Executor {
     static final int RESCORE_FLOOR = 64;
 
     /**
-     * A nearest by a vector index (architecture.md §10): its answers, which pass the scan's predicate, and its tail,
+     * A nearest by a vector index (architecture.md §10): its answers, which pass the scan's predicate, its tail, and, in
+     * a mode that scores a zero vector, the zero vectors a {@code cosine} or {@code l2_unit} graph holds apart; all
      * checked the same way, each entity and vector read at the snapshot and scored exactly. Null if no index can
      * answer.
      *
@@ -845,6 +846,14 @@ public final class Executor {
         long rescore = Math.max(RESCORE_FLOOR, h.want() > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : 2 * h.want());
         List<Map<String, Bound>> rows = new ArrayList<>();
         for (Id id : hits.ids().subList(0, (int) Math.min(rescore, hits.ids().size()))) {
+            Map<String, Bound> r = entity.apply(id);
+            if (r != null) {
+                rows.add(r);
+            }
+        }
+        // Zero vectors a cosine or l2_unit graph cannot place: scored too where this mode gives them a score.
+        boolean zeroScores = n.mode() == ScoreMode.DOT || n.mode() == ScoreMode.L2;
+        for (Id id : zeroScores ? hits.unplaced() : List.<Id>of()) {
             Map<String, Bound> r = entity.apply(id);
             if (r != null) {
                 rows.add(r);

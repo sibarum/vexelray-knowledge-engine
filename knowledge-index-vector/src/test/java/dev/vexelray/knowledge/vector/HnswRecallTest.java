@@ -242,11 +242,25 @@ final class HnswRecallTest {
         HnswGraph smaller = big.rebuilt(t3, Entropy.seeded(1));
         assertEquals(100, smaller.size());
         assertTrue(!smaller.needsRebuild(t3), "and not due again at once");
-        // A zero vector has no direction: a cosine graph leaves it out.
+        // A zero vector has no direction: a cosine graph does not place it, but reports it apart, as the snapshot
+        // has it and the filter takes it, for a query in another mode, which may score it, to score.
         HnswGraph c = new HnswGraph(ScoreMode.COSINE, 2, 4, 8, Entropy.seeded(1));
         c.put(id(1), Vec.float32(0, 0), t1);
+        assertEquals(new NearestIndex.Found(List.of(), 1, true, List.of(id(1))),
+                c.search(Vec.float32(1, 1), 4, 2, t1, id -> true), "a graph of zero vectors only");
         c.put(id(2), Vec.float32(1, 0), t1);
+        c.put(id(3), Vec.float32(0, 0), t1);
         assertEquals(List.of(id(2)), c.search(Vec.float32(1, 1), 4, 2, t1, id -> true).ids());
+        assertEquals(List.of(id(1), id(3)), c.search(Vec.float32(1, 1), 4, 2, t1, id -> true).unplaced());
         assertEquals(List.of(), c.search(Vec.float32(0, 0), 4, 2, t1, id -> true).ids());
+        assertEquals(new NearestIndex.Found(List.of(), 0, true), c.search(Vec.float32(0, 0), 4, 2, t1, id -> true),
+                "a zero query: no direction, no order, nothing apart");
+        c.put(id(3), Vec.float32(0, 1), t2);                       // placed from t2
+        assertEquals(List.of(id(1), id(3)), c.search(Vec.float32(1, 1), 4, 2, t1, id -> true).unplaced());
+        assertEquals(List.of(id(1)), c.search(Vec.float32(1, 1), 4, 2, t2, id -> true).unplaced());
+        assertEquals(List.of(id(3), id(2)), c.search(Vec.float32(0, 1), 4, 2, t2, id -> true).ids());
+        c.put(id(4), Vec.float32(0, 0), t3);
+        assertEquals(List.of(id(1), id(4)), c.rebuilt(t1, Entropy.seeded(2))
+                .search(Vec.float32(1, 1), 4, 2, t3, id -> true).unplaced(), "kept by a rebuild");
     }
 }

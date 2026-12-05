@@ -35,8 +35,16 @@ public interface NearestIndex {
      * @param ids       accepted entities, best first by the index's own measure, at most the beam
      * @param visited   how many entries it looked at
      * @param exhausted whether it ran out of entries rather than filling its beam
+     * @param unplaced  accepted entities visible at the snapshot whose vectors have no place in the index's measure (a
+     *                  zero vector under {@code cosine} or {@code l2_unit}) but may have a score in another mode; the
+     *                  caller scores them exactly, as it does the tail
      */
-    record Found(List<Id> ids, int visited, boolean exhausted) {
+    record Found(List<Id> ids, int visited, boolean exhausted, List<Id> unplaced) {
+
+        /** What a search found in an index that places every vector. */
+        public Found(List<Id> ids, int visited, boolean exhausted) {
+            this(ids, visited, exhausted, List.of());
+        }
     }
 
     /** Fills an empty index with {@code versions}, each live. */

@@ -28,8 +28,10 @@ import java.util.concurrent.ConcurrentSkipListMap;
  * table, write rows in transactions, restart, read them back and check every one, then scan them by a secondary index;
  * then the entity workload ({@link EntityWorkload}): generated entity types with a hierarchy, an extension and
  * references with each delete rule, queried with joins and aggregates across restarts; and its graph half
- * ({@link GraphWorkload}): edge entities, co-located and not, traversed by hops and reach. The kill test's writer adds
- * an order and an edge to every batch. Small segments and memtables, so the run rolls the log, flushes and compacts.
+ * ({@link GraphWorkload}): edge entities, co-located and not, traversed by hops and reach; and its vector half
+ * ({@link VectorWorkload}): two embedding versions of the products, searched in every mode, by graph and flat, filtered
+ * and from a traversal, across a re-embedding, deletes and restarts. The kill test's writer adds an order, an edge and
+ * an embedded product to every batch. Small segments and memtables, so the run rolls the log, flushes and compacts.
  * Run as a JVM program and as a native binary built with empty reachability config.
  *
  * <p>Usage: {@code knowledge-workload <empty directory>}. Prints {@code ok <rows>} and exits 0, or prints the failure
@@ -108,6 +110,7 @@ public final class Workload {
                         t.insert("seq", Row.of(next + k));
                     }
                     EntityWorkload.order(t, customer[0], product[0], next, BATCH);    // in the same commit
+                    VectorWorkload.product(t, next);
                     check(t.commit(CommitOptions.none()));
                 }
                 next += BATCH;
@@ -154,6 +157,7 @@ public final class Workload {
                 throw new IllegalStateException("the index holds " + indexed + " of " + k + " rows");
             }
             EntityWorkload.verifyKilled(engine, k / BATCH, BATCH);
+            VectorWorkload.verifyKilled(engine, k / BATCH);
             return k;
         }
     }
@@ -214,6 +218,7 @@ public final class Workload {
             throw new IllegalStateException("the index found " + prefixed + " names starting thing-1, not 111");
         }
         EntityWorkload.run(dir.resolve("entities"));
+        VectorWorkload.run(dir.resolve("vectors"));
         return read;
     }
 

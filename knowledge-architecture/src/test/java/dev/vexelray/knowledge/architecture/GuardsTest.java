@@ -50,6 +50,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * And slice 3's (plan §9): guard 8, generated graph metamodels obey guard 6: the scan finds them among
  * {@code knowledge-acceptance}'s generated classes by the graph type they declare.
  *
+ * And slice 4's (plan §9): guard 9, no main code names the Vector API ({@code jdk.incubator.vector}) or calls
+ * {@code Math.fma} or {@code StrictMath.fma}, so the kernels' one reduction order is the only one until §17 Q6 says
+ * otherwise; guard 10, generated space metamodels obey guard 6, found by the space type they declare.
+ *
  * Each guard is shown red on a planted violation in its own test, and quiet on look-alikes it must not flag.
  */
 final class GuardsTest {
@@ -179,6 +183,30 @@ final class GuardsTest {
         return pool.classes().contains(ENGINE + "api/entity/GraphType");
     }
 
+    /** Whether a generated class is a space metamodel: one that declares its space's type (guard 10). */
+    static boolean isSpaceMetamodel(ConstantPool pool) {
+        return pool.classes().contains(ENGINE + "api/entity/SpaceType");
+    }
+
+    /**
+     * Guard 9 (slice 4 plan §9): the Vector API, or a fused multiply-add, anywhere. The reduction order of §4 is the
+     * only one until §17 Q6 decides otherwise; either would compute in another.
+     */
+    static List<String> otherReductions(ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        for (String c : pool.classes()) {
+            if (c.startsWith("jdk/incubator/vector/")) {
+                found.add(c);
+            }
+        }
+        for (String m : pool.members()) {
+            if (m.equals("java/lang/Math.fma") || m.equals("java/lang/StrictMath.fma")) {
+                found.add(m);
+            }
+        }
+        return found;
+    }
+
     /** Guard 6: what generated code in package {@code pkg} names beyond the API, the JDK and its package. */
     static List<String> generated(String pkg, ConstantPool pool) {
         List<String> found = new ArrayList<>();
@@ -252,16 +280,25 @@ final class GuardsTest {
         List<String> v = new ArrayList<>();
         int scanned = 0;
         int graphs = 0;
+        int spaces = 0;
         for (Map.Entry<String, ConstantPool> e : ConstantPool.module(Workload.class).entrySet()) {
             if (isGenerated(e.getKey())) {
                 scanned++;
                 graphs += isGraphMetamodel(e.getValue()) ? 1 : 0;
+                spaces += isSpaceMetamodel(e.getValue()) ? 1 : 0;
                 String pkg = e.getKey().substring(0, e.getKey().lastIndexOf('/'));
                 generated(pkg, e.getValue()).forEach(f -> v.add(e.getKey() + ": " + f));
             }
         }
         assertTrue(scanned >= 14, "too few generated classes found: " + scanned);
         assertTrue(graphs >= 1, "guard 8: no generated graph metamodel found");
+        assertTrue(spaces >= 2, "guard 10: too few generated space metamodels found: " + spaces);
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
+    void noVectorApiAndNoFusedMultiplyAdd() {
+        List<String> v = scan(MODULES, m -> GuardsTest::otherReductions);
         assertTrue(v.isEmpty(), String.join("\n", v));
     }
 
@@ -357,6 +394,10 @@ final class GuardsTest {
             return new CompletableFuture<>();
         }
 
+        static double rounding(double x) {
+            return Math.sqrt(x) + Math.abs(x);            // Math, but no fused multiply-add
+        }
+
         static Object below() {
             return Id.class;
         }
@@ -405,6 +446,42 @@ final class GuardsTest {
         List<String> v = generated("dev/vexelray/knowledge/architecture", pool);
         assertEquals(List.of("dev/vexelray/knowledge/shard/ShardEngine"), v);
         assertTrue(!isGraphMetamodel(ConstantPool.of(Planted_.class)), "an entity metamodel is not a graph's");
+    }
+
+    /** A space-metamodel-looking class naming the engine, planted (guard 10). Never run. */
+    @SuppressWarnings("unused")
+    static final class PlantedSpace_ {
+        static final dev.vexelray.knowledge.api.entity.SpaceType TYPE = null;
+
+        static Object engine() {
+            return ShardEngine.class;
+        }
+    }
+
+    @Test
+    void guard10SeesASpaceMetamodelNamingTheEngine() {
+        ConstantPool pool = ConstantPool.of(PlantedSpace_.class);
+        assertTrue(isGenerated("p/DocV1_.class") && isSpaceMetamodel(pool), "a space metamodel is generated code");
+        assertEquals(List.of("dev/vexelray/knowledge/shard/ShardEngine"),
+                generated("dev/vexelray/knowledge/architecture", pool));
+        assertTrue(!isSpaceMetamodel(ConstantPool.of(PlantedGraph_.class)), "a graph metamodel is not a space's");
+    }
+
+    /**
+     * Guard 9, planted: the Vector API and both fused multiply-adds. Compiled with the incubator module added (this
+     * module's POM), never loaded: its constant pool is read from its class file.
+     */
+    @Test
+    void guard9SeesTheVectorApiAndFusedMultiplyAdds() throws java.io.IOException {
+        ConstantPool pool;
+        try (java.io.InputStream in = GuardsTest.class.getResourceAsStream("PlantedSimd.class")) {
+            pool = ConstantPool.read(in.readAllBytes());
+        }
+        List<String> v = otherReductions(pool);
+        assertTrue(v.contains("jdk/incubator/vector/FloatVector"), v.toString());
+        assertTrue(v.contains("java/lang/Math.fma"), v.toString());
+        assertTrue(v.contains("java/lang/StrictMath.fma"), v.toString());
+        assertEquals(List.of(), otherReductions(ConstantPool.of(LookAlikes.class)), "Math.sqrt is no reduction");
     }
 
     @Test

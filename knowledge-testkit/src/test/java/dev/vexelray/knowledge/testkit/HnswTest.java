@@ -171,6 +171,36 @@ final class HnswTest {
         }
     }
 
+    /**
+     * A zero vector has no place in a cosine graph but has a score under {@code l2} and {@code dot}: a search in
+     * those modes through the graph, by over-fetch, finds it as flat does; a cosine search does not score it; a zero
+     * query, which the graph cannot order, falls back to flat.
+     */
+    @Test
+    void aZeroVectorIsFoundThroughAGraphOfAnotherMetric() throws java.io.IOException {
+        setUp();
+        try (Txn t = e.begin(TxnOptions.snapshot()); Txn flat = e.begin(TxnOptions.snapshot(), cs -> 0)) {
+            String l2 = nearest("doc@v1", "l2", 3);
+            assertTrue(t.explain(IrText.parseRel(l2)).toString().startsWith(
+                    "nearest c doc@v1 l2 k 3 by hnsw cosine ef 128 over-fetch 12 as s"),
+                    t.explain(IrText.parseRel(l2)).toString());
+            QueryResult r = checked(t, flat, l2);
+            assertEquals(List.of(1, 2, 4), chunks(r));          // c2, c4 and c6 tie at 1: the lower IDs
+            assertEquals(List.of("doc@v1 l2 hnsw cosine ef 128 over-fetch 12: 6 scored, tail 0"), r.audit().vectors());
+            String dot = "(nearest (scan chunk c) c doc@v1 dot (vec float32 4 \""
+                    + Base64.getEncoder().encodeToString(Vec.float32(-1, 0, 0, 0).encoded()) + "\") 3 s)";
+            assertEquals(List.of(5, 3, 4), chunks(checked(t, flat, dot)));      // 1, then c3 and c4 at 0
+            assertTrue(checked(t, flat, nearest("doc@v1", "cosine", 3)).audit().vectors().getFirst()
+                    .endsWith(": 5 scored, tail 0"), "a cosine search scores the zero vector not at all");
+            String zero = "(nearest (scan chunk c) c doc@v1 l2 (vec float32 4 \""
+                    + Base64.getEncoder().encodeToString(Vec.float32(0, 0, 0, 0).encoded()) + "\") 2 s)";
+            r = checked(t, flat, zero);
+            assertEquals(List.of(4, 1), chunks(r));
+            assertTrue(r.audit().vectors().getFirst().contains("fell back to flat input"), r.audit().vectors()
+                    .toString());
+        }
+    }
+
     @Test
     void aSpaceWhoseGraphIsNotBuiltIsSearchedFlat() throws java.io.IOException {
         setUp();

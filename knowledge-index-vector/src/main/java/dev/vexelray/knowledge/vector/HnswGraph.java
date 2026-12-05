@@ -25,7 +25,8 @@ import java.util.function.Predicate;
  *
  * <p><b>Distances</b> steer the graph only; a search's answers are re-scored exactly by its caller. They use the
  * reference kernels: for {@code l2}, the squared distance; for {@code cosine} and {@code l2_unit}, the squared
- * distance of the unit vectors, so a zero vector, which has no direction, is not inserted; for {@code dot}, the
+ * distance of the unit vectors, so a zero vector, which has no direction, is kept as an unlinked node that steers
+ * nothing and is reported apart ({@link Found#unplaced}), for a query in another mode to score; for {@code dot}, the
  * augmentation of §5.3: each vector gains a dimension √(N² − ‖v‖²), N the largest norm seen when it was inserted, and
  * the query a 0, so the nearest in squared distance has the greatest dot product. N only grows; a vector longer than N
  * raises it, and nodes inserted before keep their old augmentation until a rebuild.
@@ -86,6 +87,8 @@ public final class HnswGraph implements NearestIndex {
     private final double levelMult;
     private final List<Node> nodes = new ArrayList<>();
     private final Map<Id, Integer> live = new HashMap<>();
+    /** The unlinked nodes: zero vectors in {@code cosine} or {@code l2_unit}, which no distance places. */
+    private final List<Integer> unplaced = new ArrayList<>();
     private int entry = -1;
     private int dead;
     private float maxNorm;
@@ -192,8 +195,12 @@ public final class HnswGraph implements NearestIndex {
         float[] nav = raw;
         switch (metric) {
             case COSINE, L2_UNIT -> {
-                if (coef == 0) {
-                    return;                          // no direction, no score in this metric
+                if (coef == 0) {                     // no direction, no distance: kept, but linked to nothing
+                    Node n = new Node(id, raw, nav, coef, norm, from, 0, m, m0);
+                    n.until = until;
+                    add(n);
+                    unplaced.add(nodes.size() - 1);
+                    return;
                 }
             }
             case DOT -> {
@@ -210,13 +217,7 @@ public final class HnswGraph implements NearestIndex {
         int level = Math.min(MAX_LEVEL, (int) Math.floor(-Math.log(1 - entropy.nextDouble()) * levelMult));
         Node n = new Node(id, raw, nav, coef, norm, from, level, m, m0);
         n.until = until;
-        int idx = nodes.size();
-        nodes.add(n);
-        if (until == null) {
-            live.put(id, idx);
-        } else {
-            dead++;
-        }
+        int idx = add(n);
         if (entry < 0) {
             entry = idx;
             return;
@@ -239,6 +240,18 @@ public final class HnswGraph implements NearestIndex {
         if (level > top) {
             entry = idx;
         }
+    }
+
+    /** Appends {@code n}, live or ended, and answers its index. */
+    private int add(Node n) {
+        int idx = nodes.size();
+        nodes.add(n);
+        if (n.until == null) {
+            live.put(n.id, idx);
+        } else {
+            dead++;
+        }
+        return idx;
     }
 
     /** Adds {@code to} to {@code from}'s links at layer {@code l}, shrinking them by the heuristic if they overflow. */
@@ -303,12 +316,11 @@ public final class HnswGraph implements NearestIndex {
      * Up to {@code want} entities whose vectors visible at {@code at} are nearest {@code query} in the graph's metric,
      * among those {@code accept} takes, nearest first. The beam holds {@code ef} accepted nodes, at least
      * {@code want}; nodes not accepted still steer it, so with a selective filter it widens until it has {@code ef}
-     * or has visited every node it can reach ({@link Found#exhausted}).
+     * or has visited every node it can reach ({@link Found#exhausted}). The zero vectors of a {@code cosine} or
+     * {@code l2_unit} graph come apart ({@link Found#unplaced}). A zero query there has no direction, so the graph has
+     * no order to give: it answers nothing, and its caller, short of {@code k}, searches flat.
      */
     public Found search(Vec query, int ef, int want, Timestamp at, Predicate<Id> accept) {
-        if (entry < 0) {
-            return new Found(List.of(), 0, true);
-        }
         float[] raw = query.widened();
         float norm = (float) Math.sqrt(Kernels.squaredNorm(raw));
         float coef = norm == 0 ? 0 : 1f / norm;
@@ -319,6 +331,16 @@ public final class HnswGraph implements NearestIndex {
             }
         } else if (metric == ScoreMode.DOT) {
             nav = java.util.Arrays.copyOf(raw, dims + 1);
+        }
+        List<Id> apart = new ArrayList<>();
+        for (int i : unplaced) {
+            Node n = nodes.get(i);
+            if (n.visibleAt(at) && accept.test(n.id)) {
+                apart.add(n.id);
+            }
+        }
+        if (entry < 0) {
+            return new Found(List.of(), unplaced.size(), true, apart);
         }
         int ep = entry;
         for (int l = nodes.get(entry).level(); l > 0; l--) {
@@ -332,7 +354,7 @@ public final class HnswGraph implements NearestIndex {
         for (int i = 0; i < found.size() && i < want; i++) {
             ids.add(nodes.get(found.get(i).node()).id);
         }
-        return new Found(ids, visited[0], exhausted[0]);
+        return new Found(ids, visited[0] + unplaced.size(), exhausted[0], apart);
     }
 
     /** From {@code ep}, the nearest node at layer {@code l} by greedy descent. */
@@ -460,13 +482,15 @@ public final class HnswGraph implements NearestIndex {
     // ---- its file (slice 4 plan §7.5) ----
 
     /** The format {@link #save} writes. */
-    static final int FORMAT = 1;
+    static final int FORMAT = 2;
 
     /**
      * Writes the graph, format {@value #FORMAT}: the format; the metric, dimensions, m and efConstruction; the
      * largest norm and the norm at build; the entry point; the node count; then each node in insertion order: entity
      * ID, from, until (if any), level, elements as float bits, for {@code dot} its augmentation, and its links per
-     * layer. The coefficient and norm are computed again on load, by the same kernel, so they are the same bits.
+     * layer. In {@code cosine} and {@code l2_unit}, a zero vector is a node of level 0 with no links, which no node
+     * links to (format 1 left them out, so a file of it is rebuilt). The coefficient and norm are computed again on
+     * load, by the same kernel, so they are the same bits.
      * Checksums and blocks are the caller's.
      */
     @Override
@@ -530,9 +554,10 @@ public final class HnswGraph implements NearestIndex {
         g.normAtBuild = in.readFloat();
         int entry = in.readInt();
         int count = in.readInt();
-        if (count < 0 || entry < -1 || entry >= count || (count > 0) != (entry >= 0)) {
+        if (count < 0 || entry < -1 || entry >= count || (count == 0 && entry >= 0)) {
             throw new java.io.IOException("an HNSW file of " + count + " nodes with entry " + entry);
         }
+        BitSet zero = new BitSet(count);
         for (int idx = 0; idx < count; idx++) {
             Id id = new Id(in.readLong(), in.readLong());
             Timestamp from = readTs(in);
@@ -569,6 +594,13 @@ public final class HnswGraph implements NearestIndex {
                 n.counts[l] = c;
             }
             g.nodes.add(n);
+            if (coef == 0 && (metric == ScoreMode.COSINE || metric == ScoreMode.L2_UNIT)) {
+                if (level != 0 || n.counts[0] != 0 || idx == entry) {
+                    throw new java.io.IOException("zero vector " + idx + " placed in a " + metric.text() + " graph");
+                }
+                g.unplaced.add(idx);
+                zero.set(idx);
+            }
             if (until == null) {
                 if (g.live.put(id, idx) != null) {
                     throw new java.io.IOException("entity " + id + " has two live nodes");
@@ -583,8 +615,15 @@ public final class HnswGraph implements NearestIndex {
                     if (g.nodes.get(n.links[l][i]).level() < l) {
                         throw new java.io.IOException("a link at layer " + l + " to a node below it");
                     }
+                    if (zero.get(n.links[l][i])) {
+                        throw new java.io.IOException("a link to zero vector " + n.links[l][i]);
+                    }
                 }
             }
+        }
+        if ((entry >= 0) != (g.unplaced.size() < count)) {
+            throw new java.io.IOException("an HNSW file of " + count + " nodes, " + g.unplaced.size()
+                    + " of them zero vectors, with entry " + entry);
         }
         g.entry = entry;
         return g;

@@ -13,8 +13,10 @@ import dev.vexelray.knowledge.api.vector.EmbeddingState;
 import dev.vexelray.knowledge.api.vector.ScoreMode;
 import dev.vexelray.knowledge.api.vector.Vec;
 import dev.vexelray.knowledge.expr.IrText;
+import dev.vexelray.knowledge.query.Physical;
 import dev.vexelray.knowledge.query.Planner;
 import dev.vexelray.knowledge.shard.ShardEngine;
+import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.knowledge.storage.io.FaultyFileIO;
 import dev.vexelray.knowledge.testkit.kb.Chunk;
 import dev.vexelray.knowledge.testkit.kb.Chunk_;
@@ -26,6 +28,7 @@ import dev.vexelray.knowledge.testkit.kb.DocV2_;
 import dev.vexelray.knowledge.testkit.kb.Doc_;
 import dev.vexelray.knowledge.testkit.kb.KbSchema;
 import dev.vexelray.knowledge.testkit.kb.Meta_;
+import dev.vexelray.knowledge.txn.CheckpointPolicy;
 import dev.vexelray.knowledge.vector.Scoring;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -42,7 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Slice 4 plan §8.4, the vector fuzzer on flat: random vectors in three spaces (float32 and int8 over a hierarchical
+ * Slice 4 plan §8.3 and §8.4, the vector fuzzer: random vectors in three spaces (float32 and int8 over a hierarchical
  * type, float16 over a type and an edge type), with zero vectors, duplicates and near ties, some entities without
  * one; random nearest searches over scans, filters, subtrees and traversals, in each mode, {@code k} from 1 past the
  * row count; similarity in filters and sorts. The oracle runs each search's input without it, through the engine
@@ -50,6 +53,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * best first, ties by ID. Every flat path the chooser can force must give exactly that, score for score. An HNSW
  * path (§8.4) must agree on every row it returns, score and visibility, in order, give {@code k} whenever {@code k}
  * qualify, and find at least 95 % of the reference's rows over all its searches; one that falls back is flat, and exact.
+ * The same checks run under churn ({@link #churnOldSnapshotsAndRestarts()}): with the graph sometimes held behind
+ * the commits, at snapshots held across later changes, and across a restart that loads the indexes from their files.
  */
 final class VectorFuzzTest {
 
@@ -224,8 +229,7 @@ final class VectorFuzzTest {
         int worlds = 3;
         int searches = 600;
         Map<String, Integer> seen = new TreeMap<>();
-        long hnswWanted = 0;
-        long hnswFound = 0;
+        long[] recall = new long[2];
         for (int g = 0; g < worlds; g++) {
             LocalDriver driver = new LocalDriver();
             drivers.add(driver);
@@ -237,53 +241,222 @@ final class VectorFuzzTest {
             World w = grow(e, r, 6 + 5 * g);
             for (int n = 0; n < searches / worlds; n++) {
                 Search s = search(r, w);
-                String text = s.rel();
                 List<List<Object>> all;
                 try (Txn t = e.begin(TxnOptions.snapshot())) {
                     all = oracle(t, s);
                 }
-                List<List<Object>> want = all.subList(0, (int) Math.min(s.k(), all.size()));
-                int[] candidates = {1};
-                for (int k = 0; k < candidates[0]; k++) {
-                    int choice = k;
-                    Planner.Chooser chooser = cs -> {
-                        candidates[0] = Math.max(candidates[0], cs.size());
-                        return choice;
-                    };
-                    try (Txn t = e.begin(TxnOptions.snapshot(), chooser)) {
-                        String plan = t.explain(IrText.parseRel(text)).toString();
-                        QueryResult got = t.query(IrText.parseRel(text));
-                        String audit = got.audit().vectors().getFirst();
-                        if (plan.contains(" hnsw ") && !audit.contains("fell back")) {
-                            List<List<Object>> rows = ranked(got);
-                            assertEquals(want.size(), rows.size(), "k whenever k qualify: " + text + "\n" + plan);
-                            assertTrue(all.containsAll(rows), "a row not as the snapshot has it: " + text + "\n" + plan);
-                            List<List<Object>> sorted = new ArrayList<>(rows);
-                            sorted.sort(java.util.Comparator.comparingInt(all::indexOf));
-                            assertEquals(sorted, rows, "best first, ties by ID: " + text);
-                            hnswWanted += want.size();
-                            hnswFound += rows.stream().filter(want::contains).count();
-                            seen.merge("hnsw", 1, Integer::sum);
-                        } else {
-                            assertEquals(want, ranked(got), text + "\n" + plan + audit);
-                            seen.merge(audit.contains("fell back") ? "fell back" : plan.contains("flat space")
-                                    ? "flat space" : "flat input", 1, Integer::sum);
-                        }
-                        seen.merge(s.mode().text(), 1, Integer::sum);
-                        seen.merge(s.key() + (s.space().equals(s.key()) ? "" : " by base"), 1, Integer::sum);
-                        seen.merge(got.rows().size() < s.k() ? "fewer than k" : "k", 1, Integer::sum);
+                Forcing f = new Forcing();
+                for (f.choice = 0; f.choice < f.candidates; f.choice++) {
+                    try (Txn t = e.begin(TxnOptions.snapshot(), f)) {
+                        check(t, s, all, seen, recall);
                     }
                 }
             }
             similarity(e, r);
         }
-        assertTrue(hnswFound >= 0.95 * hnswWanted, "HNSW recall " + hnswFound + " of " + hnswWanted);
-        System.out.println("vector fuzzer: " + seen + ", HNSW found " + hnswFound + " of " + hnswWanted);
+        assertTrue(recall[1] >= 0.95 * recall[0], "HNSW recall " + recall[1] + " of " + recall[0]);
+        System.out.println("vector fuzzer: " + seen + ", HNSW found " + recall[1] + " of " + recall[0]);
         for (String what : List.of("flat space", "flat input", "hnsw", "dot", "cosine", "l2", "l2_unit", "doc@v1",
                 "doc@v1 by base", "doc@v2", "meta@v1", "fewer than k", "k")) {
             assertTrue(seen.getOrDefault(what, 0) >= 10, what + " too rarely: " + seen);
         }
     }
+
+    /** A chooser that forces candidate {@link #choice} (or the last), and counts the most it was offered. */
+    static final class Forcing implements Planner.Chooser {
+        int choice;
+        int candidates = 1;
+
+        @Override
+        public int choose(List<Physical.Candidate> cs) {
+            candidates = Math.max(candidates, cs.size());
+            return Math.min(choice, cs.size() - 1);
+        }
+    }
+
+    /**
+     * Runs {@code s} in {@code t} and checks it against {@code all}, the reference at {@code t}'s snapshot: a flat path
+     * exactly; an HNSW path on every row it returns, in order, and {@code k} whenever {@code k} qualify. Adds its
+     * wanted and found rows to {@code recall}.
+     */
+    static void check(Txn t, Search s, List<List<Object>> all, Map<String, Integer> seen, long[] recall) {
+        String text = s.rel();
+        List<List<Object>> want = all.subList(0, (int) Math.min(s.k(), all.size()));
+        String plan = t.explain(IrText.parseRel(text)).toString();
+        QueryResult got = t.query(IrText.parseRel(text));
+        String audit = got.audit().vectors().getFirst();
+        if (plan.contains(" hnsw ") && !audit.contains("fell back")) {
+            List<List<Object>> rows = ranked(got);
+            assertEquals(want.size(), rows.size(), "k whenever k qualify: " + text + "\n" + plan);
+            assertTrue(all.containsAll(rows), "a row not as the snapshot has it: " + text + "\n" + plan);
+            List<List<Object>> sorted = new ArrayList<>(rows);
+            sorted.sort(Comparator.comparingInt(all::indexOf));
+            assertEquals(sorted, rows, "best first, ties by ID: " + text);
+            recall[0] += want.size();
+            recall[1] += rows.stream().filter(want::contains).count();
+            seen.merge(audit.endsWith("tail 0") ? "hnsw" : "hnsw with a tail", 1, Integer::sum);
+        } else {
+            assertEquals(want, ranked(got), text + "\n" + plan + audit);
+            seen.merge(audit.contains("fell back") ? "fell back" : plan.contains("flat space")
+                    ? "flat space" : "flat input", 1, Integer::sum);
+        }
+        seen.merge(s.mode().text(), 1, Integer::sum);
+        seen.merge(s.key() + (s.space().equals(s.key()) ? "" : " by base"), 1, Integer::sum);
+        seen.merge(got.rows().size() < s.k() ? "fewer than k" : "k", 1, Integer::sum);
+    }
+
+    /** A snapshot held across churn: its searches and the reference each had when it was taken. */
+    record Held(Txn txn, Forcing chooser, List<Search> searches, List<List<List<Object>>> wants) {
+    }
+
+    /**
+     * Slice 4 plan §8.3 in the fuzzer: churn between searches (re-embeddings, unembeddings, deletes and new rows, under
+     * a checkpoint policy that writes index files as it goes); snapshots taken before it, held across one or more rounds
+     * of it and searched again, which must still find exactly what the reference found when they were taken,
+     * superseded vectors and deleted rows included; and a restart mid-world, after which the indexes come back from
+     * their files and catch up from the log. Every search is checked by every path, as in
+     * {@link #everyPathRanksAsTheReference()}.
+     */
+    @Test
+    void churnOldSnapshotsAndRestarts() throws java.io.IOException {
+        ShardSettings settings = EngineTest.SETTINGS.with(new CheckpointPolicy(10, Long.MAX_VALUE));
+        Map<String, Integer> seen = new TreeMap<>();
+        long[] recall = new long[2];
+        int loaded = 0;
+        for (int g = 0; g < 3; g++) {
+            FaultyFileIO io = new FaultyFileIO();
+            ShardEngine e = open(io, settings);
+            assertTrue(e.register(KbSchema.INSTANCE).committed());
+            assertTrue(e.ddl(Ddl.setEmbeddingState("doc@v1", EmbeddingState.DEFAULT)).committed());
+            Random r = new Random(707 + g);
+            World w = grow(e, r, 14 + 4 * g);
+            List<Held> held = new ArrayList<>();
+            for (int round = 0; round < 12; round++) {
+                if (round == 6) {                                    // a restart: no snapshot outlives it
+                    held.forEach(h -> h.txn().close());
+                    held.clear();
+                    open.remove(e);
+                    e.close();
+                    e = open(io, settings);
+                    assertTrue(e.register(KbSchema.INSTANCE).committed());
+                    seen.merge("restarted", 1, Integer::sum);
+                }
+                Forcing hf = new Forcing();
+                Held h = new Held(e.begin(TxnOptions.snapshot(), hf), hf, new ArrayList<>(), new ArrayList<>());
+                for (int n = 0; n < 4; n++) {
+                    Search s = search(r, w);
+                    h.searches().add(s);
+                    h.wants().add(oracle(h.txn(), s));
+                }
+                held.add(h);
+                boolean behind = r.nextBoolean();                  // the graph held behind the churn: a tail
+                drivers.getLast().hold("vectors", behind);
+                churn(e, r, w, seen);
+                for (int n = 0; n < 12; n++) {
+                    Search s = search(r, w);
+                    List<List<Object>> all;
+                    try (Txn t = e.begin(TxnOptions.snapshot())) {
+                        all = oracle(t, s);
+                    }
+                    Forcing f = new Forcing();
+                    for (f.choice = 0; f.choice < f.candidates; f.choice++) {
+                        try (Txn t = e.begin(TxnOptions.snapshot(), f)) {
+                            check(t, s, all, seen, recall);
+                        }
+                    }
+                }
+                for (java.util.Iterator<Held> it = held.iterator(); it.hasNext(); ) {
+                    Held x = it.next();
+                    for (int i = 0; i < x.searches().size(); i++) {
+                        Map<String, Integer> was = new TreeMap<>();
+                        x.chooser().candidates = 1;
+                        Forcing f = x.chooser();
+                        for (f.choice = 0; f.choice < f.candidates; f.choice++) {
+                            check(x.txn(), x.searches().get(i), x.wants().get(i), was, recall);
+                        }
+                        boolean graph = was.containsKey("hnsw") || was.containsKey("hnsw with a tail");
+                        seen.merge(graph ? "old snapshot hnsw" : "old snapshot flat", 1, Integer::sum);
+                    }
+                    if (x != h && r.nextInt(3) == 0) {
+                        x.txn().close();
+                        it.remove();
+                    }
+                }
+                drivers.getLast().hold("vectors", false);
+            }
+            held.forEach(x -> x.txn().close());
+            assertEquals(2, e.shard().vectors().loads(), "after the restart, doc@v1 and doc@v2 from their files");
+            assertEquals(0, e.shard().vectors().builds(), "and none rebuilt");
+            loaded += e.shard().vectors().loads();
+        }
+        assertTrue(recall[1] >= 0.95 * recall[0], "HNSW recall " + recall[1] + " of " + recall[0]);
+        System.out.println("vector churn: " + seen + ", HNSW found " + recall[1] + " of " + recall[0] + ", "
+                + loaded + " indexes loaded from files");
+        for (String what : List.of("flat space", "flat input", "old snapshot hnsw", "old snapshot flat",
+                "hnsw with a tail", "re-embedded", "unembedded", "deleted", "inserted", "fewer than k", "k")) {
+            assertTrue(seen.getOrDefault(what, 0) >= 10, what + " too rarely: " + seen);
+        }
+    }
+
+    ShardEngine open(FaultyFileIO io, ShardSettings settings) throws java.io.IOException {
+        LocalDriver driver = new LocalDriver();
+        drivers.add(driver);
+        ShardEngine e = ShardEngine.open(io, settings, driver);
+        open.add(e);
+        return e;
+    }
+
+    /** One commit of churn: re-embeddings in each space, unembeddings where a version allows it, deletes, new chunks. */
+    static void churn(ShardEngine e, Random r, World w, Map<String, Integer> seen) {
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            for (int n = 4 + r.nextInt(10); n > 0; n--) {
+                Ref<Chunk> c = w.chunks().get(r.nextInt(w.chunks().size()));
+                Ref<Doc> d = w.docs().get(r.nextInt(w.docs().size()));
+                switch (r.nextInt(8)) {
+                    case 0, 1 -> {
+                        t.embed(DocV1_.SPACE, c, vec(r, ElementType.FLOAT32, 4), null);
+                        seen.merge("re-embedded", 1, Integer::sum);
+                    }
+                    case 2 -> {
+                        t.embed(DocV2_.SPACE, c, vec(r, ElementType.INT8, 8), null);
+                        seen.merge("re-embedded", 1, Integer::sum);
+                    }
+                    case 3 -> {
+                        t.unembed(DocV2_.SPACE, c);
+                        seen.merge("unembedded", 1, Integer::sum);
+                    }
+                    case 4 -> {
+                        if (r.nextBoolean()) {
+                            t.embed(Meta_.SPACE_DOC, d, vec(r, ElementType.FLOAT16, 3), null);
+                            seen.merge("re-embedded", 1, Integer::sum);
+                        } else {
+                            t.unembed(Meta_.SPACE_DOC, d);
+                            seen.merge("unembedded", 1, Integer::sum);
+                        }
+                    }
+                    case 5 -> {
+                        if (w.chunks().size() > 8) {
+                            t.delete(c);
+                            w.chunks().remove(c);
+                            seen.merge("deleted", 1, Integer::sum);
+                        }
+                    }
+                    default -> {
+                        Ref<Chunk> x = t.newRef(Chunk_.TYPE);
+                        t.put(new Chunk(x, d, "t" + r.nextInt(3), r.nextInt(6)));
+                        t.embed(DocV1_.SPACE, x, vec(r, ElementType.FLOAT32, 4), null);
+                        if (r.nextBoolean()) {
+                            t.embed(DocV2_.SPACE, x, vec(r, ElementType.INT8, 8), null);
+                        }
+                        w.chunks().add(x);
+                        seen.merge("inserted", 1, Integer::sum);
+                    }
+                }
+            }
+            assertTrue(t.commit(CommitOptions.none()).committed());
+        }
+    }
+
 
     /** Similarity in a filter and in a sort, against the reference over every chunk. */
     static void similarity(ShardEngine e, Random r) {

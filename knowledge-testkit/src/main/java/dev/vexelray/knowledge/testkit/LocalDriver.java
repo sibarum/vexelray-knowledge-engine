@@ -19,6 +19,7 @@ public final class LocalDriver implements Driver {
     private final List<Thread> threads = new ArrayList<>();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private volatile boolean running;
+    private final java.util.Set<String> held = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public LocalDriver() {
         this(100_000);
@@ -40,13 +41,25 @@ public final class LocalDriver implements Driver {
     private void loop(Step s) {
         while (running) {
             try {
-                if (!s.step()) {
+                if (held.contains(s.name()) || !s.step()) {
                     LockSupport.parkNanos(idleNanos);
                 }
             } catch (Throwable t) {
                 failure.compareAndSet(null, t);
                 running = false;
             }
+        }
+    }
+
+    /**
+     * Holds the step named {@code name} back, or lets it go again: a held step does no work until released, so a
+     * test can keep, say, the vector step behind the commits.
+     */
+    public void hold(String name, boolean hold) {
+        if (hold) {
+            held.add(name);
+        } else {
+            held.remove(name);
         }
     }
 

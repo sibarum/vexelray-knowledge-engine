@@ -53,13 +53,19 @@ final class HnswFileTest {
         return Timestamp.ofMicros(1_000 + i);
     }
 
-    /** Puts, re-puts and removes {@code from} to {@code to}, the same for any seed of {@code r}. */
+    /**
+     * Puts, some of them zero vectors, re-puts and removes {@code from} to {@code to}, the same for any seed of
+     * {@code r}.
+     */
     static void changes(HnswGraph g, Random r, int from, int to) {
         for (int i = from; i < to; i++) {
             int which = r.nextInt(Math.max(1, i / 2 + 1));
             float[] v = new float[DIMS];
             for (int d = 0; d < DIMS; d++) {
                 v[d] = (float) r.nextGaussian() * (1 + r.nextInt(3));
+            }
+            if (r.nextInt(12) == 0) {
+                v = new float[DIMS];                         // a zero vector: unlinked in cosine and l2_unit
             }
             if (i > 20 && r.nextInt(10) == 0) {
                 g.remove(id(which), ts(i));
@@ -103,7 +109,10 @@ final class HnswFileTest {
             changes(h, new Random(2), 300, 500);
             assertTrue(h.sameAs(g), metric + ": the same after the same changes");
             Vec q = Vec.float32(1, 0, 0, 0, 0, 0, 0, 1);
-            assertEquals(g.search(q, 20, ts(450), x -> true).ids(), h.search(q, 20, ts(450), x -> true).ids());
+            assertEquals(g.search(q, 20, ts(450), x -> true), h.search(q, 20, ts(450), x -> true));
+            boolean unit = metric == ScoreMode.COSINE || metric == ScoreMode.L2_UNIT;
+            assertEquals(unit, !h.search(q, 20, ts(450), x -> true).unplaced().isEmpty(),
+                    metric + ": zero vectors kept apart only where the metric cannot place them");
             assertEquals(g.visible(ts(250)).keySet(), h.visible(ts(250)).keySet());
         }
     }

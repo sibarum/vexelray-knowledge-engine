@@ -121,10 +121,12 @@ public final class VectorIndexes {
      *
      * @param ids       the graph's answers, accepted, nearest first in its metric
      * @param tail      the entities the graph left out, to be scored flat at the snapshot
+     * @param unplaced  accepted entities the graph holds but cannot place in its metric (zero vectors under
+     *                  {@code cosine} or {@code l2_unit}), to be scored like the tail
      * @param visited   the nodes it looked at
      * @param exhausted whether it ran out of nodes rather than filling its beam
      */
-    public record Hits(List<Id> ids, Set<Id> tail, int visited, boolean exhausted) {
+    public record Hits(List<Id> ids, Set<Id> tail, List<Id> unplaced, int visited, boolean exhausted) {
     }
 
     /** How many changes the step applies at a time, at least: a commit is never split. */
@@ -618,7 +620,7 @@ public final class VectorIndexes {
                 }
             }
             NearestIndex.Found f = g.search(query, beam, at, id -> !tail.contains(id) && accept.test(id));
-            return new Hits(f.ids(), Set.copyOf(tail), f.visited(), f.exhausted());
+            return new Hits(f.ids(), Set.copyOf(tail), f.unplaced(), f.visited(), f.exhausted());
         } finally {
             ti.lock.readLock().unlock();
         }
