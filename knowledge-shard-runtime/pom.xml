@@ -31,5 +31,34 @@
             <groupId>dev.vexelray.runtime</groupId>
             <artifactId>vexelray-runtime-core</artifactId>
         </dependency>
+        <dependency>
+            <groupId>sibarum.intrabuf</groupId>
+            <artifactId>intrabuf-runtime</artifactId>
+        </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <!-- The runtime's processor checks the parts here as it will in a runtime that lists them; the
+                         intrabuf processor writes Wake's codec, which a runtime's wiring names. -->
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>dev.vexelray.runtime</groupId>
+                            <artifactId>vexelray-runtime-processor</artifactId>
+                            <version>${vexelray.runtime.version}</version>
+                        </path>
+                        <path>
+                            <groupId>sibarum.intrabuf</groupId>
+                            <artifactId>intrabuf-processor</artifactId>
+                            <version>${intrabuf.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
 </project>

@@ -1,6 +1,6 @@
 # Slice R: the shard on `vexelray-runtime`
 
-Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
+Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04, W2 2026-12-05. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
 the shard hosted by `vexelray-runtime` daemons. It is also where the runtime's own milestone R6
 ([clean-slate.md](../../../vexelray-runtime/docs/plans/clean-slate.md) §4.1) starts. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
@@ -91,7 +91,7 @@ outside is behind interfaces, and every file format is versioned and checksummed
 ## 4. Decisions for this slice
 
 **Ruled as recommended** (the author, 2026-11-30): each row's right-hand column is now the decision. R-6's frame
-value is still to be measured (W2), and recorded here.
+value was measured in W2: **100 µs** (the W2 notes in §10 give the numbers).
 
 | | Question | Decision |
 |---|---|---|
@@ -117,7 +117,9 @@ Found while drafting this slice. None blocks it. G2 is recorded in the runtime's
 | **G1** | **A daemon's long step.** A merge in the compactor can run for seconds, so the watchdog's default `busy` would report it. | The compactor sets `busy` on its `@Daemon`, and its step is bounded by `StoreConfig` as today. Nothing to build. |
 | **G2** | **A spawn count chosen at launch.** `@Spawn` is fixed at compile time, but architecture.md §11.0 has "eight shard replicas" as eight runtimes on one machine. | One shard per server. **Ruled** (the runtime's Q22, 2026-11-30), not built: `@Spawn(count = n)`, set at launch by `spawn.<name>.count`; instances `<name>-0` to `<name>-<n-1>`, each given its own settings by placeholder (`--knowledge.dir=data/{instance}`); a state carried up from them keyed, so `ShardStatus` is keyed by instance when M9 counts shards. |
 | **G3** | **The engine needs the runtime installed locally.** The runtime and atchung are unpushed snapshots: the runtime's link depends on elektro-Q's fix in atchung `eab9c31`. | W0 builds both with `mvn install` before the engine takes a dependency on them, as CLAUDE.md says for cross-repo work. |
-| **G4** | **One library of parts, two entries** (the runtime's Q9, still open). `knowledge-shard-runtime` has no entry, and the shard replica's and the acceptance binary's runtimes each list its starter. | This slice is the first real use of Q9's shape, and confirms it or finds what is wrong with it. |
+| **G4** | **One library of parts, two entries** (the runtime's Q9, still open). `knowledge-shard-runtime` has no entry, and the shard replica's and the acceptance binary's runtimes each list its starter. | This slice is the first real use of Q9's shape, and confirms it or finds what is wrong with it. W2 found G5 and G6. |
+| **G5** | **A state topic from a library read as an edge** (found in W2). The processor read a topic's kind only from its initializer, which a class file does not keep, so `Wake`'s key filters were refused in the runtime that lists the starter. | **Fixed in the runtime** (the author, 2026-12-05: fix it there, not around it): `@TopicKind(KEYED_STATE)` on the topic constant, read from the class file and checked against the initializer where the source is seen. |
+| **G6** | **A daemon's key filter generated to nothing** (found in W2). `@Subscribe(key = ...)` on a daemon passed the checks, but the wiring subscribed every key, and atchung's `Pump` had no key filter, so every step daemon heard every step's wakes. | **Fixed in atchung and the runtime**, as G5: `Pump.subscribe(..., keys)` never queues another key, so it never wakes the daemon; `Daemons.mailbox(..., stop, keys)` and the generator pass a daemon's keys. |
 
 This slice raises neither of the runtime's Q18 (quiescence over daemons) nor Q19 (snapshot reads across daemons).
 Its daemons share one `Shard`, and its snapshots are the shard's own. Both arrive with M8 and M9.
@@ -310,6 +312,61 @@ As built in W1 (2026-12-04):
     shard calls no step for 200 ms. With the builder's future wake planted out, the online build stalls until its
     30 s timeout; with the vector wake out, the graphs fall behind the rows.
   - The slice 1–4 suites run unchanged on `LocalDriver`, which ignores wakes.
+
+As built in W2 (2026-12-05):
+
+- **The step daemons** in `knowledge-shard-runtime`: `SequencerDaemon`, `FlusherDaemon`, `CompactorDaemon`,
+  `BuilderDaemon` and `VectorsDaemon`, named after their steps (`vexel-daemon-sequencer` and so on), on a shared
+  `StepDaemon`. Each takes the `@Local Shard`, picks its step by name, and hears `Wake` filtered to its own key. A wake
+  calls the step once; a step that reports more work sends its own wake, which its frame turns into the next frame's
+  call (R-6). Each also calls its step once as it starts: the shard wakes every step as it opens, but it opens in a
+  provider, before any mailbox exists, and a wake nobody hears is dropped. A step that throws throws out of the
+  delivery, which the runtime's fault policy handles.
+- **`Wake`**: `@IntrabufMessage(name = "knowledge.Wake")`, its topic `@Local` and a state keyed by step, marked
+  `@TopicKind(KEYED_STATE)` (G5). `knowledge-shard-runtime` runs the runtime's and intrabuf's processors.
+- **The timer (R-7)**: `CompactorDaemon` and `VectorsDaemon` take the runtime's `@Local Timer` and send their own wake
+  every `knowledge.compact.every` and `knowledge.vectors.every` (both `10s`), from `started` to `stopping`. The
+  vector step's tick is for its checkpoint by age. Both declare `stall` and `busy` of `5m` (G1): a merge or a whole
+  HNSW build runs in one call.
+- **The sequencer's frame (R-6): 100 µs**, measured by `CommitLatencyTest` on Windows. It holds a `LocalDriver`
+  shard and the shard-replica runtime open at once, with default settings on real directories, so every commit
+  forces the log. It measures them in three alternating rounds, so a stall of the shared disk lands on both: a lone
+  commit's latency pooled over 3,000 commits, and a 16-thread storm's best round. Four runs at 100 µs:
+
+  | | Lone commit, median | Storm |
+  |---|---|---|
+  | `LocalDriver` | 1.87–1.90 ms | 8,496–10,215 commits/s |
+  | Daemons, 100 µs | 1.87–1.96 ms (at most +0.08 ms) | 9,406–10,239 commits/s (92–120%) |
+  | Daemons, 1 ms (two runs) | 2.10–2.26 ms (+0.13 to +0.32 ms) | 73% and 93% |
+
+  At 1 ms every forced batch is followed by a millisecond with nothing taken, which a storm feels. Back to back is
+  not open to it: a daemon that wakes itself is a loop, and the runtime refuses it unpaced (Q20). Run one host after
+  the other, the storm varied by a factor of two between runs, so the alternation is what makes §1 item 4's 10% a
+  fair test. The test asserts both bounds.
+- **`ShardStarter`** provides `IndexPlugin` (the B-tree), `Wakeup` (a sender of `Wake`, safe from any thread), the
+  `ShardSettings`, the `Shard` (opened in `knowledge.dir`, a failure thrown out of its recipe) and the `Engine`, a
+  `ShardEngine` over the shard. It lists the five daemons. `All<IndexPlugin>` fills `ShardSettings.indexes`. The
+  runtime closes the shard after the daemons have stopped.
+- **Settings (R-10)**, each with the engine's default: `knowledge.dir` (`data`), `knowledge.maxOffset` (`500ms`),
+  `knowledge.retention` (`5m`), `knowledge.generator` (`1`), `knowledge.compact.every`, `knowledge.vectors.every`;
+  `knowledge.store.memtableBytes`, `.blockBytes`, `.compactionWidth`, `.sizeRatio`, `.maxSegments` and
+  `.logSegmentBytes`; `knowledge.sequencer.deadline` (`10s`) and `.maxBatch` (`1000`). Durations are spelled as the
+  runtime spells a frame (`Durations`).
+- **Found and fixed on the way:** G5 and G6 (§5), in the runtime (`@TopicKind`, the daemon's keys through
+  `Daemons.mailbox` and the generator; `25cdb0b`) and in atchung (`Pump.subscribe` with keys; `3c4fdb0`), each
+  committed on `develop` and installed again before the engine built on them.
+- **Shown by**, in `knowledge-server`, running the shard-replica runtime in the test's JVM (`Hosted`, a spawned
+  headless host, its parts read through `ShardReplicaWiring`):
+  - `StepDaemonsTest`: each step called once as its daemon starts. Then a workload (2,000 rows, flushes and
+    compactions on small memtables, an online index build) committed on wakes alone. Then ten idle seconds call no
+    step (§1 item 2). Then an orderly close, status 0, and a restart that has every row and index entry. With the
+    rewake planted out, the online build stalls until it times out.
+  - The timer, at 50 ms, calls the compactor at least five times a second and no other step. This test caught G6:
+    each tick had called every step.
+  - `CommitLatencyTest`: §1 item 4, as above.
+  - `DurationsTest` in `knowledge-shard-runtime`.
+- **Not yet:** `ShardStatus` and the server (W4); the suites through `Runtimes` (W3); the acceptance binary and native
+  (W5). The shard-replica runtime runs standalone and answers `--version` as at W0.
 
 ---
 

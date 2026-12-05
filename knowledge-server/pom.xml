@@ -26,6 +26,12 @@
             <groupId>dev.vexelray.runtime</groupId>
             <artifactId>vexelray-runtime-host</artifactId>
         </dependency>
+        <dependency>
+            <!-- LocalDriver, the baseline the daemons' commit latency is measured against (slice R §1, item 4). -->
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-testkit</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

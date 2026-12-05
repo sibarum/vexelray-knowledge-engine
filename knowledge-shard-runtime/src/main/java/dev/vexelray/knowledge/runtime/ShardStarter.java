@@ -1,16 +1,102 @@
 package dev.vexelray.knowledge.runtime;
 
+import dev.vexelray.knowledge.api.Engine;
+import dev.vexelray.knowledge.index.BTreeIndex;
+import dev.vexelray.knowledge.index.IndexPlugin;
+import dev.vexelray.knowledge.shard.ShardEngine;
+import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
+import dev.vexelray.knowledge.storage.log.LogConfig;
+import dev.vexelray.knowledge.storage.store.StoreConfig;
+import dev.vexelray.knowledge.txn.SequencerConfig;
+import dev.vexelray.knowledge.txn.Shard;
+import dev.vexelray.knowledge.txn.ShardSettings;
+import dev.vexelray.knowledge.txn.Wakeup;
+import dev.vexelray.runtime.api.All;
 import dev.vexelray.runtime.api.Configuration;
+import dev.vexelray.runtime.api.Provides;
+import dev.vexelray.runtime.api.Setting;
+import sibarum.atchung.Sender;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Path;
 
 /**
- * The shard's parts, for a runtime to list as a starter (slice R plan §6.3): in time, the {@code Shard} opened and
- * recovered before any daemon is built, the {@code Engine} over it, the {@code Wakeup}, the settings and the index
- * plugins, and the daemons that host the shard's steps. Empty at W0, where only the module and its place in the stack
- * are built.
+ * The shard's parts, for a runtime to list as a starter (slice R plan §6.3): the {@code Shard}, opened and recovered
+ * before any daemon is built (R-8); the {@code Engine} over it (R-2); the {@code Wakeup} that turns the shard's wakes
+ * into {@link Wake} messages (R-5); the settings (R-10); the index plugins, as {@code All<IndexPlugin>}; and the five
+ * daemons that host the shard's steps (R-4, §6.2).
+ *
+ * <p>The runtime closes the shard after every daemon has stopped, since it is a provided {@code AutoCloseable}; a
+ * recovery that fails throws out of its recipe, which fails the start.
  */
-@Configuration
+@Configuration(daemons = {SequencerDaemon.class, FlusherDaemon.class, CompactorDaemon.class, BuilderDaemon.class,
+        VectorsDaemon.class})
 public final class ShardStarter {
 
     public ShardStarter() {
+    }
+
+    /** The B-tree, the index kind every index is until an index definition names one (slice R, W1). */
+    @Provides
+    public IndexPlugin btree() {
+        return BTreeIndex.PLUGIN;
+    }
+
+    /**
+     * The shard's wakes as {@link Wake} messages, from whatever thread queued the work: a commit arrives from the thread
+     * that calls it. A state keyed by step, so a burst collapses and nothing blocks.
+     */
+    @Provides
+    public Wakeup wakeup(Sender<Wake> wakes) {
+        return step -> wakes.send(new Wake(step));
+    }
+
+    /**
+     * The shard's settings (R-10), each with the engine's default. Durations are spelled as the runtime's are
+     * ({@code 500ms}, {@code 5m}); sizes are bytes.
+     */
+    @Provides
+    public ShardSettings settings(@Setting(value = "knowledge.maxOffset", def = "500ms") String maxOffset,
+                                  @Setting(value = "knowledge.retention", def = "5m") String retention,
+                                  @Setting(value = "knowledge.generator", def = "1") int generator,
+                                  @Setting(value = "knowledge.store.memtableBytes", def = "67108864") long memtableBytes,
+                                  @Setting(value = "knowledge.store.blockBytes", def = "16384") int blockBytes,
+                                  @Setting(value = "knowledge.store.compactionWidth", def = "4") int compactionWidth,
+                                  @Setting(value = "knowledge.store.sizeRatio", def = "4") float sizeRatio,
+                                  @Setting(value = "knowledge.store.maxSegments", def = "16") int maxSegments,
+                                  @Setting(value = "knowledge.store.logSegmentBytes", def = "67108864") int logBytes,
+                                  @Setting(value = "knowledge.sequencer.deadline", def = "10s") String deadline,
+                                  @Setting(value = "knowledge.sequencer.maxBatch", def = "1000") int maxBatch,
+                                  All<IndexPlugin> indexes) {
+        ShardSettings d = ShardSettings.defaults();
+        LogConfig log = new LogConfig(logBytes, StoreConfig.DEFAULT.log().maxRecordBytes());
+        StoreConfig store = new StoreConfig(log, memtableBytes, blockBytes, compactionWidth, sizeRatio, maxSegments);
+        SequencerConfig s = SequencerConfig.DEFAULT;
+        SequencerConfig sequencer = new SequencerConfig(Durations.micros(deadline), s.idempotencyMicros(),
+                s.rankClampMicros(), maxBatch, s.cacheCapacity());
+        return new ShardSettings(d.clock(), store, sequencer, Durations.micros(maxOffset), Durations.micros(retention),
+                generator, d.waitMillis(), d.audit(), d.maxRows(), d.indexes(), d.vectorIndexes(), d.checkpoints())
+                .withIndexes(indexes.list());
+    }
+
+    /**
+     * The shard in {@code knowledge.dir}, opened and recovered here, before any daemon is built (R-8). Its opening wakes
+     * every step, before any daemon hears, so each daemon calls its step once as it starts.
+     */
+    @Provides
+    public Shard shard(@Setting(value = "knowledge.dir", def = "data") String dir, ShardSettings settings,
+                       Wakeup wakeup) {
+        try {
+            return Shard.open(new DirectoryFileIO(Path.of(dir)), settings, wakeup);
+        } catch (IOException e) {
+            throw new UncheckedIOException("could not open the shard in " + dir, e);
+        }
+    }
+
+    /** The engine over the shard (R-2): a value of this runtime only, for a daemon of it to take. */
+    @Provides
+    public Engine engine(Shard shard) {
+        return new ShardEngine(shard);
     }
 }
