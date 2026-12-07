@@ -31,6 +31,15 @@
             <groupId>dev.vexelray.runtime</groupId>
             <artifactId>vexelray-runtime-core</artifactId>
         </dependency>
+        <!-- The protocol the sessions answer (slice 5), and the accept end's peers they answer it to. -->
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-wire</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-link</artifactId>
+        </dependency>
         <dependency>
             <groupId>sibarum.intrabuf</groupId>
             <artifactId>intrabuf-runtime</artifactId>
@@ -43,14 +52,12 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
                 <configuration>
-                    <!-- The runtime's processor checks the parts here as it will in a runtime that lists them; the
-                         intrabuf processor writes Wake's codec, which a runtime's wiring names. -->
+                    <!-- The intrabuf processor writes Wake's codec, which a runtime's wiring names. The runtime's
+                         processor is not run here (slice 5, G6): it refuses a daemon that hears with a Peer in a module
+                         with no entry, as if it were a runtime with no accept end, so Sessions could not be compiled.
+                         Each runtime that lists these parts checks them all as it compiles its entry. Put back once
+                         the runtime checks a library of parts as the incomplete program it is. -->
                     <annotationProcessorPaths>
-                        <path>
-                            <groupId>dev.vexelray.runtime</groupId>
-                            <artifactId>vexelray-runtime-processor</artifactId>
-                            <version>${vexelray.runtime.version}</version>
-                        </path>
                         <path>
                             <groupId>sibarum.intrabuf</groupId>
                             <artifactId>intrabuf-processor</artifactId>

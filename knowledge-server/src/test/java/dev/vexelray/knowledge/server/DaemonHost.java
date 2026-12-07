@@ -21,6 +21,8 @@ import java.util.List;
  */
 public final class DaemonHost implements Hosts.Host {
 
+    private static final java.util.concurrent.atomic.AtomicLong NEXT = new java.util.concurrent.atomic.AtomicLong();
+
     public DaemonHost() {
     }
 
@@ -30,7 +32,9 @@ public final class DaemonHost implements Hosts.Host {
         String key = SuiteStarter.hand(io, settings);
         Runtimes.Running running;
         try {
-            running = Runtimes.of(wiring).launch("--suite.shard=" + key);
+            running = Runtimes.of(wiring).launch("--suite.shard=" + key,
+                    "--accept.clients.address=local:knowledge-daemons-" + ProcessHandle.current().pid() + "-"
+                            + NEXT.incrementAndGet());
         } finally {
             SuiteStarter.forget(key);
         }

@@ -1,0 +1,534 @@
+package dev.vexelray.knowledge.runtime;
+
+import dev.vexelray.knowledge.api.ColumnType;
+import dev.vexelray.knowledge.api.Engine;
+import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.Row;
+import dev.vexelray.knowledge.api.RowCursor;
+import dev.vexelray.knowledge.api.TableDef;
+import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.api.Txn;
+import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.api.query.QueryResult;
+import dev.vexelray.knowledge.txn.Shard;
+import dev.vexelray.knowledge.wire.Abandon;
+import dev.vexelray.knowledge.wire.Alter;
+import dev.vexelray.knowledge.wire.Began;
+import dev.vexelray.knowledge.wire.Begin;
+import dev.vexelray.knowledge.wire.CloseCursor;
+import dev.vexelray.knowledge.wire.Commit;
+import dev.vexelray.knowledge.wire.Delete;
+import dev.vexelray.knowledge.wire.Describe;
+import dev.vexelray.knowledge.wire.Described;
+import dev.vexelray.knowledge.wire.Done;
+import dev.vexelray.knowledge.wire.Embed;
+import dev.vexelray.knowledge.wire.Ended;
+import dev.vexelray.knowledge.wire.Explain;
+import dev.vexelray.knowledge.wire.Get;
+import dev.vexelray.knowledge.wire.Got;
+import dev.vexelray.knowledge.wire.IdBlock;
+import dev.vexelray.knowledge.wire.Ids;
+import dev.vexelray.knowledge.wire.Insert;
+import dev.vexelray.knowledge.wire.Inserted;
+import dev.vexelray.knowledge.wire.NextPage;
+import dev.vexelray.knowledge.wire.Page;
+import dev.vexelray.knowledge.wire.Planned;
+import dev.vexelray.knowledge.wire.Query;
+import dev.vexelray.knowledge.wire.Refused;
+import dev.vexelray.knowledge.wire.Register;
+import dev.vexelray.knowledge.wire.Reparent;
+import dev.vexelray.knowledge.wire.RowBytes;
+import dev.vexelray.knowledge.wire.Scan;
+import dev.vexelray.knowledge.wire.ScanIndex;
+import dev.vexelray.knowledge.wire.ScanUnder;
+import dev.vexelray.knowledge.wire.Snapshot;
+import dev.vexelray.knowledge.wire.SpaceAt;
+import dev.vexelray.knowledge.wire.Specs;
+import dev.vexelray.knowledge.wire.Unembed;
+import dev.vexelray.knowledge.wire.Update;
+import dev.vexelray.knowledge.wire.Vector;
+import dev.vexelray.knowledge.wire.VectorFound;
+import dev.vexelray.knowledge.wire.Wire;
+import dev.vexelray.runtime.api.Daemon;
+import dev.vexelray.runtime.api.Local;
+import dev.vexelray.runtime.api.Subscribe;
+import dev.vexelray.runtime.link.LinkState;
+import dev.vexelray.runtime.link.Peer;
+import dev.vexelray.runtime.link.PeerSender;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Supplier;
+
+/**
+ * The server's sessions (slice 5 plan §6.2, C-2): one per client linked to an accept end, holding its open
+ * transactions and cursors, and answering each request to the client that asked alone. A session is its link: it
+ * opens with the first request from a peer, and ends when the peer is lost or the end closes, abandoning what it held.
+ *
+ * <p>Requests for one session are handled in arrival order on this daemon's thread, so a {@code Txn} is touched by one
+ * thread at a time. A commit does not hold the thread: its outcome is sent when its future completes, from the thread
+ * that completes it, as a send from outside the daemon's round. A request that fails is answered with {@link Refused},
+ * carrying the {@code EngineException}'s text; what comes off the link is not trusted, so a malformed one is refused
+ * the same way.
+ *
+ * <p>Not yet as §6.2 drafts: queries and scans run on this thread, not on a query lane of their own, so a long one holds
+ * up the other sessions. A lane comes with W3, with the server that listens for clients over a network.
+ *
+ * <p>Paced back to back: a client waits for each answer, so a frame between batches would be paid on every request
+ * (30 Hz, about 33 ms, by the runtime's headless pacing).
+ */
+@Daemon(name = "sessions", frame = Daemon.BACK_TO_BACK)
+public final class Sessions {
+
+    /** How many requests may wait in a mailbox at once, from all sessions together. */
+    static final int MAILBOX = 4096;
+
+    /** What a session holds: its open transactions and cursors, by the numbers the client gave them. */
+    private static final class Session {
+        final Map<Long, Txn> txns = new HashMap<>();
+        final Map<Long, Cursor> cursors = new HashMap<>();
+    }
+
+    /** An open cursor: what is still to send, as pages. */
+    private interface Cursor extends AutoCloseable {
+        Page next(long id, long cursor, int rows);
+
+        @Override
+        void close();
+    }
+
+    private final Engine engine;
+    private final Shard shard;
+    private final PeerSender<Done> done;
+    private final PeerSender<Began> began;
+    private final PeerSender<Got> got;
+    private final PeerSender<Inserted> inserted;
+    private final PeerSender<Page> pages;
+    private final PeerSender<Planned> planned;
+    private final PeerSender<VectorFound> vectors;
+    private final PeerSender<Ended> ended;
+    private final PeerSender<Described> described;
+    private final PeerSender<IdBlock> blocks;
+    private final PeerSender<Refused> refused;
+    private final Map<Peer, Session> sessions = new HashMap<>();
+
+    public Sessions(@Local Engine engine, @Local Shard shard, PeerSender<Done> done, PeerSender<Began> began,
+                    PeerSender<Got> got, PeerSender<Inserted> inserted, PeerSender<Page> pages,
+                    PeerSender<Planned> planned, PeerSender<VectorFound> vectors, PeerSender<Ended> ended,
+                    PeerSender<Described> described, PeerSender<IdBlock> blocks, PeerSender<Refused> refused) {
+        this.engine = engine;
+        this.shard = shard;
+        this.done = done;
+        this.began = began;
+        this.got = got;
+        this.inserted = inserted;
+        this.pages = pages;
+        this.planned = planned;
+        this.vectors = vectors;
+        this.ended = ended;
+        this.described = described;
+        this.blocks = blocks;
+        this.refused = refused;
+    }
+
+    // ---- sessions ----
+
+    private Session session(Peer peer) {
+        return sessions.computeIfAbsent(peer, p -> new Session());
+    }
+
+    private Txn txn(Peer peer, long txn) {
+        Txn t = session(peer).txns.get(txn);
+        if (t == null) {
+            throw new EngineException("no open transaction " + txn + " in this session");
+        }
+        return t;
+    }
+
+    /**
+     * A session ends with its link: a peer lost, or the accept end closed. Its open transactions are abandoned, its
+     * cursors closed.
+     */
+    @Subscribe(capacity = MAILBOX)
+    public void link(LinkState state) {
+        if (state.state().equals(LinkState.LOST) || state.state().equals(LinkState.CLOSED)) {
+            sessions.entrySet().removeIf(e -> {
+                if (!e.getKey().name().equals(state.runtime())) {
+                    return false;
+                }
+                end(e.getValue());
+                return true;
+            });
+        }
+    }
+
+    private static void end(Session s) {
+        s.cursors.values().forEach(Cursor::close);
+        s.txns.values().forEach(t -> {
+            try {
+                t.close();
+            } catch (RuntimeException ignored) {
+                // abandoning what a lost client held: nothing to tell it
+            }
+        });
+        s.cursors.clear();
+        s.txns.clear();
+    }
+
+    /** Answers {@code id} with what {@code answer} gives, or with a refusal if it throws. */
+    private <T> void answer(Peer peer, long id, PeerSender<T> to, Supplier<T> answer) {
+        T reply;
+        try {
+            reply = answer.get();
+        } catch (RuntimeException e) {
+            refused.send(peer, Specs.refused(id, e));
+            return;
+        }
+        to.send(peer, reply);
+    }
+
+    // ---- transactions ----
+
+    @Subscribe(capacity = MAILBOX)
+    public void begin(Begin b, Peer from) {
+        answer(from, b.id(), began, () -> {
+            Session s = session(from);
+            if (s.txns.containsKey(b.txn())) {
+                throw new EngineException("transaction " + b.txn() + " is already open in this session");
+            }
+            Txn t = engine.begin(Specs.options(b));
+            Timestamp floor = Specs.timestamp(b.floor());
+            if (floor != null && t.snapshot().compareTo(floor) < 0) {
+                t.close();
+                throw new EngineException("the snapshot " + t.snapshot() + " is below the session's floor " + floor);
+            }
+            s.txns.put(b.txn(), t);
+            return new Began(b.id(), Specs.stamp(t.snapshot()));
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void snapshot(Snapshot s, Peer from) {
+        answer(from, s.id(), began, () -> new Began(s.id(), Specs.stamp(txn(from, s.txn()).snapshot())));
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void commit(Commit c, Peer from) {
+        Txn t;
+        try {
+            t = txn(from, c.txn());
+        } catch (RuntimeException e) {
+            refused.send(from, Specs.refused(c.id(), e));
+            return;
+        }
+        session(from).txns.remove(c.txn());
+        try {
+            t.commitAsync(Specs.options(c)).whenComplete((o, x) -> {
+                if (x != null) {
+                    Throwable cause = x instanceof java.util.concurrent.CompletionException && x.getCause() != null
+                            ? x.getCause() : x;
+                    refused.send(from, Specs.refused(c.id(), cause));
+                } else {
+                    ended.send(from, new Ended(c.id(), Specs.outcome(o)));
+                }
+            });
+        } catch (RuntimeException e) {
+            refused.send(from, Specs.refused(c.id(), e));
+        }
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void abandon(Abandon a, Peer from) {
+        answer(from, a.id(), done, () -> {
+            Txn t = session(from).txns.remove(a.txn());
+            if (t != null) {
+                t.close();
+            }
+            return new Done(a.id());
+        });
+    }
+
+    // ---- reads and writes ----
+
+    private List<ColumnType> types(String table) {
+        return engine.table(table).map(TableDef::types)
+                .orElseThrow(() -> new EngineException("table " + table + " does not exist"));
+    }
+
+    private List<ColumnType> typesOf(Id id) {
+        return shard.tableOf(id.classifier()).map(TableDef::types)
+                .orElseThrow(() -> new EngineException("no table has classifier " + id.classifier()));
+    }
+
+    /** The row of the request, checked against the table's types before it is decoded. */
+    private Row row(String table, RowBytes row) {
+        List<ColumnType> want = types(table);
+        if (!want.equals(Specs.types(row.types()))) {
+            throw new EngineException("a row of " + table + " has the types " + Specs.types(row.types())
+                    + ", not " + want);
+        }
+        return Specs.row(row);
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void get(Get g, Peer from) {
+        answer(from, g.id(), got, () -> new Got(g.id(), txn(from, g.txn()).get(g.table(), Specs.id(g.rowId()))
+                .map(r -> Specs.row(types(g.table()), r)).orElse(null)));
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void insert(Insert i, Peer from) {
+        answer(from, i.id(), inserted, () -> {
+            Txn t = txn(from, i.txn());
+            Row row = row(i.table(), i.row());
+            if (i.rowId() == null) {
+                return new Inserted(i.id(), Specs.id(t.insert(i.table(), row)));
+            }
+            Id id = Specs.id(i.rowId());
+            TableDef table = engine.table(i.table()).orElseThrow();
+            if (!shard.tableOf(id.classifier()).map(TableDef::name).equals(Optional.of(table.name()))) {
+                throw new EngineException(id + " is not an ID of " + i.table());
+            }
+            t.update(i.table(), id, row);
+            return new Inserted(i.id(), i.rowId());
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void update(Update u, Peer from) {
+        answer(from, u.id(), done, () -> {
+            txn(from, u.txn()).update(u.table(), Specs.id(u.rowId()), row(u.table(), u.row()));
+            return new Done(u.id());
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void delete(Delete d, Peer from) {
+        answer(from, d.id(), done, () -> {
+            txn(from, d.txn()).delete(d.table(), Specs.id(d.rowId()));
+            return new Done(d.id());
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void reparent(Reparent r, Peer from) {
+        answer(from, r.id(), done, () -> {
+            txn(from, r.txn()).reparent(Ref.of(Specs.id(r.rowId())), Ref.of(Specs.id(r.parent())));
+            return new Done(r.id());
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void embed(Embed e, Peer from) {
+        answer(from, e.id(), done, () -> {
+            txn(from, e.txn()).embed(e.table(), Specs.id(e.rowId()), e.key(), Specs.vec(e.vec()), e.instruction());
+            return new Done(e.id());
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void unembed(Unembed u, Peer from) {
+        answer(from, u.id(), done, () -> {
+            txn(from, u.txn()).unembed(u.table(), Specs.id(u.rowId()), u.key());
+            return new Done(u.id());
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void vector(Vector v, Peer from) {
+        answer(from, v.id(), vectors, () -> Specs.vectorFound(v.id(),
+                txn(from, v.txn()).vector(v.table(), Specs.id(v.rowId()), v.key())));
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void spaceAt(SpaceAt s, Peer from) {
+        answer(from, s.id(), described, () -> new Described(s.id(), null, null,
+                Specs.space(txn(from, s.txn()).embedding(s.name()).orElse(null))));
+    }
+
+    // ---- cursors ----
+
+    /** A scan's rows, read ahead by one so its last page says it is the last. */
+    private static final class RowsCursor implements Cursor {
+        private final RowCursor rows;
+        private final List<ColumnType> types;
+        private boolean ahead;
+
+        RowsCursor(RowCursor rows, List<ColumnType> types) {
+            this.rows = rows;
+            this.types = types;
+            this.ahead = rows.next();
+        }
+
+        @Override
+        public Page next(long id, long cursor, int max) {
+            Wire.PageFill fill = new Wire.PageFill(max);
+            List<RowBytes> out = new ArrayList<>();
+            List<byte[]> ids = new ArrayList<>();
+            while (ahead && !fill.full()) {
+                RowBytes row = Specs.row(types, rows.row());
+                byte[] rowId = Specs.id(rows.id());
+                out.add(row);
+                ids.add(rowId);
+                fill.add(row, rowId);
+                ahead = rows.next();
+            }
+            return new Page(id, cursor, out, ids, !ahead, List.of(), null, List.of(), List.of(), null);
+        }
+
+        @Override
+        public void close() {
+            rows.close();
+        }
+    }
+
+    /** A query's result, paged as it was asked for. */
+    private static final class ResultCursor implements Cursor {
+        private final ArrayDeque<Page> pages;
+
+        ResultCursor(List<Page> pages) {
+            this.pages = new ArrayDeque<>(pages);
+        }
+
+        @Override
+        public Page next(long id, long cursor, int max) {
+            Page p = pages.removeFirst();
+            return new Page(id, cursor, p.rows(), p.ids(), p.last(), p.columns(), p.types(), p.fetchedIds(),
+                    p.fetchedRows(), p.audit());
+        }
+
+        @Override
+        public void close() {
+            pages.clear();
+        }
+    }
+
+    /** Opens {@code cursor} in the session, and answers with its first page; one that is also its last closes it. */
+    private Page open(Peer from, long id, long cursor, int max, Supplier<Cursor> make) {
+        Session s = session(from);
+        if (s.cursors.containsKey(cursor)) {
+            throw new EngineException("cursor " + cursor + " is already open in this session");
+        }
+        Cursor c = make.get();
+        return page(s, c, id, cursor, max);
+    }
+
+    private static Page page(Session s, Cursor c, long id, long cursor, int max) {
+        Page p = c.next(id, cursor, max);
+        if (p.last()) {
+            c.close();
+            s.cursors.remove(cursor);
+        } else {
+            s.cursors.put(cursor, c);
+        }
+        return p;
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void scan(Scan sc, Peer from) {
+        answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(),
+                () -> new RowsCursor(txn(from, sc.txn()).scan(sc.table()), types(sc.table()))));
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void scanIndex(ScanIndex sc, Peer from) {
+        answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(), () -> {
+            TableDef table = shard.tableOfIndex(sc.index())
+                    .orElseThrow(() -> new EngineException("no index " + sc.index()));
+            return new RowsCursor(txn(from, sc.txn()).scanIndex(sc.index(), Specs.range(sc.range())), table.types());
+        }));
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void scanUnder(ScanUnder sc, Peer from) {
+        answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(),
+                () -> new RowsCursor(txn(from, sc.txn()).scanUnder(sc.table(), Specs.id(sc.ancestor())),
+                        types(sc.table()))));
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void query(Query q, Peer from) {
+        answer(from, q.id(), pages, () -> open(from, q.id(), q.cursor(), q.page(), () -> {
+            QueryResult r = txn(from, q.txn()).query(Specs.ir(q.ir()));
+            return new ResultCursor(Specs.pages(q.id(), q.cursor(), r, q.page(), this::typesOf));
+        }));
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void nextPage(NextPage n, Peer from) {
+        answer(from, n.id(), pages, () -> {
+            Session s = session(from);
+            Cursor c = s.cursors.get(n.cursor());
+            if (c == null) {
+                throw new EngineException("no open cursor " + n.cursor() + " in this session");
+            }
+            return page(s, c, n.id(), n.cursor(), n.page());
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void closeCursor(CloseCursor c, Peer from) {
+        answer(from, c.id(), done, () -> {
+            Cursor open = session(from).cursors.remove(c.cursor());
+            if (open != null) {
+                open.close();
+            }
+            return new Done(c.id());
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void explain(Explain e, Peer from) {
+        answer(from, e.id(), planned, () -> new Planned(e.id(),
+                Specs.plan(txn(from, e.txn()).explain(Specs.ir(e.ir())))));
+    }
+
+    // ---- the schema ----
+
+    @Subscribe(capacity = MAILBOX)
+    public void alter(Alter a, Peer from) {
+        answer(from, a.id(), ended, () -> new Ended(a.id(), Specs.outcome(engine.ddl(Specs.ddl(a)))));
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void register(Register r, Peer from) {
+        answer(from, r.id(), ended, () -> {
+            Outcome o = engine.register(Specs.definitions(r));
+            return new Ended(r.id(), Specs.outcome(o));
+        });
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void describe(Describe d, Peer from) {
+        answer(from, d.id(), described, () -> switch (d.kind()) {
+            case "table" -> new Described(d.id(), Specs.table(engine.table(d.name()).orElse(null)), null, null);
+            case "graph" -> new Described(d.id(), null, Specs.graph(engine.graph(d.name()).orElse(null)), null);
+            case "embedding" -> new Described(d.id(), null, null,
+                    Specs.space(engine.embedding(d.name()).orElse(null)));
+            case "classifier" -> new Described(d.id(), Specs.table(shard.tableOf(classifier(d.name())).orElse(null)),
+                    null, null);
+            case "index" -> new Described(d.id(), Specs.table(shard.tableOfIndex(d.name()).orElse(null)), null,
+                    null);
+            default -> throw new EngineException("no definition is of kind " + d.kind());
+        });
+    }
+
+    private static int classifier(String name) {
+        try {
+            return Integer.parseInt(name);
+        } catch (NumberFormatException e) {
+            throw new EngineException("a classifier is a number, not " + name);
+        }
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void ids(Ids i, Peer from) {
+        answer(from, i.id(), blocks, () -> new IdBlock(i.id(), i.table(), Specs.ids(shard.ids(i.table(), i.count()))));
+    }
+}

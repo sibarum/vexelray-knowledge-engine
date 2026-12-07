@@ -152,6 +152,8 @@ final class Samples {
                 new Unsubscribe(1, 500, 4),
                 new Stream(1, 500, KEY, s, List.of(new WriteSpec("member", id(), rowBytes()),
                         new WriteSpec("member", Specs.id(ID2), null))),
+                new Reparent(1, 500, 2, id(), Specs.id(ID2)),
+                new Snapshot(1, 500, 2),
                 new Done(1),
                 new Began(1, s),
                 new Got(1, rowBytes()),

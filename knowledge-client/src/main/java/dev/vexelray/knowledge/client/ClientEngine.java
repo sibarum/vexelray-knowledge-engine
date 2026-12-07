@@ -1,0 +1,235 @@
+package dev.vexelray.knowledge.client;
+
+import dev.vexelray.knowledge.api.Ddl;
+import dev.vexelray.knowledge.api.Definitions;
+import dev.vexelray.knowledge.api.EmbeddingDef;
+import dev.vexelray.knowledge.api.Engine;
+import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.GraphDef;
+import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.TableDef;
+import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.api.Txn;
+import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.api.entity.Schema;
+import dev.vexelray.knowledge.wire.Began;
+import dev.vexelray.knowledge.wire.Describe;
+import dev.vexelray.knowledge.wire.Described;
+import dev.vexelray.knowledge.wire.Ended;
+import dev.vexelray.knowledge.wire.Specs;
+import dev.vexelray.knowledge.wire.Wire;
+
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * The engine over a link (slice 5 plan §6.3): every call is a request through the client runtime's {@link ClientLink}
+ * and a wait for its reply, so an application calls it as it would call the engine in its own process.
+ *
+ * <p><b>Read-your-writes (§6.4).</b> The client keeps the highest commit timestamp it has seen, from its own commits
+ * and schema changes, and sends it with each begin as the session's floor; the server refuses a snapshot below it. So a
+ * transaction begun after a commit returned sees that commit, whichever server it reaches. A transaction begun at a
+ * trusted snapshot asks for a time it chose, and carries no floor.
+ *
+ * <p><b>Entities</b> are encoded and decoded here, with the codecs of the schema this client registered; the server
+ * has the tables. Stored table definitions are cached until this client changes the schema: a column another client
+ * adds is seen once this client registers or alters again, as a refused row tells it to.
+ *
+ * <p>Thread-safe: each call is its own request. A {@link Txn} is used by one thread at a time, as in process.
+ */
+public final class ClientEngine implements Engine {
+
+    /** How long a call waits for its reply by default, and the deadline its request carries. */
+    public static final long WITHIN_MILLIS = 60_000;
+
+    final ClientLink link;
+    final long within;
+    final int page;
+    final Entities entities = new Entities();
+    private final AutoCloseable onClose;
+    private final Map<String, TableDef> tables = new ConcurrentHashMap<>();
+    private final Map<Integer, TableDef> classifiers = new ConcurrentHashMap<>();
+    private final Map<String, TableDef> indexes = new ConcurrentHashMap<>();
+    private final AtomicReference<Timestamp> floor = new AtomicReference<>();
+    private final AtomicLong txns = new AtomicLong();
+    private final AtomicLong cursors = new AtomicLong();
+    private final AtomicBoolean closed = new AtomicBoolean();
+
+    /**
+     * The engine over {@code link}, whose runtime {@code onClose} stops.
+     *
+     * @param within how long a call waits for its reply, in milliseconds
+     * @param page   the rows a page of a scan or query holds (C-14)
+     */
+    public ClientEngine(ClientLink link, AutoCloseable onClose, long within, int page) {
+        this.link = link;
+        this.onClose = onClose;
+        this.within = within;
+        this.page = page;
+    }
+
+    /** The engine over {@code link} with the default deadline and page. */
+    public ClientEngine(ClientLink link, AutoCloseable onClose) {
+        this(link, onClose, WITHIN_MILLIS, Wire.PAGE_ROWS);
+    }
+
+    /**
+     * The engine over a client runtime launched from {@code wiring}, which {@code stop} stops. Launching it is the
+     * caller's for now (slice 5 plan G5): no production API yet launches a runtime in the background in process.
+     *
+     * @throws IllegalStateException if the runtime has not built its link
+     */
+    public static ClientEngine over(ClientRuntimeWiring wiring, AutoCloseable stop) {
+        ClientLink link = wiring.clientLink();
+        if (link == null) {
+            throw new IllegalStateException("the client runtime has not started");
+        }
+        return new ClientEngine(link, stop);
+    }
+
+    // ---- the floor ----
+
+    /** The highest commit timestamp this client has seen; null before its first. */
+    public Timestamp floor() {
+        return floor.get();
+    }
+
+    /** Raises the floor to what {@code o} committed at, if it committed. */
+    Outcome saw(Outcome o) {
+        Outcome c = o instanceof Outcome.Duplicate d ? d.original() : o;
+        if (c instanceof Outcome.Committed k && k.commitTs() != null) {
+            floor.accumulateAndGet(k.commitTs(), (a, b) -> a == null || b.compareTo(a) > 0 ? b : a);
+        }
+        return o;
+    }
+
+    long nextCursor() {
+        return cursors.incrementAndGet();
+    }
+
+    // ---- the schema ----
+
+    private void changed() {
+        tables.clear();
+        classifiers.clear();
+        indexes.clear();
+    }
+
+    @Override
+    public Outcome ddl(Ddl ddl) {
+        try {
+            return saw(Specs.outcome(link.ask(Ended.class, within, id -> Specs.alter(id, within, ddl)).outcome()));
+        } finally {
+            changed();
+        }
+    }
+
+    @Override
+    public Outcome register(Schema schema) {
+        Outcome o = register(Definitions.of(schema));
+        if (o.committed()) {
+            entities.add(schema.types(), schema.extensions());
+        }
+        return o;
+    }
+
+    @Override
+    public Outcome register(Definitions definitions) {
+        try {
+            return saw(Specs.outcome(link.ask(Ended.class, within, id -> Specs.register(id, within, definitions))
+                    .outcome()));
+        } finally {
+            changed();
+        }
+    }
+
+    private Described describe(String kind, String name) {
+        return link.ask(Described.class, within, id -> new Describe(id, within, kind, name));
+    }
+
+    @Override
+    public Optional<TableDef> table(String name) {
+        TableDef t = tables.get(name);
+        if (t != null) {
+            return Optional.of(t);
+        }
+        Optional<TableDef> found = Optional.ofNullable(Specs.table(describe("table", name).table()));
+        found.ifPresent(d -> tables.put(name, d));
+        return found;
+    }
+
+    /** The table {@code name}, which must exist. */
+    TableDef tableNamed(String name) {
+        return table(name).orElseThrow(() -> new EngineException("table " + name + " does not exist"));
+    }
+
+    /** The table whose rows have IDs of {@code classifier}. */
+    TableDef tableOf(int classifier) {
+        TableDef t = classifiers.get(classifier);
+        if (t != null) {
+            return t;
+        }
+        TableDef found = Specs.table(describe("classifier", Integer.toString(classifier)).table());
+        if (found == null) {
+            throw new EngineException("no table has classifier " + classifier);
+        }
+        classifiers.put(classifier, found);
+        return found;
+    }
+
+    /** The table index {@code name} is of. */
+    TableDef tableOfIndex(String name) {
+        TableDef t = indexes.get(name);
+        if (t != null) {
+            return t;
+        }
+        TableDef found = Specs.table(describe("index", name).table());
+        if (found == null) {
+            throw new EngineException("no index " + name);
+        }
+        indexes.put(name, found);
+        return found;
+    }
+
+    @Override
+    public Optional<GraphDef> graph(String name) {
+        return Optional.ofNullable(Specs.graph(describe("graph", name).graph()));
+    }
+
+    @Override
+    public Optional<EmbeddingDef> embedding(String key) {
+        return Optional.ofNullable(Specs.space(describe("embedding", key).space()));
+    }
+
+    // ---- transactions ----
+
+    @Override
+    public Txn begin(TxnOptions options) {
+        if (closed.get()) {
+            throw new EngineException("the engine is closed");
+        }
+        long txn = txns.incrementAndGet();
+        Timestamp at = options.trustedSnapshot() == null ? floor.get() : null;
+        Began b = link.ask(Began.class, within, id -> Specs.begin(id, within, txn, options, at));
+        return new ClientTxn(this, txn, Specs.timestamp(b.snapshot()));
+    }
+
+    /** Stops the client runtime; what was open on the server is abandoned with the link. */
+    @Override
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            onClose.close();
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new EngineException("the client runtime did not close: " + e.getMessage(), e);
+        }
+    }
+}

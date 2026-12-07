@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.query.QueryResult;
@@ -26,12 +27,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 final class HopTest {
 
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(GraphSchema.INSTANCE).committed());
         return e;
@@ -39,7 +40,7 @@ final class HopTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -48,7 +49,7 @@ final class HopTest {
     }
 
     /** The query's rows, each its columns joined by a space, sorted. */
-    static List<String> rows(ShardEngine e, String rel) {
+    static List<String> rows(Engine e, String rel) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             return rows(t.query(IrText.parseRel(rel)));
         }
@@ -74,7 +75,7 @@ final class HopTest {
 
     @Test
     void hopsFollowEachKindOfLabelEachWay() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         EdgeTest.world(e);
         String ada = "(filter (scan person p) (= p.name \"ada\"))";
         assertEquals(List.of("r1", "r2"), rows(e, project("(expand " + ada + " p org (authored) out - r inner)",
@@ -99,7 +100,7 @@ final class HopTest {
 
     @Test
     void leftHopsBothWaysSelfLoopsAndDistinct() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         EdgeTest.World w = EdgeTest.world(e);
         assertEquals(List.of("ada bob", "bob cy", "cy null"), rows(e, project(
                 "(expand (scan person p) p org (knows) out - q left)", "(n p.name) (m q.name)")), "Cy knows no one");
@@ -121,13 +122,13 @@ final class HopTest {
 
     @Test
     void everyAdjacencyPathGivesTheSameRowsAndIsCounted() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         EdgeTest.world(e);
         String rel = project("(expand (scan person p) p org (authored) out a r inner)", "(n p.name) (t r.title)");
         List<String> want = List.of("ada r1", "ada r2", "bob r2");
         for (int k = 0; k < 2; k++) {
             int choice = k;
-            try (Txn t = e.begin(TxnOptions.snapshot(), cs -> choice)) {
+            try (Txn t = Hosts.inProcess(e).begin(TxnOptions.snapshot(), cs -> choice)) {
                 QueryResult q = t.query(IrText.parseRel(rel));
                 assertEquals(want, rows(q), "path " + k);
                 assertEquals(3, q.audit().adjacencyReads(), "one read per person");

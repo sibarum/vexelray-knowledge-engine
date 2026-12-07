@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
@@ -42,7 +43,7 @@ final class HistoryTest {
     void recordedHistoriesAreSnapshotIsolated() throws Exception {
         for (long seed = 0; seed < 3; seed++) {
             LocalDriver driver = new LocalDriver();
-            try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+            try (Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
                 e.ddl(Ddl.createTable(REG));
                 List<Id> regs = new ArrayList<>();
                 Map<Id, Long> initial = new HashMap<>();
@@ -132,7 +133,7 @@ final class HistoryTest {
     @Test
     void writeSkewIsPossibleUnderSnapshot() throws Exception {
         LocalDriver driver = new LocalDriver();
-        try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+        try (Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
             e.ddl(Ddl.createTable(DOCTOR));
             Id alice;
             Id bob;

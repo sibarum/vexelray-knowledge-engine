@@ -1,0 +1,71 @@
+package dev.vexelray.knowledge.server;
+
+import dev.vexelray.knowledge.api.Engine;
+import dev.vexelray.knowledge.client.ClientEngine;
+import dev.vexelray.knowledge.client.ClientRuntimeWiring;
+import dev.vexelray.knowledge.runtime.StepDaemon;
+import dev.vexelray.knowledge.storage.io.FileIO;
+import dev.vexelray.knowledge.testkit.Hosts;
+import dev.vexelray.knowledge.txn.ShardSettings;
+import dev.vexelray.runtime.link.Runtimes;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * The suites over a link (slice 5 plan W2, §1 item 2): each engine a suite opens is a {@link SuiteShard} runtime, its
+ * shard on the production daemons as {@link DaemonHost}'s is, and a client runtime linked to it in this JVM; the suite
+ * calls a {@link ClientEngine}, so every call is a request over the in-VM link and a reply. Registered as the
+ * testkit's {@link Hosts.Host} service beside {@link DaemonHost}, and picked by {@code -Dknowledge.host=ClientHost}.
+ *
+ * <p>Closing the engine stops the client runtime, then the server's, which closes the shard. It fails if a step failed
+ * or either runtime did not close in order.
+ */
+public final class ClientHost implements Hosts.Host {
+
+    private static final AtomicLong NEXT = new AtomicLong();
+
+    public ClientHost() {
+    }
+
+    @Override
+    public Engine open(FileIO io, ShardSettings settings) throws IOException {
+        SuiteShardWiring server = new SuiteShardWiring();
+        String at = "local:knowledge-suite-" + ProcessHandle.current().pid() + "-" + NEXT.incrementAndGet();
+        String key = SuiteStarter.hand(io, settings);
+        Runtimes.Running s;
+        try {
+            s = Runtimes.of(server).launch("--suite.shard=" + key, "--accept.clients.address=" + at);
+        } finally {
+            SuiteStarter.forget(key);
+        }
+        if (!s.started()) {
+            throw new IOException("the suite's shard runtime did not start: status " + s.status(Runtimes.CLOSE));
+        }
+        ClientRuntimeWiring client = new ClientRuntimeWiring();
+        Runtimes.Running c = Runtimes.of(client).launch("--connect.server.address=" + at);
+        if (!c.started()) {
+            int status = c.status(Runtimes.CLOSE);
+            s.stop();
+            throw new IOException("the client runtime did not start: status " + status);
+        }
+        List<StepDaemon> daemons = List.of(server.sequencerDaemon(), server.flusherDaemon(),
+                server.compactorDaemon(), server.builderDaemon(), server.vectorsDaemon());
+        return ClientEngine.over(client, () -> {
+            int clientStatus = c.stop();
+            int serverStatus = s.stop();
+            for (StepDaemon d : daemons) {
+                if (d.failure() != null) {
+                    throw new AssertionError("the " + d.name() + " step failed on its daemon", d.failure());
+                }
+            }
+            if (clientStatus != 0) {
+                throw new AssertionError("the client runtime closed with status " + clientStatus);
+            }
+            if (serverStatus != 0) {
+                throw new AssertionError("the suite's shard runtime closed with status " + serverStatus);
+            }
+        });
+    }
+}

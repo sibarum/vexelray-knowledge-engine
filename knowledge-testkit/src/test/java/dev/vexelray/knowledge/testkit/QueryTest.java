@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
@@ -49,12 +50,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Slice 2 plan §6: typed queries over the generated metamodels, through the planner and executor. */
 final class QueryTest {
 
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(ShopSchema.INSTANCE).committed());
         assertTrue(e.register(TreeSchema.INSTANCE).committed());
@@ -63,7 +64,7 @@ final class QueryTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -73,7 +74,7 @@ final class QueryTest {
 
     @Test
     void typedQueriesFilterSortLimitAndFetch() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         Ref<Team>[] teams = new Ref[2];
         assertTrue(EntityTest.commit(e, t -> {
             for (int i = 0; i < 2; i++) {
@@ -114,7 +115,7 @@ final class QueryTest {
 
     @Test
     void queriesSeeTheTransactionsOwnWritesAndEmbeddedEnums() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             t.put(new Product(t.newRef(Product_.TYPE), "p1", new Money(BigDecimal.ONE, Currency.EUR)));
             t.put(new Product(t.newRef(Product_.TYPE), "p2", new Money(new BigDecimal("2.50"), Currency.USD)));
@@ -127,7 +128,7 @@ final class QueryTest {
 
     @Test
     void typedWithAndWithoutFilterByExtension() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         Ref<Account>[] acct = new Ref[1];
         assertTrue(EntityTest.commit(e, t -> {
             acct[0] = t.newRef(Account_.TYPE);
@@ -156,7 +157,7 @@ final class QueryTest {
     void everyQueryIsAuditedToTheSink() throws IOException {
         List<AuditRecord> records = new java.util.concurrent.CopyOnWriteArrayList<>();
         LocalDriver d = new LocalDriver();
-        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS.with(records::add), d);
+        Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS.with(records::add), d);
         open.add(e);
         assertTrue(e.register(ShopSchema.INSTANCE).committed());
         assertTrue(EntityTest.commit(e, t -> {
@@ -168,7 +169,10 @@ final class QueryTest {
             Result<Person> r = t.query(Query.from(Person_.TYPE).where(Person_.email.eq("p3@x")));
             assertEquals(1, r.size());
             AuditRecord a = r.audit();
-            assertSame(a, records.getLast(), "the same record went to the sink");
+            assertEquals(records.getLast(), a, "the record that went to the sink");
+            if (e instanceof ShardEngine) {
+                assertSame(a, records.getLast(), "the same record, in process");
+            }
             assertEquals(t.snapshot(), a.snapshot());
             assertEquals(List.of("person_email"), a.indexes());
             assertEquals(1, a.rows());
@@ -182,7 +186,7 @@ final class QueryTest {
 
     @Test
     void fetchPathsFollowSeveralReferencesAndUnderIsARange() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         Ref<Customer>[] c = new Ref[1];
         Ref<Account>[] acct = new Ref[1];
         assertTrue(EntityTest.commit(e, t -> {

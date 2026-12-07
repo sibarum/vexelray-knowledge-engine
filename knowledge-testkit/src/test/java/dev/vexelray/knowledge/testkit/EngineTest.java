@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
@@ -44,19 +45,19 @@ final class EngineTest {
             .build();
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(io, SETTINGS, driver);
+        Engine e = Hosts.open(io, SETTINGS, driver);
         open.add(e);
         return e;
     }
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -66,7 +67,7 @@ final class EngineTest {
 
     @Test
     void rowsAreWrittenReadAndSurviveARestart() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         assertTrue(e.ddl(Ddl.createTable(PERSON)).committed());
         Id ada;
         Id bob;
@@ -85,7 +86,7 @@ final class EngineTest {
         e.close();
         open.remove(e);
 
-        ShardEngine again = open();
+        Engine again = open();
         try (Txn t = again.begin(TxnOptions.snapshot())) {
             assertEquals(Optional.empty(), t.get("person", ada));
             assertEquals(Optional.of(Row.of("Bob", "bob@example.org")), t.get("person", bob));
@@ -101,7 +102,7 @@ final class EngineTest {
 
     @Test
     void aSnapshotDoesNotSeeLaterCommits() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         Id id;
         try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -122,7 +123,7 @@ final class EngineTest {
 
     @Test
     void aWriteWriteConflictNamesTheRow() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         Id id;
         try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -140,7 +141,7 @@ final class EngineTest {
 
     @Test
     void schemaChanges() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         assertThrows(EngineException.class, () -> e.ddl(Ddl.createTable(PERSON)), "it exists");
         Id id;
@@ -169,7 +170,7 @@ final class EngineTest {
 
     @Test
     void rowsMustFitTheirTable() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             assertThrows(EngineException.class, () -> t.insert("person", Row.of(null, "x")), "NOT NULL");
@@ -180,7 +181,7 @@ final class EngineTest {
 
     @Test
     void aRetryWithItsIdempotencyKeyGetsTheFirstOutcome() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         byte[] key = {1, 2, 3};
         Outcome first;
@@ -190,7 +191,7 @@ final class EngineTest {
         }
         e.close();
         open.remove(e);
-        ShardEngine again = open();
+        Engine again = open();
         try (Txn t = again.begin(TxnOptions.snapshot())) {
             t.insert("person", Row.of("once", null));
             assertEquals(new Outcome.Duplicate(first), t.commit(CommitOptions.idempotencyKey(key)));
@@ -206,7 +207,7 @@ final class EngineTest {
 
     @Test
     void trustedSnapshotsAreHonouredOnlyInsideTheirWindow() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         Timestamp now;
         try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -226,7 +227,7 @@ final class EngineTest {
 
     @Test
     void aReadOnlyTransactionCommitsAtItsSnapshot() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             Timestamp s = t.snapshot();
@@ -237,7 +238,7 @@ final class EngineTest {
 
     @Test
     void anAbandonedTransactionLeavesNothing() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         Id id;
         try (Txn t = e.begin(TxnOptions.snapshot())) {

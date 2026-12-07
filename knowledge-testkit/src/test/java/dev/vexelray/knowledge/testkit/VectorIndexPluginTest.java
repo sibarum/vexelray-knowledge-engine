@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EmbeddingDef;
@@ -152,16 +153,16 @@ final class VectorIndexPluginTest {
     };
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     final List<Ref<Chunk>> c = new ArrayList<>();
 
     @AfterEach
     void close() {
-        open.forEach(ShardEngine::close);
+        open.forEach(Engine::close);
     }
 
-    ShardEngine open(ShardSettings settings) throws IOException {
-        ShardEngine e = Hosts.open(io, settings, new LocalDriver());
+    Engine open(ShardSettings settings) throws IOException {
+        Engine e = Hosts.open(io, settings, new LocalDriver());
         open.add(e);
         assertTrue(e.register(KbSchema.INSTANCE).committed());
         return e;
@@ -183,7 +184,7 @@ final class VectorIndexPluginTest {
 
     @Test
     void aPluginsIndexIsDeclaredBuiltKeptAndSearched() throws IOException {
-        ShardEngine e = open(EngineTest.SETTINGS.withVectorIndexes(EXACT));
+        Engine e = open(EngineTest.SETTINGS.withVectorIndexes(EXACT));
         // Declarations are checked by the plugin of their kind, or refused for having none.
         String v = assertThrows(EngineException.class, () -> e.ddl(Ddl.createEmbedding(space(
                 new EmbeddingDef.VectorIndex("nosuch", ScoreMode.L2, Map.of()))))).getMessage();
@@ -231,7 +232,7 @@ final class VectorIndexPluginTest {
             t.embed("chunk", c.get(6).id(), "doc@x1", Vec.float32(1, 0, 0, 0), null);
             assertTrue(t.commit(CommitOptions.none()).committed());
         }
-        try (Txn t = e.begin(TxnOptions.snapshot()); Txn flat = e.begin(TxnOptions.snapshot(), cs -> 0)) {
+        try (Txn t = e.begin(TxnOptions.snapshot()); Txn flat = Hosts.inProcess(e).begin(TxnOptions.snapshot(), cs -> 0)) {
             QueryResult r = t.query(IrText.parseRel(NEAREST));
             assertEquals(flat.query(IrText.parseRel(NEAREST)).rows(), r.rows());
             assertEquals(List.of(1, 6, 2), chunks(r));
@@ -239,7 +240,7 @@ final class VectorIndexPluginTest {
         // An engine without the plugin: the stored space stays, and is searched flat.
         e.close();
         open.clear();
-        ShardEngine without = open(EngineTest.SETTINGS);
+        Engine without = open(EngineTest.SETTINGS);
         assertEquals("exact", without.embedding("doc@x1").orElseThrow().indexes().getFirst().kind());
         try (Txn t = without.begin(TxnOptions.snapshot())) {
             assertTrue(t.explain(IrText.parseRel(NEAREST)).toString().startsWith("nearest c doc@x1 l2 k 3 by flat input"),

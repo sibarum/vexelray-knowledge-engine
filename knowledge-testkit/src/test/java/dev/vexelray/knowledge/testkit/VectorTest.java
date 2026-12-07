@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EmbeddingDef;
@@ -50,13 +51,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class VectorTest {
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
-    ShardEngine e;
+    Engine e;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine engine = Hosts.open(io, EngineTest.SETTINGS, driver);
+        Engine engine = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(engine);
         assertTrue(engine.register(KbSchema.INSTANCE).committed());
         return engine;
@@ -64,7 +65,7 @@ final class VectorTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine x : open) {
+        for (Engine x : open) {
             x.close();
         }
         if (driver != null && driver.failure() != null) {

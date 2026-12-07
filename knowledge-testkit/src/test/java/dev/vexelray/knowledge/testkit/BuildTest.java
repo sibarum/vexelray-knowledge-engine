@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
@@ -50,20 +51,20 @@ final class BuildTest {
             .column("n", ColumnType.INT4)
             .build();
 
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     final List<LocalDriver> drivers = new ArrayList<>();
 
-    ShardEngine open(FaultyFileIO io) throws IOException {
+    Engine open(FaultyFileIO io) throws IOException {
         LocalDriver d = new LocalDriver();
         drivers.add(d);
-        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, d);
+        Engine e = Hosts.open(io, EngineTest.SETTINGS, d);
         open.add(e);
         return e;
     }
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         for (LocalDriver d : drivers) {
@@ -74,7 +75,7 @@ final class BuildTest {
     }
 
     /** {@code count} items, {@code n} from {@code values} in turn (null for {@code null}). */
-    static void fill(ShardEngine e, int count, Integer... values) {
+    static void fill(Engine e, int count, Integer... values) {
         for (int done = 0; done < count; ) {
             int from = done;
             int to = Math.min(count, done + 300);
@@ -111,7 +112,7 @@ final class BuildTest {
         return out;
     }
 
-    static void assertExact(ShardEngine e, String index) {
+    static void assertExact(Engine e, String index) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             assertEquals(rebuilt(t), index(t, index), "index " + index + " at " + t.snapshot());
         }
@@ -119,7 +120,7 @@ final class BuildTest {
 
     @Test
     void anIndexAddedToAPopulatedTableIsBuiltOverManyBatches() throws IOException {
-        ShardEngine e = open(new FaultyFileIO());
+        Engine e = open(new FaultyFileIO());
         e.ddl(Ddl.createTable(ITEM));
         fill(e, 1_000, 3, 1, null, 2, 1);                       // about four batches of 256
         assertTrue(e.ddl(Ddl.addIndex("item", new IndexDef("item_n", List.of("n"), false))).committed());
@@ -140,7 +141,7 @@ final class BuildTest {
 
     @Test
     void aUniqueBuildTheRowsBreakIsDroppedAndNothingChanges() throws IOException {
-        ShardEngine e = open(new FaultyFileIO());
+        Engine e = open(new FaultyFileIO());
         e.ddl(Ddl.createTable(ITEM));
         fill(e, 700, 1, 2, 3, 4, 5, 6, 7, 8, 9);
         Outcome o = e.ddl(Ddl.addIndex("item", new IndexDef("item_n", List.of("n"), true)));
@@ -155,7 +156,7 @@ final class BuildTest {
 
     @Test
     void aCheckAddedToAPopulatedTableIsCheckedOnline() throws IOException {
-        ShardEngine e = open(new FaultyFileIO());
+        Engine e = open(new FaultyFileIO());
         e.ddl(Ddl.createTable(ITEM));
         fill(e, 600, 1, 2, null, 3);
         assertTrue(e.ddl(Ddl.addCheck("item", new CheckDef("positive", "(> n 0)"))).committed());
@@ -180,13 +181,13 @@ final class BuildTest {
     @Test
     void aBuildingIndexIsNotReadUntilItIsPublic() throws IOException {
         FaultyFileIO io = new FaultyFileIO();
-        try (ShardEngine setup = open(io)) {
+        try (Engine setup = open(io)) {
             setup.ddl(Ddl.createTable(ITEM));
             fill(setup, 600, 1, 2, 3);
         }
         open.clear();
         ManualDriver d = new ManualDriver();
-        ShardEngine e = ShardEngine.open(io, EngineTest.SETTINGS, d);
+        Engine e = ShardEngine.open(io, EngineTest.SETTINGS, d);
         open.add(e);
         CompletableFuture<Outcome> added = CompletableFuture.supplyAsync(() ->
                 e.ddl(Ddl.addIndex("item", new IndexDef("item_n", List.of("n"), false))));
@@ -209,7 +210,7 @@ final class BuildTest {
     /** §8.3: writers update, delete and insert the indexed column throughout a build. */
     @Test
     void aBuildUnderLoadIsExactAtEverySnapshotAfterIt() throws Exception {
-        ShardEngine e = open(new FaultyFileIO());
+        Engine e = open(new FaultyFileIO());
         e.ddl(Ddl.createTable(ITEM));
         fill(e, 1_200, 5, 6, 7, null);
         AtomicBoolean stop = new AtomicBoolean();
@@ -263,7 +264,7 @@ final class BuildTest {
     void aDuplicateDuringAUniqueBuildFailsTheBuildOrTheInsert() throws Exception {
         int failedBuilds = 0;
         for (int run = 0; run < 6; run++) {
-            ShardEngine e = open(new FaultyFileIO());
+            Engine e = open(new FaultyFileIO());
             e.ddl(Ddl.createTable(ITEM));
             assertTrue(EntityTest.commit(e, t -> {
                 for (int i = 0; i < 800; i++) {
@@ -317,12 +318,12 @@ final class BuildTest {
         for (int seed = 0; seed < 16; seed++) {             // each reopen waits out max_offset
             Random r = new Random(seed);
             FaultyFileIO io = new FaultyFileIO();
-            try (ShardEngine setup = Hosts.open(io, EngineTest.SETTINGS, new LocalDriver())) {
+            try (Engine setup = Hosts.open(io, EngineTest.SETTINGS, new LocalDriver())) {
                 setup.ddl(Ddl.createTable(ITEM));
                 fill(setup, 900, 1, 2, 3, null, 4);
             }
             ManualDriver d = new ManualDriver();
-            ShardEngine e = ShardEngine.open(io, EngineTest.SETTINGS, d);
+            Engine e = ShardEngine.open(io, EngineTest.SETTINGS, d);
             boolean early = r.nextInt(4) == 0;              // sometimes before the change is durable
             if (early) {
                 io.crashAfter(1 + r.nextInt(20));
@@ -337,7 +338,7 @@ final class BuildTest {
             }
             stepUntil(d, added, io);
             io.restart(EngineCrashTest.survival(r));            // power cut, crashed or not
-            ShardEngine again = open(io);
+            Engine again = open(io);
             if (again.table("item").orElseThrow().indexes().isEmpty()) {
                 continue;                                       // the change was lost: the table is as it was
             }

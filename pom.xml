@@ -50,6 +50,9 @@
         <!-- The protocol between a client and the server: intrabuf records and their topics (slice 5 plan §6.1). Knows
              the runtime only for its annotations. -->
         <module>knowledge-wire</module>
+        <!-- The engine over a link: the client runtime, ClientEngine and ClientTxn (slice 5 plan §6.3). Depends on no
+             server code. -->
+        <module>knowledge-client</module>
         <!-- LocalDriver, FaultyFileIO, ManualClock, history checkers. The one module allowed to own threads. -->
         <module>knowledge-testkit</module>
         <!-- The daemons that host the shard's steps, its starter, settings and status. A library of parts with no
@@ -163,6 +166,11 @@
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-wire</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-client</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

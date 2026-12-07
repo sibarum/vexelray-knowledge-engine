@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.Definitions;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Outcome;
@@ -28,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class RegistrationAsDataTest extends RegistrationTest {
 
     @Override
-    Outcome register(ShardEngine e, Schema schema) {
+    Outcome register(Engine e, Schema schema) {
         Definitions d = Definitions.of(schema);
         Outcome o = e.register(d);
         if (o.committed()) {
@@ -42,7 +43,7 @@ final class RegistrationAsDataTest extends RegistrationTest {
 
     @Test
     void definitionsAloneMakeTablesButNoEntityType() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         assertTrue(e.register(Definitions.of(of(MemberV1_.TYPE, Club_.TYPE))).committed());
         assertEquals(MemberV1_.TYPE.table(), e.table("member").orElseThrow());
         EngineException x = assertThrows(EngineException.class, () -> commit(e, t -> t.put(new MemberV1(

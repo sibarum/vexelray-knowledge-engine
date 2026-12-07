@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
@@ -64,12 +65,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class EntityTest {
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(ShopSchema.INSTANCE).committed());
         return e;
@@ -77,7 +78,7 @@ final class EntityTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -85,14 +86,14 @@ final class EntityTest {
         }
     }
 
-    static Outcome commit(ShardEngine e, Consumer<Txn> body) {
+    static Outcome commit(Engine e, Consumer<Txn> body) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             body.accept(t);
             return t.commit(CommitOptions.none());
         }
     }
 
-    static <T> Optional<T> read(ShardEngine e, Ref<T> ref) {
+    static <T> Optional<T> read(Engine e, Ref<T> ref) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             return t.get(ref);
         }
@@ -130,7 +131,7 @@ final class EntityTest {
 
     @Test
     void theGeneratedCodecRoundTripsEveryComponent() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         Random r = new Random(1);
         List<Everything> all = new ArrayList<>();
         assertTrue(commit(e, t -> {
@@ -154,7 +155,7 @@ final class EntityTest {
 
     @Test
     void entitiesAreWrittenReadAndDeletedByReference() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         Ref<Team>[] core = new Ref[1];
         assertTrue(commit(e, t -> {
             core[0] = t.newRef(Team_.TYPE);
@@ -190,7 +191,7 @@ final class EntityTest {
 
     @Test
     void referencesMustResolveWhenTheTransactionCommits() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         // Created in the same transaction, the referrer first: resolved at commit.
         Ref<Team>[] team = new Ref[1];
         Ref<Person>[] ada = new Ref[1];
@@ -233,7 +234,7 @@ final class EntityTest {
 
     @Test
     void restrictRefusesADeleteWhileAnythingRefersToIt() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         Ref<Product>[] p = new Ref[1];
         Ref<OrderLine>[] line = new Ref[1];
         assertTrue(commit(e, t -> {
@@ -259,7 +260,7 @@ final class EntityTest {
 
     @Test
     void cascadeDeletesReferrersRecursively() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         Ref<Customer>[] c = new Ref[1];
         List<Ref<?>> below = new ArrayList<>();
         assertTrue(commit(e, t -> {
@@ -303,7 +304,7 @@ final class EntityTest {
 
     @Test
     void setNullClearsTheReferences() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         Ref<Team>[] team = new Ref[1];
         Ref<Person>[] people = new Ref[3];
         assertTrue(commit(e, t -> {
@@ -323,7 +324,7 @@ final class EntityTest {
 
     @Test
     void checksHoldForTheRowsCommitted() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         String v = violated(commit(e, t -> t.put(new Person(t.newRef(Person_.TYPE), "kid", null, 10, null))));
         assertTrue(v.contains("person.adult"), v);
         assertTrue(commit(e, t -> {
@@ -340,7 +341,7 @@ final class EntityTest {
 
     @Test
     void schemaChangesKeepReferencesWhole() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         assertThrows(EngineException.class, () -> e.ddl(Ddl.createTable(TableDef.builder("loose")
                 .column("to", ColumnType.ID).references("nowhere", DeleteRule.RESTRICT).build())), "no such target");
         assertThrows(EngineException.class, () -> e.ddl(Ddl.createTable(TableDef.builder("odd")
@@ -363,7 +364,7 @@ final class EntityTest {
      */
     @Test
     void aDeleteRacingANewReferenceLosesOrWins() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         for (Rule rule : Rule.values()) {
             for (int order = 0; order < 3; order++) {
                 Ref<?>[] target = new Ref[1];

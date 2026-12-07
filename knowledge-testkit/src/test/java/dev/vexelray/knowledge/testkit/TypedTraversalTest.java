@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.Ref;
@@ -35,9 +36,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 final class TypedTraversalTest {
 
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
-    ShardEngine e;
+    Engine e;
     EdgeTest.World w;
 
     void open() throws IOException {
@@ -50,7 +51,7 @@ final class TypedTraversalTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine x : open) {
+        for (Engine x : open) {
             x.close();
         }
         if (driver != null && driver.failure() != null) {

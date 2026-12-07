@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
@@ -41,7 +42,7 @@ final class AnomalyTest {
     @Test
     void noUpdateIsLost() throws Exception {
         LocalDriver driver = new LocalDriver();
-        try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+        try (Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
             e.ddl(Ddl.createTable(COUNTER));
             Id id;
             try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -96,7 +97,7 @@ final class AnomalyTest {
     @Test
     void everySnapshotIsConsistent() throws Exception {
         LocalDriver driver = new LocalDriver();
-        try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+        try (Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
             e.ddl(Ddl.createTable(ACCOUNT));
             List<Id> accounts = new ArrayList<>();
             try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -186,7 +187,7 @@ final class AnomalyTest {
     @Test
     void indexScansAreConsistentSnapshots() throws Exception {
         LocalDriver driver = new LocalDriver();
-        try (ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
+        try (Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver)) {
             e.ddl(Ddl.createTable(ITEM));
             List<Id> items = new ArrayList<>();
             try (Txn t = e.begin(TxnOptions.snapshot())) {

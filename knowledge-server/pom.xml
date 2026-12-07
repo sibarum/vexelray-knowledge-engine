@@ -33,6 +33,12 @@
             <artifactId>vexelray-runtime-link</artifactId>
         </dependency>
         <dependency>
+            <!-- The suites over a link (slice 5 plan W2): ClientHost runs them on a ClientEngine. -->
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-client</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <!-- LocalDriver, for the suites run on daemons (W3) and the shard files the server tests prepare (W4). -->
             <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-testkit</artifactId>
@@ -64,6 +70,52 @@
                             <goal>test</goal>
                         </goals>
                         <configuration>
+                            <systemPropertyVariables>
+                                <knowledge.host>DaemonHost</knowledge.host>
+                            </systemPropertyVariables>
+                            <dependenciesToScan>
+                                <dependency>dev.vexelray.knowledge:knowledge-testkit:test-jar:tests</dependency>
+                            </dependenciesToScan>
+                            <includes>
+                                <include>dev/vexelray/knowledge/testkit/AnomalyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/BuildTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EdgeTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EngineTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EntityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GraphFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GraphTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HistoryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HopTest</include>
+                                <include>dev/vexelray/knowledge/testkit/IndexTest</include>
+                                <include>dev/vexelray/knowledge/testkit/IntegrityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/QueryFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/QueryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/ReachTest</include>
+                                <include>dev/vexelray/knowledge/testkit/RegistrationTest</include>
+                                <include>dev/vexelray/knowledge/testkit/TypedTraversalTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorIndexPluginTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorQueryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorTest</include>
+                            </includes>
+                        </configuration>
+                    </execution>
+                    <!-- Slice 5 plan W2, §1 item 2: the same suites a third time, each engine a ClientEngine
+                         linked in the JVM to a runtime holding the shard (ClientHost). Tests that force the
+                         planner's choice or read the shard's counters need the engine in process, and are
+                         skipped here. -->
+                    <execution>
+                        <id>suites-over-client</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <knowledge.host>ClientHost</knowledge.host>
+                            </systemPropertyVariables>
                             <dependenciesToScan>
                                 <dependency>dev.vexelray.knowledge:knowledge-testkit:test-jar:tests</dependency>
                             </dependenciesToScan>

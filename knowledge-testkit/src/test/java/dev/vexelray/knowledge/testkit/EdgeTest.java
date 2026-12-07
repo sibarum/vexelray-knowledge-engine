@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.DeleteRule;
@@ -50,12 +51,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class EdgeTest {
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(GraphSchema.INSTANCE).committed());
         return e;
@@ -63,7 +64,7 @@ final class EdgeTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -71,11 +72,11 @@ final class EdgeTest {
         }
     }
 
-    static Outcome commit(ShardEngine e, Consumer<Txn> body) {
+    static Outcome commit(Engine e, Consumer<Txn> body) {
         return EntityTest.commit(e, body);
     }
 
-    static <T> Optional<T> read(ShardEngine e, Ref<T> ref) {
+    static <T> Optional<T> read(Engine e, Ref<T> ref) {
         return EntityTest.read(e, ref);
     }
 
@@ -87,7 +88,7 @@ final class EdgeTest {
                  List<Ref<Authored>> authored, List<Ref<Knows>> knows, List<Ref<Disputes>> disputes) {
     }
 
-    static World world(ShardEngine e) {
+    static World world(Engine e) {
         List<Object> out = new ArrayList<>();
         assertTrue(commit(e, t -> {
             Ref<Person> ada = t.newRef(Person_.TYPE);
@@ -129,7 +130,7 @@ final class EdgeTest {
         return w;
     }
 
-    static Set<Id> ids(ShardEngine e, String table) {
+    static Set<Id> ids(Engine e, String table) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             return IntegrityTest.ids(t, table);
         }
@@ -143,7 +144,7 @@ final class EdgeTest {
 
     @Test
     void edgeTypesNameTheirEndsInTheCatalog() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         for (int pass = 0; pass < 2; pass++) {
             TableDef authored = e.table("authored").orElseThrow();
             assertEquals(new EdgeDef("author", "report"), authored.edge());
@@ -161,7 +162,7 @@ final class EdgeTest {
 
     @Test
     void aCoLocatedEdgesOutEdgesAreARangeUnderItsSource() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         World w = world(e);
         try (Txn t = e.begin(TxnOptions.snapshot()); RowCursor c = t.scanUnder("authored", w.ada().id())) {
             Set<Id> under = new HashSet<>();
@@ -175,7 +176,7 @@ final class EdgeTest {
 
     @Test
     void deletingANodeFollowsEachEdgeEndsRule() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         World w = world(e);
         // Cy is the target of a knows edge, RESTRICT.
         String v = EntityTest.violated(commit(e, t -> t.delete(w.cy())));
@@ -201,7 +202,7 @@ final class EdgeTest {
 
     @Test
     void anEdgeNeedsBothEnds() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         World w = world(e);
         String v = EntityTest.violated(commit(e, t -> t.put(new Knows(t.newRef(Knows_.TYPE), w.ada(),
                 t.newRef(Person_.TYPE), 1))));
@@ -212,7 +213,7 @@ final class EdgeTest {
 
     @Test
     void untypedEdgeTablesAreCheckedAndKept() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         TableDef link = TableDef.builder("link")
                 .column("a", ColumnType.ID).notNull().references("person", DeleteRule.CASCADE).source()
                 .column("b", ColumnType.ID).notNull().references("report", DeleteRule.RESTRICT).target()

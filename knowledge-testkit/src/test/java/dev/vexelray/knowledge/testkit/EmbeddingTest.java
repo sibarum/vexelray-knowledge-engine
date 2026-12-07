@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EmbeddingDef;
@@ -42,12 +43,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class EmbeddingTest {
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(KbSchema.INSTANCE).committed());
         return e;
@@ -55,7 +56,7 @@ final class EmbeddingTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -85,11 +86,11 @@ final class EmbeddingTest {
     static final EmbeddingDef V1 = DocV1_.TYPE.embedding();
     static final EmbeddingDef V2 = DocV2_.TYPE.embedding();
 
-    static String refused(ShardEngine e, Schema s) {
+    static String refused(Engine e, Schema s) {
         return assertThrows(EngineException.class, () -> e.register(s)).getMessage();
     }
 
-    static String refused(ShardEngine e, Ddl ddl) {
+    static String refused(Engine e, Ddl ddl) {
         return assertThrows(EngineException.class, () -> e.ddl(ddl)).getMessage();
     }
 
@@ -104,7 +105,7 @@ final class EmbeddingTest {
         assertEquals("doc@v1", DocV1_.SPACE.key());
         assertEquals(Chunk_.TYPE, DocV1_.SPACE.entity());
         assertEquals(List.of("doc", "cites"), Meta_.SPACE_CITES.space().embedding().tables());
-        ShardEngine e = open();
+        Engine e = open();
         assertEquals(Optional.of(V1), e.embedding("doc@v1"));
         assertEquals(Optional.of(V2), e.embedding("doc@v2"));
         for (String table : List.of("$vec:doc@v1:chunk", "$vec:doc@v2:chunk", "$vec:meta@v1:doc",
@@ -115,7 +116,7 @@ final class EmbeddingTest {
         }
         e.close();
         open.clear();
-        ShardEngine again = open();                          // kept, and registering again changes nothing
+        Engine again = open();                          // kept, and registering again changes nothing
         assertEquals(Optional.of(V1), again.embedding("doc@v1"));
         assertEquals(Optional.of(Meta_.TYPE.embedding()), again.embedding("meta@v1"));
         assertEquals(Optional.empty(), again.embedding("doc@v3"));
@@ -123,7 +124,7 @@ final class EmbeddingTest {
 
     @Test
     void aRegistrationChangesOnlyIndexesAndTheThreshold() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         // Indexes and the threshold change, and the stored state is kept: v2 stays building whatever is declared.
         EmbeddingDef fewer = new EmbeddingDef("doc@v1", V1.tables(), V1.sources(), V1.type(), V1.dims(), true,
                 List.of(EmbeddingDef.Hnsw.of(ScoreMode.L2)), null, EmbeddingState.ACTIVE);
@@ -159,7 +160,7 @@ final class EmbeddingTest {
 
     @Test
     void spacesAreCheckedAgainstTheTables() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         assertTrue(e.ddl(Ddl.createTable(TableDef.builder("flag").column("x", ColumnType.INT4).extensionOf("doc")
                 .build())).committed());
         record Case(EmbeddingDef space, String problem) {
@@ -190,7 +191,7 @@ final class EmbeddingTest {
 
     @Test
     void aTableASpaceAppliesToCannotBeDroppedAndItsVectorTablesAreTheEngines() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         assertTrue(e.ddl(Ddl.createTable(TableDef.builder("solo").column("x", ColumnType.TEXT).build())).committed());
         assertTrue(e.ddl(Ddl.createEmbedding(space("solo@v1", List.of("solo"), List.of("x")))).committed());
         String v = refused(e, Ddl.dropTable("solo"));
@@ -214,7 +215,7 @@ final class EmbeddingTest {
 
     @Test
     void aSpaceAndADropOfItsTableDoNotBothCommit() throws Exception {
-        ShardEngine e = open();
+        Engine e = open();
         int both = 0;
         for (int i = 0; i < 60; i++) {
             String table = "t" + i;

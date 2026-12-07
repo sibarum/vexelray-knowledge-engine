@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
@@ -50,7 +51,7 @@ final class VectorQueryTest {
 
     final FaultyFileIO io = new FaultyFileIO();
     LocalDriver driver;
-    ShardEngine e;
+    Engine e;
     Ref<Doc> d0;
     Ref<Doc> d1;
     final List<Ref<Chunk>> c = new ArrayList<>();          // c.get(1) is c1, and so on; c.get(0) is unused
@@ -98,13 +99,13 @@ final class VectorQueryTest {
     }
 
     QueryResult query(String ir, int choice) {
-        try (Txn t = e.begin(TxnOptions.snapshot(), cs -> choice)) {
+        try (Txn t = Hosts.inProcess(e).begin(TxnOptions.snapshot(), cs -> choice)) {
             return t.query(IrText.parseRel(ir));
         }
     }
 
     String explain(String ir, int choice) {
-        try (Txn t = e.begin(TxnOptions.snapshot(), cs -> choice)) {
+        try (Txn t = Hosts.inProcess(e).begin(TxnOptions.snapshot(), cs -> choice)) {
             return t.explain(IrText.parseRel(ir)).toString();
         }
     }

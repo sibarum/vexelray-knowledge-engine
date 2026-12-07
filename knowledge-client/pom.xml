@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>dev.vexelray.knowledge</groupId>
+        <artifactId>vexelray-knowledge-engine</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>knowledge-client</artifactId>
+
+    <description>
+        The engine over a link (slice 5 plan §6.3, C-3): a small client runtime whose one daemon holds the link to a
+        server's accept end, and the Engine and Txn an application calls, which send requests through it and wait for
+        the replies. It keeps the schema's codecs, encoding entities to rows and decoding them back. It depends on no
+        server code (§9 guard 2).
+    </description>
+
+    <dependencies>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-wire</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-link</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <!-- The runtime's processor writes the client runtime's wiring beside its entry. -->
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>dev.vexelray.runtime</groupId>
+                            <artifactId>vexelray-runtime-processor</artifactId>
+                            <version>${vexelray.runtime.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

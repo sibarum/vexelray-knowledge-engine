@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.DeleteRule;
@@ -101,12 +102,12 @@ final class GraphFuzzTest {
         TABLES.put(DEPTH, Map.of("depth", ColumnType.INT4));
     }
 
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -608,7 +609,7 @@ final class GraphFuzzTest {
 
     /** Fills a fresh graph: {@code size} nodes, and documents, edges and references in proportion; returns its IDs,
      *  nodes first. */
-    static List<Id> grow(ShardEngine e, Random r, int size, List<Id> nodes) {
+    static List<Id> grow(Engine e, Random r, int size, List<Id> nodes) {
         List<Id> docs = new ArrayList<>();
         int loops = 2 + r.nextInt(10);                              // one self-loop in this many edges
         assertTrue(EntityTest.commit(e, t -> {
@@ -656,7 +657,7 @@ final class GraphFuzzTest {
         Map<String, Integer> seen = new TreeMap<>();
         for (int g = 0; g < graphs; g++) {
             driver = new LocalDriver();
-            ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+            Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
             open.add(e);
             DEFS.forEach(d -> e.ddl(Ddl.createTable(d)));
             assertTrue(e.ddl(Ddl.createGraph(G)).committed());
@@ -679,7 +680,7 @@ final class GraphFuzzTest {
                     };
                     List<List<Object>> got;
                     String plan;
-                    try (Txn t = e.begin(TxnOptions.snapshot(), chooser)) {
+                    try (Txn t = Hosts.inProcess(e).begin(TxnOptions.snapshot(), chooser)) {
                         plan = t.explain(q.rel()).toString();
                         QueryResult result = t.query(q.rel());
                         got = QueryFuzzTest.flat(result);

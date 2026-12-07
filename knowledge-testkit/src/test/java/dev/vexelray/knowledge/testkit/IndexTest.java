@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
@@ -43,19 +44,19 @@ final class IndexTest {
             .build();
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(e);
         return e;
     }
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -73,7 +74,7 @@ final class IndexTest {
         return out;
     }
 
-    static Outcome commit(ShardEngine e, java.util.function.Consumer<Txn> body) {
+    static Outcome commit(Engine e, java.util.function.Consumer<Txn> body) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             body.accept(t);
             return t.commit(CommitOptions.none());
@@ -82,7 +83,7 @@ final class IndexTest {
 
     @Test
     void scansFollowInsertsUpdatesAndDeletes() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         Id[] p = new Id[4];
         assertTrue(commit(e, t -> {
@@ -109,7 +110,7 @@ final class IndexTest {
         }).committed());
         e.close();
         open.remove(e);
-        ShardEngine again = open();
+        Engine again = open();
         try (Txn t = again.begin(TxnOptions.snapshot())) {
             assertEquals(List.of(p[0]), ids(t, "person_age_name", KeyRange.equal(37)));
             assertEquals(List.of(p[2]), ids(t, "person_age_name", KeyRange.equal(36)));
@@ -126,7 +127,7 @@ final class IndexTest {
 
     @Test
     void aSnapshotScansTheIndexAsItWas() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         Id[] id = new Id[1];
         commit(e, t -> id[0] = t.insert("person", Row.of("ada", "old@x", 1)));
@@ -139,7 +140,7 @@ final class IndexTest {
 
     @Test
     void aUniqueIndexRefusesADuplicate() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         Id[] a = new Id[1];
         assertTrue(commit(e, t -> a[0] = t.insert("person", Row.of("a", "x@x", 1))).committed());
@@ -166,7 +167,7 @@ final class IndexTest {
     /** Concurrent inserts of one value, in one batch or in batches in flight: exactly one commits. */
     @Test
     void ofConcurrentDuplicatesExactlyOneCommits() throws Exception {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         for (int round = 0; round < 20; round++) {
             String email = "same" + round + "@x";
@@ -199,7 +200,7 @@ final class IndexTest {
     /** After a random workload with flushes, every row is found by its values and nothing else is. */
     @Test
     void theIndexAgreesWithTheRowsAfterARandomWorkload() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         Random r = new Random(141);
         Map<Id, Row> model = new HashMap<>();
@@ -259,7 +260,7 @@ final class IndexTest {
 
     @Test
     void indexNamesAreUniqueAndScansMustFit() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         e.ddl(Ddl.createTable(PERSON));
         TableDef clash = TableDef.builder("other").column("email", ColumnType.TEXT).index("person_email", "email").build();
         assertThrows(EngineException.class, () -> e.ddl(Ddl.createTable(clash)));

@@ -865,6 +865,41 @@ public final class Shard implements AutoCloseable {
         return schema(hlc.now()).table(name).map(Catalog.Table::def);
     }
 
+    /**
+     * The table whose rows' IDs carry {@code classifier}, now: how a client that holds only an entity's ID finds its
+     * table (slice 5 plan W2). A classifier is a table's catalog id, never given to another table.
+     */
+    public Optional<TableDef> tableOf(int classifier) {
+        return Optional.ofNullable(schema(hlc.now()).byId().get(classifier)).map(Catalog.Table::def);
+    }
+
+    /**
+     * The table that holds the secondary index named {@code index}, now: what a client reads an index scan's rows,
+     * and encodes its range, by (slice 5 plan W2).
+     */
+    public Optional<TableDef> tableOfIndex(String index) {
+        return schema(hlc.now()).index(index).map(e -> e.getKey().def());
+    }
+
+    /**
+     * {@code count} new IDs for rows of {@code table}, allocated now as an insert allocates one (slice 5 plan C-11): a
+     * block a client takes its inserts and new references from. One not used is a gap, as an abort's is.
+     *
+     * @throws EngineException if there is no such table, or the count is not 1 to 65,536
+     */
+    public List<Id> ids(String table, int count) {
+        if (count < 1 || count > 1 << 16) {
+            throw new EngineException("a block of " + count + " IDs; 1 to 65536");
+        }
+        Catalog.Table t = schema(hlc.now()).table(table)
+                .orElseThrow(() -> new EngineException("table " + table + " does not exist"));
+        List<Id> out = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            out.add(generator.next(t.id()));
+        }
+        return out;
+    }
+
     // ---- for transactions ----
 
     long nextTxnId() {

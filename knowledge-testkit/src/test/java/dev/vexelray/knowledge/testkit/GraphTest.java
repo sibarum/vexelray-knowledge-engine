@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EngineException;
@@ -34,12 +35,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class GraphTest {
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(GraphSchema.INSTANCE).committed());
         return e;
@@ -47,7 +48,7 @@ final class GraphTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -76,17 +77,17 @@ final class GraphTest {
 
     static final GraphDef ORG = Org_.TYPE.graph();
 
-    static String refused(ShardEngine e, Schema s) {
+    static String refused(Engine e, Schema s) {
         return assertThrows(EngineException.class, () -> e.register(s)).getMessage();
     }
 
-    static String refused(ShardEngine e, Ddl ddl) {
+    static String refused(Engine e, Ddl ddl) {
         return assertThrows(EngineException.class, () -> e.ddl(ddl)).getMessage();
     }
 
     @Test
     void aDeclaredGraphIsRegisteredAndKept() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         assertEquals(new GraphDef("org", List.of("person", "report", "authored"), List.of(
                 Label.edge("authored"), Label.edge("knows"), Label.edge("disputes"),
                 Label.reference("report", "cites").as("cites"))), ORG);
@@ -95,14 +96,14 @@ final class GraphTest {
         assertEquals(Label.reference("report", "cites").as("cites"), Org_.cites.def());
         e.close();
         open.clear();
-        ShardEngine again = open();                          // registering it again changes nothing
+        Engine again = open();                          // registering it again changes nothing
         assertEquals(Optional.of(ORG), again.graph("org"));
         assertEquals(Optional.empty(), again.graph("nosuch"));
     }
 
     @Test
     void anyChangeToAGraphRegisters() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         List<GraphDef> changes = List.of(
                 // An alias renamed.
                 new GraphDef("org", ORG.nodes(), List.of(Label.edge("authored"), Label.edge("knows"),
@@ -131,7 +132,7 @@ final class GraphTest {
 
     @Test
     void graphsAreCheckedAgainstTheTables() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         assertTrue(e.ddl(Ddl.createTable(TableDef.builder("note").column("text", ColumnType.TEXT)
                 .extensionOf("report").build())).committed());
         record Case(GraphDef graph, String problem) {
@@ -164,7 +165,7 @@ final class GraphTest {
 
     @Test
     void aTableAGraphNamesCannotBeDropped() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         // knows is referred to by nothing: only the graph keeps it.
         String v = refused(e, Ddl.dropTable("knows"));
         assertTrue(v.contains("named by graph org"), v);
@@ -182,7 +183,7 @@ final class GraphTest {
 
     @Test
     void aGraphAndADropOfItsTableDoNotBothCommit() throws Exception {
-        ShardEngine e = open();
+        Engine e = open();
         int both = 0;
         for (int i = 0; i < 60; i++) {
             String table = "t" + i;
@@ -201,7 +202,7 @@ final class GraphTest {
     }
 
     /** Whether a schema change committed; refused or in conflict, it did not. */
-    static boolean attempt(ShardEngine e, Ddl ddl) {
+    static boolean attempt(Engine e, Ddl ddl) {
         try {
             return e.ddl(ddl).committed();
         } catch (EngineException refused) {

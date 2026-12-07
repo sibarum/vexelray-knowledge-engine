@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.KeyRange;
@@ -52,19 +53,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RegistrationTest {
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(e);
         return e;
     }
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -80,17 +81,17 @@ class RegistrationTest {
      * Registers {@code schema} with {@code e}: here as an application in process does, with its codecs.
      * {@link RegistrationAsDataTest} registers its definitions instead, as a server does for a client (slice 5 C-13).
      */
-    Outcome register(ShardEngine e, Schema schema) {
+    Outcome register(Engine e, Schema schema) {
         return e.register(schema);
     }
 
-    static Outcome commit(ShardEngine e, Consumer<Txn> body) {
+    static Outcome commit(Engine e, Consumer<Txn> body) {
         return EntityTest.commit(e, body);
     }
 
     /** An engine with member as MemberV1 holds it, with three members aged 20, 30 and 40. */
-    ShardEngine withMembers() throws IOException {
-        ShardEngine e = open();
+    Engine withMembers() throws IOException {
+        Engine e = open();
         assertTrue(register(e, of(MemberV1_.TYPE, Club_.TYPE)).committed());
         assertTrue(commit(e, t -> {
             for (int age = 20; age <= 40; age += 10) {
@@ -100,14 +101,14 @@ class RegistrationTest {
         return e;
     }
 
-    void refused(ShardEngine e, EntityType<?> type, String difference) {
+    void refused(Engine e, EntityType<?> type, String difference) {
         EngineException x = assertThrows(EngineException.class, () -> register(e, of(type)));
         assertTrue(x.getMessage().contains(difference), "expected \"" + difference + "\" in: " + x.getMessage());
     }
 
     @Test
     void registeringCreatesTablesOnceAndAgainIsHarmless() throws IOException {
-        ShardEngine e = withMembers();
+        Engine e = withMembers();
         assertEquals(List.of("name", "age"), e.table("member").orElseThrow().columns().stream()
                 .map(c -> c.name()).toList());
         assertTrue(register(e, of(MemberV1_.TYPE, Club_.TYPE)).committed());
@@ -116,7 +117,7 @@ class RegistrationTest {
 
     @Test
     void aNewNullableComponentIsAddedAndOldRowsReadItAsNull() throws IOException {
-        ShardEngine e = withMembers();
+        Engine e = withMembers();
         assertTrue(register(e, of(MemberV2_.TYPE)).committed());
         assertEquals(List.of("name", "age", "nick"), e.table("member").orElseThrow().columns().stream()
                 .map(c -> c.name()).toList(), "stored where they were, the new column last");
@@ -137,7 +138,7 @@ class RegistrationTest {
 
     @Test
     void aNewIndexIsBuiltOverTheRowsStored() throws IOException {
-        ShardEngine e = withMembers();
+        Engine e = withMembers();
         assertTrue(register(e, of(MemberIndexAdded_.TYPE)).committed());
         try (Txn t = e.begin(TxnOptions.snapshot()); RowCursor c = t.scanIndex("member_age", KeyRange.equal(30))) {
             assertTrue(c.next());
@@ -149,7 +150,7 @@ class RegistrationTest {
 
     @Test
     void aNewUniqueIndexTheRowsBreakIsRefusedAndNothingChanges() throws IOException {
-        ShardEngine e = withMembers();
+        Engine e = withMembers();
         assertTrue(commit(e, t -> t.put(new MemberV1(t.newRef(MemberV1_.TYPE), "again", 30))).committed());
         Outcome o = register(e, of(MemberIndexAdded_.TYPE));
         assertTrue(assertInstanceOf(Outcome.ConstraintViolated.class, o).constraint().contains("member_age"), o.toString());
@@ -158,13 +159,13 @@ class RegistrationTest {
 
     @Test
     void aNewCheckIsCheckedOverTheRowsStored() throws IOException {
-        ShardEngine e = withMembers();
+        Engine e = withMembers();
         assertTrue(register(e, of(MemberCheckAdded_.TYPE)).committed());
         assertInstanceOf(Outcome.ConstraintViolated.class,
                 commit(e, t -> t.put(new MemberCheckAdded(t.newRef(MemberCheckAdded_.TYPE), "kid", 9))));
         refused(e, MemberCheckChanged_.TYPE, "check member.grown: (>= age 18) → (>= age 21)");
 
-        ShardEngine young = open2();
+        Engine young = open2();
         assertTrue(register(young, of(MemberV1_.TYPE)).committed());
         assertTrue(commit(young, t -> t.put(new MemberV1(t.newRef(MemberV1_.TYPE), "kid", 9))).committed());
         Outcome o = register(young, of(MemberCheckAdded_.TYPE));
@@ -173,16 +174,16 @@ class RegistrationTest {
     }
 
     /** A second engine, in its own files. */
-    ShardEngine open2() throws IOException {
+    Engine open2() throws IOException {
         LocalDriver d = new LocalDriver();
-        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, d);
+        Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, d);
         open.add(e);
         return e;
     }
 
     @Test
     void aNewReferenceColumnIsAdded() throws IOException {
-        ShardEngine e = withMembers();
+        Engine e = withMembers();
         assertTrue(register(e, of(MemberRefAdded_.TYPE)).committed());
         Ref<Club>[] club = new Ref[1];
         Ref<MemberRefAdded>[] m = new Ref[1];
@@ -199,7 +200,7 @@ class RegistrationTest {
 
     @Test
     void eachIncompatibleChangeIsRefusedWithTheDifference() throws IOException {
-        ShardEngine e = withMembers();
+        Engine e = withMembers();
         refused(e, MemberRetyped_.TYPE, "member.age: int4 → int8");
         refused(e, MemberRemoved_.TYPE, "member.age: removed");
         refused(e, MemberRenamed_.TYPE, "member.years: added, but not nullable");

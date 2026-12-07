@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.DeleteRule;
@@ -93,12 +94,12 @@ final class QueryFuzzTest {
         }
     }
 
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -598,7 +599,7 @@ final class QueryFuzzTest {
     void everyPlanAgreesWithTheNaiveEvaluator() throws IOException {
         int queries = Integer.getInteger("knowledge.query.fuzz", 2_000);
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
         open.add(e);
         e.ddl(Ddl.createTable(ACCT));
         e.ddl(Ddl.createTable(ITEM));
@@ -639,7 +640,7 @@ final class QueryFuzzTest {
                 };
                 List<List<Object>> got;
                 String plan;
-                try (Txn t = e.begin(TxnOptions.snapshot(), chooser)) {
+                try (Txn t = Hosts.inProcess(e).begin(TxnOptions.snapshot(), chooser)) {
                     plan = t.explain(q.rel()).toString();
                     QueryResult result = t.query(q.rel());
                     got = flat(result);

@@ -1,7 +1,7 @@
 # Slice 5: the server and its client
 
 Status: **in progress**: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
-W0 and W1 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+W0, W1 and W2 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
 an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -155,6 +155,8 @@ that covers all four. **Ruled A and built in the runtime the same day**; what ea
 | **G2** | **Replies to a caller outside parts.** The application's threads call `Txn.get` and wait. Those threads are not daemons, and the runtime's asks are made by parts. | Probably nothing to build. The client daemon sends on behalf of an outside caller and completes a `CompletableFuture` keyed by request id when the reply arrives. A `Sender` is already safe from any thread. Shown in W2. If it needs a runtime API (an "ask from outside" end), that goes to the runtime as G1 does. |
 | **G3** | **A bounded outbox per peer.** A feed must not let one slow client fill the server's memory. `Outbox` bounds a spawn link. | Check that an accepted link gets the same bound, and that overflowing it is reported to the sender (C-9) rather than blocking it. |
 | **G4** | **Message size.** A page of rows, or a large IR, may be larger than elektro-Q sends in one message. | Find the limit in W1. If it is below a page, either the runtime fragments, or pages are sized to fit. The runtime is the better place. |
+| **G5** | **A runtime launched in the background, in process** (found in W2). `Headless` blocks its caller; `Runtimes`, which does not, is a test harness. | `KnowledgeClient.connect` waits for it. Until then the caller launches the client runtime and hands it to `ClientEngine.over`. Raised with the runtime after its refactor. |
+| **G6** | **The processor's peer check in a library** (found in W2). A daemon taking a `Peer`, compiled with no entry, is refused for want of an accept end. | A fault in Q23's own commit. `knowledge-shard-runtime` is compiled without the processor until the runtime is fixed, after its refactor. |
 
 ---
 
@@ -393,6 +395,86 @@ As built in W1 (2026-12-07), which is done:
   - Guard 3 is built: every intrabuf record in `knowledge-wire` declares BACKWARD or FULL. It is shown red on a
     record that leaves the mode out and on one that says STRICT.
   - Guard 2 waits for `knowledge-client` in W2.
+
+As built in W2 (2026-12-07), which is done:
+
+- **`Sessions`** (`knowledge-shard-runtime`, started by `SessionsStarter`) is as §6.2 drafts, except:
+  - Queries and scans run on the daemon's own thread. The `queries` lane comes with W3, so a long query holds up the
+    other sessions until then.
+  - A request that throws is answered with `Refused`, carrying the `EngineException`'s text. A malformed request is
+    refused the same way, since nothing that comes off the link is trusted.
+  - A refusal has a kind: `too large` for a query over its row limit, which the client throws as `QueryTooLarge`,
+    and `refused` for the rest, an `EngineException`. Either is thrown again on the caller's thread.
+  - A commit is sent with `commitAsync`. Its outcome is sent from the thread that completes the future, as a send
+    from outside the daemon's round.
+  - A row is checked against the catalog's types before it is decoded.
+  - Its mailboxes and the client's hold 4,096 messages, since an application may have many commits in flight.
+- **Requests added to the wire**, both BACKWARD and appended to `Wire.UP`:
+  - `Reparent(txn, rowId, parent)`.
+  - `Snapshot(txn)`, answered with `Began`. A read-committed transaction's snapshot moves with each statement, so the
+    client asks rather than keeping the one from `begin`.
+  - `Describe` gains the kinds `classifier` and `index`: the table whose IDs have a classifier, and the table an index
+    is on.
+  - A commit's key is never empty, so an empty key on the wire means none, and no idempotency row is written. The
+    client-made key of C-6 comes with resends, in W3.
+- **The entity calls are the client's** (W1's open question). The client keeps the schema's codecs and maps a type's
+  generated column order to its table's stored order, as the shard's registry does:
+  - `put` is an `Insert` under the entity's own ID; the server checks the ID is the table's and writes it whether or
+    not it exists.
+  - `get(Ref)` and `delete(Ref)` find the table by the ID's classifier (`Describe`, cached).
+  - `newRef` is `Ids(table, 1)`. ID blocks come with W4.
+  - `promote` is an `Update` of the extension's table under the base's ID; `extension` a `Get`; `demote` a `Delete`.
+  - `under` is a `ScanUnder`, decoded by the type.
+  - A typed query is its relational query, decoded here. With one scope, the rows are the source's stored rows and
+    their IDs; with more, the source's columns are `<table>.<column>` and its ID `<table>.id`.
+  - Stored definitions are cached until this client changes the schema. A column another client adds is seen once this
+    client registers or alters again.
+- **`knowledge-client`**:
+  - `ClientRuntime` is the entry: one daemon, `ClientLink`, and a connect end `server` to `clients`.
+  - `ClientLink` sends each request through a `Sender` from the caller's thread (G2 holds: a send outside a round is a
+    publish), and completes the caller's future when the reply naming it arrives. A refusal fails it with an
+    `EngineException` carrying the server's text, and a link that drops fails every request still waiting.
+  - `ClientEngine` and `ClientTxn` implement the API, each call one request and a wait of at most 60 s.
+  - Cursors are fetched a page at a time; a cursor closed before its last page closes the server's.
+  - Read-your-writes: the client keeps the highest commit timestamp it has seen, from its commits and schema
+    changes, and sends it with each `Begin` as the floor. The server refuses a snapshot below it. A begin at a trusted
+    snapshot carries none.
+- **G5, found: nothing launches a runtime in the background, in process, for production code.** `Headless` blocks
+  its caller's thread, and `Runtimes`, which does not, is the runtime's test harness in `-link`. So
+  `KnowledgeClient.connect` (§6.3) is not built. `ClientEngine.over(wiring, stop)` takes a client runtime the caller
+  launched, and the tests launch it with `Runtimes`. Raised with the runtime after its refactor; until then W3 and W6
+  launch the same way.
+- **G6, found: the runtime's processor refuses `Sessions` compiled in a library.** It checks that a daemon taking a
+  `Peer` is in a runtime with an accept end, even where the compilation has no entry. That is a fault in the
+  runtime's `Network` (its peer checks lack the guard that a model is complete), from Q23's own commit. The runtime is
+  mid-refactor, so it is not fixed there now: `knowledge-shard-runtime` is compiled without the runtime's processor,
+  and its pom says why. The fix goes to the runtime with G5, and the processor comes back.
+- **The suites a third time** (§1 item 2): `knowledge-server` runs the testkit's suites in a third surefire execution,
+  `suites-over-client`, on `ClientHost`. Each engine a suite opens is a `ClientEngine`, linked over in-VM to the same
+  shard runtime `DaemonHost` uses, which now also holds `Sessions` and an accept end. A compilation holds one runtime
+  entry, so one test runtime serves both hosts.
+  - The suites hold an `Engine`, not a `ShardEngine`. `Hosts` picks the host by `-Dknowledge.host`.
+  - What needs the engine in process goes through `Hosts.inProcess`, which skips the test on the client: forcing the
+    planner's choice (`GraphFuzzTest`, `QueryFuzzTest`, `VectorFuzzTest`, and some of `HopTest`, `VectorQueryTest`
+    and `VectorIndexPluginTest`) and reading the shard's vector counters.
+  - All 104 tests pass on each of the three hosts. Over the client, 7 are skipped as needing the engine in process.
+  - **Pacing, found:** a daemon parks for a frame after each batch, 30 Hz by the runtime's headless pacing, so a
+    request and its reply waited about 33 ms and a transaction of 500 inserts ran past its deadline. `Sessions` and
+    `ClientLink` are paced back to back (`@Daemon(frame = BACK_TO_BACK)`), since a caller waits on every answer;
+    the 500 inserts then take 94 ms. Whether a busy server wants a short frame instead is W3's question.
+  - A test that compared the audit record by identity (`QueryTest`) compares it by value across a link.
+- **The in-VM latency** (§1 item 6, `ClientLatencyTest`, both hosts open at once and measured in alternating rounds,
+  1,000 of each per round over three rounds, default settings on a real directory):
+  - In its own runtime: a lone commit median 1.79 to 1.85 ms (p99 3.2 to 3.3 ms), a point read median 0.001 ms
+    (p99 0.01 ms).
+  - Through the client over in-VM: a lone commit median 1.64 to 1.66 ms (p99 3.0 to 3.4 ms), a point read median
+    0.040 to 0.046 ms (p99 0.11 ms).
+  - So an ask costs about 0.04 ms over in-VM, inside C-16's first guess of 0.2 ms. A commit is the log's force, and
+    is no slower through the client: two runs, three rounds of 1,000 each.
+  - C-16: measured, not yet bounded. The bounds are the author's, from these numbers and W3's over TCP.
+- **Guards (§9):** guard 2 is guard 1 over `knowledge-client`, which may name the wire, the codecs and the API, and no
+  server package. It is shown red on a class naming `ShardEngine`. `knowledge-client` joins the modules that know the
+  runtime, and the modules above the wire may name it.
 
 ---
 

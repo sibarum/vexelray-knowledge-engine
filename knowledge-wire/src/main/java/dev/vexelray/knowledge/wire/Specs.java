@@ -9,6 +9,7 @@ import dev.vexelray.knowledge.api.Definitions;
 import dev.vexelray.knowledge.api.DeleteRule;
 import dev.vexelray.knowledge.api.EdgeDef;
 import dev.vexelray.knowledge.api.EmbeddingDef;
+import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.IndexDef;
@@ -23,6 +24,7 @@ import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.query.AuditRecord;
 import dev.vexelray.knowledge.api.query.Plan;
 import dev.vexelray.knowledge.api.query.QueryResult;
+import dev.vexelray.knowledge.api.query.QueryTooLarge;
 import dev.vexelray.knowledge.api.query.Rel;
 import dev.vexelray.knowledge.api.vector.ElementType;
 import dev.vexelray.knowledge.api.vector.EmbeddingState;
@@ -295,14 +297,17 @@ public final class Specs {
                 b.priority());
     }
 
-    /** A commit, as a request, under {@code key}: the caller's, or one the client made (C-6). */
+    /**
+     * A commit, as a request, under {@code key}: the caller's, or one the client made (C-6). None, {@code null},
+     * travels as an empty key: a key is never empty.
+     */
     public static Commit commit(long id, long within, long txn, CommitOptions o, byte[] key, boolean async) {
-        return new Commit(id, within, txn, key, stamp(o.stamp()), async);
+        return new Commit(id, within, txn, key == null ? new byte[0] : key, stamp(o.stamp()), async);
     }
 
-    /** The options a commit asks for. */
+    /** The options a commit asks for; an empty key is none. */
     public static CommitOptions options(Commit c) {
-        return new CommitOptions(c.key(), timestamp(c.stamp()));
+        return new CommitOptions(c.key().length == 0 ? null : c.key(), timestamp(c.stamp()));
     }
 
     /** A key range, its bounds as columns of the index's leading {@code types}. */
@@ -410,6 +415,25 @@ public final class Specs {
         return a == null ? null : new AuditRecord(a.query(), timestamp(a.snapshot()), plan(a.plan()), a.indexes(),
                 a.operators().stream().map(o -> new AuditRecord.OperatorStats(o.operator(), o.rows(), o.nanos()))
                         .toList(), a.rows(), a.nanos(), a.adjacencyReads(), a.vectors());
+    }
+
+    // ---- refusals ----------------------------------------------------------------------------------------------
+
+    /** A refusal's kind for a query whose result is over its limit; {@link QueryTooLarge} at the client. */
+    public static final String TOO_LARGE = "too large";
+
+    /** A refusal's kind for any other failure; an {@link EngineException} at the client. */
+    public static final String REFUSED = "refused";
+
+    /** The refusal of request {@code id}, which failed with {@code e}: its kind and its text. */
+    public static Refused refused(long id, Throwable e) {
+        String message = e.getMessage() == null ? e.toString() : e.getMessage();
+        return new Refused(id, e instanceof QueryTooLarge ? TOO_LARGE : REFUSED, message);
+    }
+
+    /** What a refusal is at the client: the exception the engine in process would have thrown. */
+    public static EngineException exception(Refused r) {
+        return TOO_LARGE.equals(r.kind()) ? new QueryTooLarge(r.message()) : new EngineException(r.message());
     }
 
     /** The query's IR, in its own codec. */

@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
@@ -81,12 +82,12 @@ final class IntegrityTest {
     static final GraphDef GRAPH = new GraphDef("h", List.of("hot", "e_cascade"),
             EDGES.stream().map(d -> GraphDef.Label.edge(d.name())).toList());
 
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -136,7 +137,7 @@ final class IntegrityTest {
     List<String> hammer(List<TableDef> tables, GraphDef graph, Change change, Function<Txn, List<String>> check)
             throws Exception {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
         open.add(e);
         e.ddl(Ddl.createTable(HOT));
         tables.forEach(r -> assertTrue(e.ddl(Ddl.createTable(r)).committed(), r.name()));

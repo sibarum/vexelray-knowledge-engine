@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.DeleteRule;
@@ -49,13 +50,13 @@ final class ReachTest {
     static final GraphDef G = new GraphDef("lad", List.of("v"), List.of(GraphDef.Label.edge("e"),
             GraphDef.Label.edge("c"), GraphDef.Label.reference("v", "up").as("up")));
 
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open(ShardSettings settings) {
+    Engine open(ShardSettings settings) {
         driver = new LocalDriver();
         try {
-            ShardEngine e = Hosts.open(new FaultyFileIO(), settings, driver);
+            Engine e = Hosts.open(new FaultyFileIO(), settings, driver);
             open.add(e);
             for (TableDef d : List.of(V, E, C)) {
                 e.ddl(Ddl.createTable(d));
@@ -69,7 +70,7 @@ final class ReachTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -78,7 +79,7 @@ final class ReachTest {
     }
 
     /** Nodes named as given, and edges of {@code table} between them by name, in one commit. */
-    static Map<String, Id> build(ShardEngine e, String table, List<String> names, List<String[]> edges) {
+    static Map<String, Id> build(Engine e, String table, List<String> names, List<String[]> edges) {
         Map<String, Id> ids = new TreeMap<>();
         assertTrue(EntityTest.commit(e, t -> {
             for (String n : names) {
@@ -92,7 +93,7 @@ final class ReachTest {
     }
 
     /** A ladder of {@code n} diamonds: t0 to a0 and b0, both to t1, and so on to tn; 2^n paths from t0 to tn. */
-    static Map<String, Id> ladder(ShardEngine e, String table, int n) {
+    static Map<String, Id> ladder(Engine e, String table, int n) {
         List<String> names = new ArrayList<>();
         List<String[]> edges = new ArrayList<>();
         for (int i = 0; i <= n; i++) {
@@ -121,7 +122,7 @@ final class ReachTest {
         return out;
     }
 
-    static QueryResult query(ShardEngine e, String rel) {
+    static QueryResult query(Engine e, String rel) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             return t.query(IrText.parseRel(rel));
         }
@@ -135,7 +136,7 @@ final class ReachTest {
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)  // a runaway reach fails, not hangs
     void aLadderOfDiamondsIsReadOnceANodeNotOnceAPath() {
         for (String table : List.of("e", "c")) {                // not co-located, and co-located
-            ShardEngine e = open(EngineTest.SETTINGS);
+            Engine e = open(EngineTest.SETTINGS);
             int n = 20;                                         // 2^20 paths from bottom to top
             ladder(e, table, n);
             QueryResult up = query(e, "(reach " + from("t0") + " p lad (" + table + ") out 1 64 q d)");
@@ -163,7 +164,7 @@ final class ReachTest {
     @Test
     @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void aCliqueIsReadOnceANode() {
-        ShardEngine e = open(EngineTest.SETTINGS);
+        Engine e = open(EngineTest.SETTINGS);
         int k = 25;
         List<String> names = new ArrayList<>();
         List<String[]> edges = new ArrayList<>();
@@ -188,7 +189,7 @@ final class ReachTest {
 
     @Test
     void cyclesReferencesAndNullStarts() {
-        ShardEngine e = open(EngineTest.SETTINGS);
+        Engine e = open(EngineTest.SETTINGS);
         Map<String, Id> ring = build(e, "c", List.of("r0", "r1", "r2", "r3", "r4"), List.of(
                 new String[] {"r0", "r1"}, new String[] {"r1", "r2"}, new String[] {"r2", "r3"},
                 new String[] {"r3", "r4"}, new String[] {"r4", "r0"}));
@@ -217,7 +218,7 @@ final class ReachTest {
 
     @Test
     void aReachPastMaxRowsNodesIsRefused() {
-        ShardEngine e = open(EngineTest.SETTINGS.withMaxRows(40));
+        Engine e = open(EngineTest.SETTINGS.withMaxRows(40));
         ladder(e, "e", 20);                                     // 61 nodes
         QueryTooLarge x = assertThrows(QueryTooLarge.class,
                 () -> query(e, "(reach " + from("t0") + " p lad (e) out 1 64 q d)"));

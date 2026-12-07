@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.Id;
@@ -58,12 +59,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 final class VectorFuzzTest {
 
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     final List<LocalDriver> drivers = new ArrayList<>();
 
     @AfterEach
     void close() {
-        open.forEach(ShardEngine::close);
+        open.forEach(Engine::close);
         for (LocalDriver d : drivers) {
             if (d.failure() != null) {
                 throw new AssertionError("a step failed", d.failure());
@@ -101,7 +102,7 @@ final class VectorFuzzTest {
     record World(List<Ref<Doc>> docs, List<Ref<Chunk>> chunks, List<Ref<Cites>> cites) {
     }
 
-    static World grow(ShardEngine e, Random r, int docs) {
+    static World grow(Engine e, Random r, int docs) {
         World w = new World(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
         for (int i = 0; i < docs; i++) {
             try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -233,7 +234,7 @@ final class VectorFuzzTest {
         for (int g = 0; g < worlds; g++) {
             LocalDriver driver = new LocalDriver();
             drivers.add(driver);
-            ShardEngine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
+            Engine e = Hosts.open(new FaultyFileIO(), EngineTest.SETTINGS, driver);
             open.add(e);
             assertTrue(e.register(KbSchema.INSTANCE).committed());
             assertTrue(e.ddl(Ddl.setEmbeddingState("doc@v1", EmbeddingState.DEFAULT)).committed());
@@ -247,7 +248,7 @@ final class VectorFuzzTest {
                 }
                 Forcing f = new Forcing();
                 for (f.choice = 0; f.choice < f.candidates; f.choice++) {
-                    try (Txn t = e.begin(TxnOptions.snapshot(), f)) {
+                    try (Txn t = Hosts.inProcess(e).begin(TxnOptions.snapshot(), f)) {
                         check(t, s, all, seen, recall);
                     }
                 }
@@ -325,7 +326,7 @@ final class VectorFuzzTest {
         int loaded = 0;
         for (int g = 0; g < 3; g++) {
             FaultyFileIO io = new FaultyFileIO();
-            ShardEngine e = open(io, settings);
+            Engine e = open(io, settings);
             assertTrue(e.register(KbSchema.INSTANCE).committed());
             assertTrue(e.ddl(Ddl.setEmbeddingState("doc@v1", EmbeddingState.DEFAULT)).committed());
             Random r = new Random(707 + g);
@@ -343,7 +344,7 @@ final class VectorFuzzTest {
                     seen.merge("restarted", 1, Integer::sum);
                 }
                 Forcing hf = new Forcing();
-                Held h = new Held(e.begin(TxnOptions.snapshot(), hf), hf, new ArrayList<>(), new ArrayList<>());
+                Held h = new Held(Hosts.inProcess(e).begin(TxnOptions.snapshot(), hf), hf, new ArrayList<>(), new ArrayList<>());
                 for (int n = 0; n < 4; n++) {
                     Search s = search(r, w);
                     h.searches().add(s);
@@ -361,7 +362,7 @@ final class VectorFuzzTest {
                     }
                     Forcing f = new Forcing();
                     for (f.choice = 0; f.choice < f.candidates; f.choice++) {
-                        try (Txn t = e.begin(TxnOptions.snapshot(), f)) {
+                        try (Txn t = Hosts.inProcess(e).begin(TxnOptions.snapshot(), f)) {
                             check(t, s, all, seen, recall);
                         }
                     }
@@ -386,9 +387,9 @@ final class VectorFuzzTest {
                 drivers.getLast().hold("vectors", false);
             }
             held.forEach(x -> x.txn().close());
-            assertEquals(2, e.shard().vectors().loads(), "after the restart, doc@v1 and doc@v2 from their files");
-            assertEquals(0, e.shard().vectors().builds(), "and none rebuilt");
-            loaded += e.shard().vectors().loads();
+            assertEquals(2, Hosts.inProcess(e).shard().vectors().loads(), "after the restart, doc@v1 and doc@v2 from their files");
+            assertEquals(0, Hosts.inProcess(e).shard().vectors().builds(), "and none rebuilt");
+            loaded += Hosts.inProcess(e).shard().vectors().loads();
         }
         assertTrue(recall[1] >= 0.95 * recall[0], "HNSW recall " + recall[1] + " of " + recall[0]);
         System.out.println("vector churn: " + seen + ", HNSW found " + recall[1] + " of " + recall[0] + ", "
@@ -403,9 +404,9 @@ final class VectorFuzzTest {
      * Waits until every vector index has its file. The step writes it after the build, which on a daemon is the next
      * frame's call, so a restart right after a build would find no file and build again (slice R plan W3).
      */
-    static void awaitSaved(ShardEngine e) {
+    static void awaitSaved(Engine e) {
         long deadline = System.nanoTime() + 30_000_000_000L;
-        while (!e.shard().vectors().saved()) {
+        while (!Hosts.inProcess(e).shard().vectors().saved()) {
             if (System.nanoTime() > deadline) {
                 throw new AssertionError("the vector indexes were never saved");
             }
@@ -418,16 +419,16 @@ final class VectorFuzzTest {
         }
     }
 
-    ShardEngine open(FaultyFileIO io, ShardSettings settings) throws java.io.IOException {
+    Engine open(FaultyFileIO io, ShardSettings settings) throws java.io.IOException {
         LocalDriver driver = new LocalDriver();
         drivers.add(driver);
-        ShardEngine e = Hosts.open(io, settings, driver);
+        Engine e = Hosts.open(io, settings, driver);
         open.add(e);
         return e;
     }
 
     /** One commit of churn: re-embeddings in each space, unembeddings where a version allows it, deletes, new chunks. */
-    static void churn(ShardEngine e, Random r, World w, Map<String, Integer> seen) {
+    static void churn(Engine e, Random r, World w, Map<String, Integer> seen) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             for (int n = 4 + r.nextInt(10); n > 0; n--) {
                 Ref<Chunk> c = w.chunks().get(r.nextInt(w.chunks().size()));
@@ -479,7 +480,7 @@ final class VectorFuzzTest {
 
 
     /** Similarity in a filter and in a sort, against the reference over every chunk. */
-    static void similarity(ShardEngine e, Random r) {
+    static void similarity(Engine e, Random r) {
         for (int n = 0; n < 60; n++) {
             boolean v2 = r.nextBoolean();
             String key = v2 ? "doc@v2" : "doc@v1";

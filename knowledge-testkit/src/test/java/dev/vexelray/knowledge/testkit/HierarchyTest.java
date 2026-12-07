@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.testkit;
 
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
@@ -50,12 +51,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class HierarchyTest {
 
     final FaultyFileIO io = new FaultyFileIO();
-    final List<ShardEngine> open = new ArrayList<>();
+    final List<Engine> open = new ArrayList<>();
     LocalDriver driver;
 
-    ShardEngine open() throws IOException {
+    Engine open() throws IOException {
         driver = new LocalDriver();
-        ShardEngine e = Hosts.open(io, EngineTest.SETTINGS, driver);
+        Engine e = Hosts.open(io, EngineTest.SETTINGS, driver);
         open.add(e);
         assertTrue(e.register(TreeSchema.INSTANCE).committed());
         return e;
@@ -63,7 +64,7 @@ final class HierarchyTest {
 
     @AfterEach
     void close() {
-        for (ShardEngine e : open) {
+        for (Engine e : open) {
             e.close();
         }
         if (driver != null && driver.failure() != null) {
@@ -71,11 +72,11 @@ final class HierarchyTest {
         }
     }
 
-    static Outcome commit(ShardEngine e, Consumer<Txn> body) {
+    static Outcome commit(Engine e, Consumer<Txn> body) {
         return EntityTest.commit(e, body);
     }
 
-    static <T> Optional<T> read(ShardEngine e, Ref<T> ref) {
+    static <T> Optional<T> read(Engine e, Ref<T> ref) {
         return EntityTest.read(e, ref);
     }
 
@@ -84,7 +85,7 @@ final class HierarchyTest {
                  Ref<Comment> comment) {
     }
 
-    static World world(ShardEngine e) {
+    static World world(Engine e) {
         List<Ref<Folder>> folders = new ArrayList<>();
         List<Ref<Doc>> docs = new ArrayList<>();
         Object[] refs = new Object[4];
@@ -118,7 +119,7 @@ final class HierarchyTest {
         return w;
     }
 
-    static <T> List<T> under(ShardEngine e, Ref<?> ancestor, dev.vexelray.knowledge.api.entity.EntityType<T> type) {
+    static <T> List<T> under(Engine e, Ref<?> ancestor, dev.vexelray.knowledge.api.entity.EntityType<T> type) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             return t.under(ancestor, type);
         }
@@ -126,7 +127,7 @@ final class HierarchyTest {
 
     @Test
     void entitiesAreKeyedUnderTheirParentsAndFoundById() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         World w = world(e);
         assertEquals("doc00", read(e, w.docs().getFirst()).orElseThrow().title(), "found by ID, through the ID index");
         assertEquals(2, under(e, w.a(), Folder_.TYPE).size());
@@ -152,7 +153,7 @@ final class HierarchyTest {
 
     @Test
     void aChildNeedsItsParentFirstUnlessTheParentIsARoot() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         assertThrows(EngineException.class, () -> commit(e, t -> {
             Ref<Account> a = t.newRef(Account_.TYPE);
             t.put(new Account(a, "a"));
@@ -170,7 +171,7 @@ final class HierarchyTest {
 
     @Test
     void deletingCascadesThroughTheSubtreeOrIsRestricted() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         World w = world(e);
         String v = assertInstanceOf(Outcome.ConstraintViolated.class, commit(e, t -> t.delete(w.a()))).constraint();
         assertTrue(v.contains("note.account"), v);
@@ -194,7 +195,7 @@ final class HierarchyTest {
 
     @Test
     void reparentMovesTheSubtreeKeepingIdsAndReferences() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         World w = world(e);
         Ref<Folder> moving = w.folders().get(1);
         assertThrows(EngineException.class, () -> commit(e, t -> t.put(new Folder(moving, w.b(), "f1"))),
@@ -224,7 +225,7 @@ final class HierarchyTest {
 
     @Test
     void aReparentRacingAWriteInTheSubtreeConflicts() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         World w = world(e);
         Ref<Folder> moving = w.folders().get(1);
         Ref<Doc> inside = w.docs().get(2);
@@ -257,7 +258,7 @@ final class HierarchyTest {
 
     @Test
     void extensionsArePromotedReplacedAndDemoted() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         World w = world(e);
         Ref<Doc> doc = w.docs().getFirst();
         Instant at = Instant.parse("2026-11-29T10:00:00Z");
@@ -299,7 +300,7 @@ final class HierarchyTest {
 
     @Test
     void aPromoteRacingADeleteOfTheBaseConflicts() throws IOException {
-        ShardEngine e = open();
+        Engine e = open();
         for (int order = 0; order < 3; order++) {
             Ref<Account>[] a = new Ref[1];
             assertTrue(commit(e, t -> {
