@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>dev.vexelray.knowledge</groupId>
+        <artifactId>vexelray-knowledge-engine</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>knowledge-wire</artifactId>
+
+    <description>
+        The protocol between a client and the server (slice 5 plan §6.1): intrabuf records and their topics. Rows travel
+        as row-codec bytes with their types, the plan IR in its own codec, IDs as 12 bytes, and definitions as records.
+        Requests are BACKWARD, replies and feed records FULL (C-15). Knows the runtime only for its annotations, the
+        idempotency key and the deadline; the links are the runtime's.
+    </description>
+
+    <dependencies>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-encoding</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-expr</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>sibarum.atchung</groupId>
+            <artifactId>atchung-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>sibarum.intrabuf</groupId>
+            <artifactId>intrabuf-runtime</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <!-- intrabuf writes each record's codec. No runtime processor: no part lives here. -->
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>sibarum.intrabuf</groupId>
+                            <artifactId>intrabuf-processor</artifactId>
+                            <version>${intrabuf.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                    <compilerArgs combine.children="append">
+                        <arg>-Aintrabuf.buildVersion=${project.version}</arg>
+                        <arg>-Aintrabuf.module=${project.artifactId}</arg>
+                    </compilerArgs>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

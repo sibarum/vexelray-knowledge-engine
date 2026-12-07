@@ -41,6 +41,16 @@ public interface Engine extends AutoCloseable {
     Outcome register(Schema schema);
 
     /**
+     * Registers definitions as data (slice 5 plan C-13): the same schema transaction as {@link #register(Schema)},
+     * with the same checks and outcomes, but with no codecs, so it creates and changes tables, graphs and spaces and
+     * lets no entity type be read or written through this engine. What a server runs for a client, which keeps the
+     * codecs; {@code register(schema)} is {@code register(Definitions.of(schema))} with the codecs kept.
+     *
+     * @throws EngineException if a change is incompatible, naming each difference; nothing is applied
+     */
+    Outcome register(Definitions definitions);
+
+    /**
      * Begins a transaction.
      *
      * @throws EngineException if a trusted snapshot lies outside {@code [now − X, now + max_offset]}

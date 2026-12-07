@@ -1,7 +1,7 @@
 # Slice 5: the server and its client
 
-Status: **planned**: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4). Not
-started. This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+Status: **in progress**: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
+W0 and W1 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
 an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -342,6 +342,57 @@ As built in W0 (2026-12-06), which is done:
     checks that a page of C-14's 1,000 rows stays well under it.
   - **Not as drafted:** a connect end lists what it carries, since its accept end is another program. An accept end
     carries what its daemons hear with a `Peer` and send with a `PeerSender`. Only a daemon may do either.
+
+As built in W1 (2026-12-07), which is done:
+
+- **`knowledge-wire`** holds the protocol's records, each named `knowledge.wire.<Record>` with an edge topic:
+  - 25 requests, BACKWARD, listed in `Wire.UP`. Each carries `@IdempotencyKey long id`, unique in its session, and
+    `@Deadline long within`, the milliseconds the client waits for the answer.
+  - 15 replies and feed records, FULL, listed in `Wire.DOWN`. A reply carries its request's id. A feed record
+    carries `seq`, its number in its feed.
+  - 19 parts that both directions use, such as definitions, rows and outcomes. They are FULL, because a FULL record
+    may contain only FULL ones.
+  - `Specs` converts each engine value to its record and back.
+  - The module knows the runtime only through two annotations from its `-api` module. It depends on `-api`, atchung
+    and intrabuf, and on nothing that the runtime's current refactor touches.
+- **Not as §6.1 drafted:**
+  - `Alter` carries a `Ddl` and `Describe` asks for a definition by name, since the drafted names clash with the API's
+    own types.
+  - `SpaceAt` is added, for `Txn.embedding`, which §6.1 left out.
+  - The client numbers its own transactions, cursors and feeds, so it can send the next request before the answer
+    arrives.
+  - `Insert` carries the ID the client took from its block, or none, in which case the server allocates one (C-11).
+  - A row carries its column types, one code a byte, so it decodes without the catalog. The server still checks the
+    types against the catalog.
+- **Not on the wire yet:** `reparent`, `under`, `promote`, `extension`, `demote` and typed queries. The client
+  encodes entities itself, but the hierarchy and extension calls need the server's help. W2 decides how; any request
+  it adds is a minor version of the wire.
+- **C-13, registration as data:**
+  - `Definitions` in `knowledge-api` holds a schema's tables, graphs and spaces, without codecs. The new
+    `Engine.register(Definitions)` runs the same schema transaction, checks and outcomes as `register(Schema)`.
+  - `Shard.register(Schema)` is now `register(Definitions.of(schema))`, followed by keeping the codecs if it
+    commits.
+  - `RegistrationAsDataTest` runs the registration suite a second time through definitions. It also shows that
+    definitions alone create tables but let no entity be written.
+- **G4, measured** (`WireTest`):
+  - A page of 1,000 ordinary rows of about 60 bytes is 63 KiB.
+  - A stored row is at most 16 MiB, since it is written in one commit and a commit's log record
+    (`LogConfig.DEFAULT`) is at most 16 MiB. A thousand such rows would not fit a frame.
+  - So a page also stops once its rows pass `Wire.PAGE_BYTES` (16 MiB), holding at least one row. The worst page,
+    just under the budget and then a 16 MiB row, is 31 MiB, under the 64 MiB frame.
+  - A query whose IR or single output row is over a frame by itself is refused by the runtime as too large. The
+    server answers it with `Refused` (W2).
+  - `Wire.MAX_FRAME` copies the runtime's `Link.MAX_FRAME`, so that the wire depends only on the runtime's
+    annotations. A change to the runtime's limit must be copied here.
+- **C-15:** `knowledge-wire/src/test/resources/golden` holds one payload of each record, which `WireTest` reads back.
+  A dev build refuses a payload whose structure has drifted (`SNAPSHOT_DRIFT`), so after a deliberate change to a
+  record, the golden files are written again with `-Dwire.golden=write`. Which builds must read each other is still
+  decided at the first release.
+- **Guards (§9):**
+  - `knowledge-wire` joins the modules that know the runtime.
+  - Guard 3 is built: every intrabuf record in `knowledge-wire` declares BACKWARD or FULL. It is shown red on a
+    record that leaves the mode out and on one that says STRICT.
+  - Guard 2 waits for `knowledge-client` in W2.
 
 ---
 

@@ -86,6 +86,11 @@ public final class ShardEngine implements Engine {
     }
 
     @Override
+    public Outcome register(dev.vexelray.knowledge.api.Definitions definitions) {
+        return shard.register(definitions);
+    }
+
+    @Override
     public Txn begin(TxnOptions options) {
         return begin(options, Planner.Chooser.CHEAPEST);
     }

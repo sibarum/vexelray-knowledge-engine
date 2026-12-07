@@ -49,7 +49,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Slice 2 plan §8.1, registration: each compatible change of §4 is applied, each incompatible one refused with the
  * difference, one test each; rows stored before a change read through the new type.
  */
-final class RegistrationTest {
+class RegistrationTest {
 
     final FaultyFileIO io = new FaultyFileIO();
     final List<ShardEngine> open = new ArrayList<>();
@@ -76,6 +76,14 @@ final class RegistrationTest {
         return () -> List.of(types);
     }
 
+    /**
+     * Registers {@code schema} with {@code e}: here as an application in process does, with its codecs.
+     * {@link RegistrationAsDataTest} registers its definitions instead, as a server does for a client (slice 5 C-13).
+     */
+    Outcome register(ShardEngine e, Schema schema) {
+        return e.register(schema);
+    }
+
     static Outcome commit(ShardEngine e, Consumer<Txn> body) {
         return EntityTest.commit(e, body);
     }
@@ -83,7 +91,7 @@ final class RegistrationTest {
     /** An engine with member as MemberV1 holds it, with three members aged 20, 30 and 40. */
     ShardEngine withMembers() throws IOException {
         ShardEngine e = open();
-        assertTrue(e.register(of(MemberV1_.TYPE, Club_.TYPE)).committed());
+        assertTrue(register(e, of(MemberV1_.TYPE, Club_.TYPE)).committed());
         assertTrue(commit(e, t -> {
             for (int age = 20; age <= 40; age += 10) {
                 t.put(new MemberV1(t.newRef(MemberV1_.TYPE), "m" + age, age));
@@ -92,8 +100,8 @@ final class RegistrationTest {
         return e;
     }
 
-    static void refused(ShardEngine e, EntityType<?> type, String difference) {
-        EngineException x = assertThrows(EngineException.class, () -> e.register(of(type)));
+    void refused(ShardEngine e, EntityType<?> type, String difference) {
+        EngineException x = assertThrows(EngineException.class, () -> register(e, of(type)));
         assertTrue(x.getMessage().contains(difference), "expected \"" + difference + "\" in: " + x.getMessage());
     }
 
@@ -102,14 +110,14 @@ final class RegistrationTest {
         ShardEngine e = withMembers();
         assertEquals(List.of("name", "age"), e.table("member").orElseThrow().columns().stream()
                 .map(c -> c.name()).toList());
-        assertTrue(e.register(of(MemberV1_.TYPE, Club_.TYPE)).committed());
+        assertTrue(register(e, of(MemberV1_.TYPE, Club_.TYPE)).committed());
         assertEquals(MemberV1_.TYPE.table(), e.table("member").orElseThrow());
     }
 
     @Test
     void aNewNullableComponentIsAddedAndOldRowsReadItAsNull() throws IOException {
         ShardEngine e = withMembers();
-        assertTrue(e.register(of(MemberV2_.TYPE)).committed());
+        assertTrue(register(e, of(MemberV2_.TYPE)).committed());
         assertEquals(List.of("name", "age", "nick"), e.table("member").orElseThrow().columns().stream()
                 .map(c -> c.name()).toList(), "stored where they were, the new column last");
         List<MemberV2> members = new ArrayList<>();
@@ -130,7 +138,7 @@ final class RegistrationTest {
     @Test
     void aNewIndexIsBuiltOverTheRowsStored() throws IOException {
         ShardEngine e = withMembers();
-        assertTrue(e.register(of(MemberIndexAdded_.TYPE)).committed());
+        assertTrue(register(e, of(MemberIndexAdded_.TYPE)).committed());
         try (Txn t = e.begin(TxnOptions.snapshot()); RowCursor c = t.scanIndex("member_age", KeyRange.equal(30))) {
             assertTrue(c.next());
             assertEquals("m30", c.row().get(0));
@@ -143,7 +151,7 @@ final class RegistrationTest {
     void aNewUniqueIndexTheRowsBreakIsRefusedAndNothingChanges() throws IOException {
         ShardEngine e = withMembers();
         assertTrue(commit(e, t -> t.put(new MemberV1(t.newRef(MemberV1_.TYPE), "again", 30))).committed());
-        Outcome o = e.register(of(MemberIndexAdded_.TYPE));
+        Outcome o = register(e, of(MemberIndexAdded_.TYPE));
         assertTrue(assertInstanceOf(Outcome.ConstraintViolated.class, o).constraint().contains("member_age"), o.toString());
         assertEquals(MemberV1_.TYPE.table(), e.table("member").orElseThrow());
     }
@@ -151,15 +159,15 @@ final class RegistrationTest {
     @Test
     void aNewCheckIsCheckedOverTheRowsStored() throws IOException {
         ShardEngine e = withMembers();
-        assertTrue(e.register(of(MemberCheckAdded_.TYPE)).committed());
+        assertTrue(register(e, of(MemberCheckAdded_.TYPE)).committed());
         assertInstanceOf(Outcome.ConstraintViolated.class,
                 commit(e, t -> t.put(new MemberCheckAdded(t.newRef(MemberCheckAdded_.TYPE), "kid", 9))));
         refused(e, MemberCheckChanged_.TYPE, "check member.grown: (>= age 18) → (>= age 21)");
 
         ShardEngine young = open2();
-        assertTrue(young.register(of(MemberV1_.TYPE)).committed());
+        assertTrue(register(young, of(MemberV1_.TYPE)).committed());
         assertTrue(commit(young, t -> t.put(new MemberV1(t.newRef(MemberV1_.TYPE), "kid", 9))).committed());
-        Outcome o = young.register(of(MemberCheckAdded_.TYPE));
+        Outcome o = register(young, of(MemberCheckAdded_.TYPE));
         assertTrue(assertInstanceOf(Outcome.ConstraintViolated.class, o).constraint().contains("member.grown"),
                 o.toString());
     }
@@ -175,7 +183,7 @@ final class RegistrationTest {
     @Test
     void aNewReferenceColumnIsAdded() throws IOException {
         ShardEngine e = withMembers();
-        assertTrue(e.register(of(MemberRefAdded_.TYPE)).committed());
+        assertTrue(register(e, of(MemberRefAdded_.TYPE)).committed());
         Ref<Club>[] club = new Ref[1];
         Ref<MemberRefAdded>[] m = new Ref[1];
         assertTrue(commit(e, t -> {
@@ -202,6 +210,6 @@ final class RegistrationTest {
         refused(e, MemberParented_.TYPE, "member: parent null → club");
         assertEquals(MemberV1_.TYPE.table(), e.table("member").orElseThrow(), "nothing was applied");
         // Two types of one table in one schema.
-        assertThrows(EngineException.class, () -> e.register(of(MemberV1_.TYPE, MemberV2_.TYPE)));
+        assertThrows(EngineException.class, () -> register(e, of(MemberV1_.TYPE, MemberV2_.TYPE)));
     }
 }

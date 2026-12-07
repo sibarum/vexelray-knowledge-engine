@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Intrabuf payloads, such as knowledge-wire's golden files: bytes, never line endings to convert.
+*.ibuf binary

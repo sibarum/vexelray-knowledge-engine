@@ -17,8 +17,11 @@ import dev.vexelray.knowledge.testkit.LocalDriver;
 import dev.vexelray.knowledge.time.Hlc;
 import dev.vexelray.knowledge.txn.Sequencer;
 import dev.vexelray.knowledge.vector.Kernels;
+import dev.vexelray.knowledge.wire.Wire;
 import dev.vexelray.knowledge.workload.WorkloadServer;
 import org.junit.jupiter.api.Test;
+import sibarum.intrabuf.Compat;
+import sibarum.intrabuf.annotation.IntrabufMessage;
 
 import java.nio.charset.Charset;
 import java.util.ArrayList;
@@ -63,6 +66,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code Math.fma} or {@code StrictMath.fma}, so the kernels' one reduction order is the only one until §17 Q6 says
  * otherwise; guard 10, generated space metamodels obey guard 6, found by the space type they declare.
  *
+ * And slice 5's (plan §9): guard 1, {@code knowledge-wire} joins the modules that know the runtime, for its
+ * annotations; guard 3, every intrabuf record in it declares BACKWARD or FULL (C-15). Guard 2, that the client names no
+ * server code, waits for {@code knowledge-client} (W2).
+ *
  * Each guard is shown red on a planted violation in its own test, and quiet on look-alikes it must not flag.
  */
 final class GuardsTest {
@@ -99,6 +106,8 @@ final class GuardsTest {
                     Set.of("exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-shard", ShardEngine.class,
                     Set.of("shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time", "api")),
+            // The protocol (slice 5 plan §6.1): the API, the row and IR codecs, and the runtime only for its annotations.
+            new Module("knowledge-wire", Wire.class, Set.of("wire", "expr", "encoding", "api")),
             new Module("knowledge-testkit", LocalDriver.class,
                     Set.of("testkit", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time",
                             "api")),
@@ -182,7 +191,7 @@ final class GuardsTest {
 
     /** The modules that know the runtime: its daemons, and the deployables built on them (slice R plan §3). */
     static final Set<String> KNOW_THE_RUNTIME = Set.of("knowledge-shard-runtime", "knowledge-shard-replica",
-            "knowledge-server", "knowledge-acceptance", "knowledge-workload");
+            "knowledge-server", "knowledge-acceptance", "knowledge-workload", "knowledge-wire");
 
     /** Whether a constant-pool entry names {@code pkg}: a whole package, with slashes or dots, not a prefix of one. */
     static boolean names(String entry, String pkg) {
@@ -205,6 +214,23 @@ final class GuardsTest {
             if (!KNOW_THE_RUNTIME.contains(module.name()) && names(entry, RUNTIME)) {
                 found.add(entry);
             }
+        }
+        return found;
+    }
+
+    /** What marks a record as an intrabuf message in its class file: the annotation, kept as a descriptor. */
+    static final String INTRABUF = "Lsibarum/intrabuf/annotation/IntrabufMessage;";
+
+    /**
+     * Slice 5's guard 3 (plan §9): an intrabuf record that does not declare a compatibility mode of BACKWARD or FULL
+     * (C-15). The annotation is kept in the class file, its mode an enum constant by name; a record that leaves it
+     * out is STRICT, which refuses the build next to it.
+     */
+    static List<String> compat(ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        if (pool.utf8().contains(INTRABUF) && !(pool.utf8().contains("compat")
+                && (pool.utf8().contains("BACKWARD") || pool.utf8().contains("FULL")))) {
+            found.add("an intrabuf record without compat = BACKWARD or FULL");
         }
         return found;
     }
@@ -402,6 +428,15 @@ final class GuardsTest {
                             .anyMatch(f -> f.startsWith(ENGINE + m.pkg() + "/")),
                     m.name() + " has no classes where its anchor is");
         }
+    }
+
+    @Test
+    void everyWireRecordDeclaresBackwardOrFull() {
+        List<String> v = scan(List.of(module("knowledge-wire")), m -> GuardsTest::compat);
+        assertTrue(v.isEmpty(), String.join("\n", v));
+        long records = ConstantPool.module(Wire.class).values().stream().filter(p -> p.utf8().contains(INTRABUF))
+                .count();
+        assertTrue(records >= 40, "too few wire records found: " + records);
     }
 
     // ---- each guard red on a planted violation, quiet on look-alikes ----
@@ -629,6 +664,27 @@ final class GuardsTest {
     @SuppressWarnings("unused")
     static final class PlantedGui {
         static final String GUI = "dev.vexelray.gui.Window";
+    }
+
+    /** An intrabuf record that leaves its mode out, one that says STRICT, and one that says FULL. Never run. */
+    @IntrabufMessage(name = "planted.Unsaid")
+    record PlantedUnsaid(int x) {
+    }
+
+    @IntrabufMessage(name = "planted.Strict", compat = Compat.STRICT)
+    record PlantedStrict(int x) {
+    }
+
+    @IntrabufMessage(name = "planted.Full", compat = Compat.FULL)
+    record PlantedFull(int x) {
+    }
+
+    @Test
+    void slice5Guard3SeesAnIntrabufRecordNeitherBackwardNorFull() {
+        assertEquals(1, compat(ConstantPool.of(PlantedUnsaid.class)).size(), "the mode left out");
+        assertEquals(1, compat(ConstantPool.of(PlantedStrict.class)).size(), "STRICT");
+        assertEquals(List.of(), compat(ConstantPool.of(PlantedFull.class)));
+        assertEquals(List.of(), compat(ConstantPool.of(LookAlikes.class)), "no intrabuf record");
     }
 
     @Test

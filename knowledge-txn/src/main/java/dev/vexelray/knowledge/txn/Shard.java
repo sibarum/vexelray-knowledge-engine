@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.Definitions;
 import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.Id;
@@ -17,8 +18,6 @@ import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
-import dev.vexelray.knowledge.api.entity.GraphType;
-import dev.vexelray.knowledge.api.entity.SpaceType;
 import dev.vexelray.knowledge.api.entity.Schema;
 import dev.vexelray.knowledge.api.vector.EmbeddingState;
 import dev.vexelray.knowledge.encoding.Keys;
@@ -616,11 +615,22 @@ public final class Shard implements AutoCloseable {
     public Outcome register(Schema schema) {
         List<EntityType<?>> types = List.copyOf(schema.types());
         List<ExtensionType<?, ?>> extensions = List.copyOf(schema.extensions());
-        List<GraphDef> graphs = schema.graphs().stream().map(GraphType::graph).toList();
-        List<EmbeddingDef> spaces = schema.embeddings().stream().map(SpaceType::embedding).toList();
-        List<TableDef> defs = new ArrayList<>();
-        types.forEach(x -> defs.add(x.table()));
-        extensions.forEach(x -> defs.add(x.table()));
+        Outcome outcome = register(Definitions.of(schema));
+        if (outcome.committed()) {
+            registry.add(types, extensions);
+        }
+        return outcome;
+    }
+
+    /**
+     * Registers definitions as data (slice 5 plan C-13): everything {@link #register(Schema)} does but keep the
+     * codecs, which are code and stay with whoever holds the schema. Its checks take definitions only. What a server
+     * runs for a client.
+     */
+    public Outcome register(Definitions definitions) {
+        List<GraphDef> graphs = definitions.graphs();
+        List<EmbeddingDef> spaces = definitions.embeddings();
+        List<TableDef> defs = definitions.tables();
         for (TableDef d : defs) {
             if (d.isSystem()) {
                 throw new EngineException("cannot register: table " + d.name() + ": a name beginning with $ is the "
@@ -770,11 +780,7 @@ public final class Shard implements AutoCloseable {
         Outcome outcome = writes.isEmpty() ? new Outcome.Committed(at)
                 : await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
                         guards, List.of(), List.of())));
-        outcome = built(outcome, builds);
-        if (outcome.committed()) {
-            registry.add(types, extensions);
-        }
-        return outcome;
+        return built(outcome, builds);
     }
 
     /**

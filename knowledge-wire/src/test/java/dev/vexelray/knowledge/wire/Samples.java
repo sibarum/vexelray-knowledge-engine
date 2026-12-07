@@ -1,0 +1,210 @@
+package dev.vexelray.knowledge.wire;
+
+import dev.vexelray.knowledge.api.CheckDef;
+import dev.vexelray.knowledge.api.ColumnType;
+import dev.vexelray.knowledge.api.Ddl;
+import dev.vexelray.knowledge.api.DeleteRule;
+import dev.vexelray.knowledge.api.EmbeddingDef;
+import dev.vexelray.knowledge.api.GraphDef;
+import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.IndexDef;
+import dev.vexelray.knowledge.api.Json;
+import dev.vexelray.knowledge.api.KeyRange;
+import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.Row;
+import dev.vexelray.knowledge.api.TableDef;
+import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.api.query.AuditRecord;
+import dev.vexelray.knowledge.api.query.Plan;
+import dev.vexelray.knowledge.api.vector.ElementType;
+import dev.vexelray.knowledge.api.vector.EmbeddingState;
+import dev.vexelray.knowledge.api.vector.ScoreMode;
+import dev.vexelray.knowledge.api.vector.Vec;
+
+import java.lang.reflect.RecordComponent;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/** One instance of every wire record, each field set to something other than its default, and the engine values. */
+final class Samples {
+
+    private Samples() {
+    }
+
+    static final Timestamp TS = new Timestamp(1_765_000_000_000_000L, 7);
+    static final Id ID = Id.of(1_765_000_000_000L, 42, 3, 9);
+    static final Id ID2 = Id.of(1_765_000_000_001L, 42, 3, 10);
+
+    /** Every scalar and array type, with a value each. */
+    static final List<ColumnType> ALL_TYPES = List.of(ColumnType.values());
+
+    static Object value(ColumnType t) {
+        return switch (t) {
+            case BOOL -> true;
+            case INT4 -> -7;
+            case INT8 -> 1L << 40;
+            case FLOAT8 -> -0.5;
+            case TEXT -> "héllo 𝄞";
+            case BYTES -> new byte[]{0, -1, 7};
+            case UUID -> new UUID(1, -2);
+            case TIMESTAMP -> Instant.ofEpochSecond(1_765_000_000L, 123_000);
+            case ID -> ID;
+            case DECIMAL -> new BigDecimal("-12.340");
+            case JSON -> Json.parse("{\"a\":[1,true,null]}");
+            default -> Arrays.asList(value(t.elementType()), null);
+        };
+    }
+
+    static final Row ROW = Row.of(ALL_TYPES.stream().map(Samples::value).toList());
+
+    static final TableDef CLUB = TableDef.builder("club").column("name", ColumnType.TEXT).notNull().build();
+
+    static final TableDef MEMBER = new TableDef("member",
+            List.of(new dev.vexelray.knowledge.api.ColumnDef("name", ColumnType.TEXT, true),
+                    new dev.vexelray.knowledge.api.ColumnDef("age", ColumnType.INT4, false),
+                    new dev.vexelray.knowledge.api.ColumnDef("club", ColumnType.ID, true),
+                    new dev.vexelray.knowledge.api.ColumnDef("tags", ColumnType.TEXT_ARRAY, false)),
+            List.of(new IndexDef("member_name", List.of("name", "age"), true)),
+            List.of(new dev.vexelray.knowledge.api.RefDef("club", "club", DeleteRule.CASCADE)),
+            List.of(new CheckDef("grown", "age >= 18")), "club", null, null);
+
+    static final TableDef FOLLOWS = TableDef.builder("follows")
+            .column("from", ColumnType.ID).notNull().references("member", DeleteRule.CASCADE).source()
+            .column("to", ColumnType.ID).notNull().references("member", DeleteRule.CASCADE).target().build();
+
+    static final GraphDef GRAPH = new GraphDef("social", List.of("member", "club"),
+            List.of(GraphDef.Label.edge("follows"), GraphDef.Label.reference("member", "club").as("in")));
+
+    static final EmbeddingDef SPACE = new EmbeddingDef("bio@v1", List.of("member"), List.of("name"),
+            ElementType.FLOAT16, 8, true, List.of(EmbeddingDef.Hnsw.of(ScoreMode.COSINE, 12, 100)), 0.75,
+            EmbeddingState.ACTIVE);
+
+    static final List<Ddl> DDLS = List.of(Ddl.createTable(CLUB), Ddl.dropTable("club"),
+            Ddl.addColumn("member", "nick", ColumnType.TEXT), Ddl.addIndex("member", new IndexDef("by_age",
+                    List.of("age"), false)), Ddl.addCheck("member", new CheckDef("old", "age < 200")),
+            Ddl.createGraph(GRAPH), Ddl.dropGraph("social"), Ddl.createEmbedding(SPACE), Ddl.dropEmbedding("bio@v1"),
+            Ddl.setEmbeddingState("bio@v1", EmbeddingState.DEFAULT));
+
+    static final List<ColumnType> INDEX = List.of(ColumnType.TEXT, ColumnType.INT4);
+
+    static final List<KeyRange> RANGES = List.of(KeyRange.all(), KeyRange.equal("ada"), KeyRange.equal("ada", null),
+            KeyRange.between(List.of("a"), List.of("b", 3)), KeyRange.range(List.of("a"), false, null, true),
+            KeyRange.range(null, true, List.of("z", 9), false), KeyRange.prefix("ad"));
+
+    static final List<Outcome> OUTCOMES = List.of(new Outcome.Committed(TS),
+            new Outcome.Conflict(List.of("member " + ID), TS), new Outcome.DeadlineExceeded(),
+            new Outcome.ConstraintViolated("unique member_name"),
+            new Outcome.Duplicate(new Outcome.Conflict(List.of("x"), TS)));
+
+    static final Plan PLAN = new Plan("Filter", "age > 3", 12, List.of(new Plan("Scan", "member", 40, List.of())));
+
+    static final AuditRecord AUDIT = new AuditRecord("from member", TS, PLAN, List.of("member_name"),
+            List.of(new AuditRecord.OperatorStats("Scan", 40, 1_000)), 3, 5_000, 2, List.of("bio@v1"));
+
+    static final List<Vec> VECS = List.of(Vec.float32(1, -2.5f, 3), Vec.float16Rounded(0.5f, 1), Vec.int8(0.25f,
+            (byte) -3, (byte) 4));
+
+    // ---- one of each record -------------------------------------------------------------------------------------
+
+    static RowBytes rowBytes() {
+        return Specs.row(ALL_TYPES, ROW);
+    }
+
+    static byte[] id() {
+        return Specs.id(ID);
+    }
+
+    static final byte[] KEY = {1, 2, 3, 4};
+    static final byte[] IR = {9, 8, 7};
+
+    /** An instance of every record that crosses the link, up then down. */
+    static List<Record> messages() {
+        Stamp s = Specs.stamp(TS);
+        return List.of(
+                new Begin(1, 500, 2, "SNAPSHOT", s, s, true, true),
+                new Get(1, 500, 2, "member", id()),
+                new Scan(1, 500, 2, 3, 1000, "member"),
+                new ScanIndex(1, 500, 2, 3, 1000, "member_name", Specs.range(RANGES.get(3), INDEX)),
+                new ScanUnder(1, 500, 2, 3, 1000, "member", id()),
+                new Insert(1, 500, 2, "member", id(), rowBytes()),
+                new Update(1, 500, 2, "member", id(), rowBytes()),
+                new Delete(1, 500, 2, "member", id()),
+                new Embed(1, 500, 2, "member", id(), "bio@v1", Specs.vec(VECS.get(2)), "a bio"),
+                new Unembed(1, 500, 2, "member", id(), "bio@v1"),
+                new Vector(1, 500, 2, "member", id(), "bio@v1"),
+                new SpaceAt(1, 500, 2, "bio"),
+                new Query(1, 500, 2, 3, 1000, IR),
+                new Explain(1, 500, 2, IR),
+                new NextPage(1, 500, 3, 1000),
+                new CloseCursor(1, 500, 3),
+                new Commit(1, 500, 2, KEY, s, true),
+                new Abandon(1, 500, 2),
+                Specs.alter(1, 500, DDLS.get(3)),
+                Specs.register(1, 500, new dev.vexelray.knowledge.api.Definitions(List.of(CLUB, MEMBER, FOLLOWS),
+                        List.of(GRAPH), List.of(SPACE))),
+                new Describe(1, 500, "table", "member"),
+                new Ids(1, 500, "member", 256),
+                new Subscribe(1, 500, 4, List.of("member"), s, true),
+                new Unsubscribe(1, 500, 4),
+                new Stream(1, 500, KEY, s, List.of(new WriteSpec("member", id(), rowBytes()),
+                        new WriteSpec("member", Specs.id(ID2), null))),
+                new Done(1),
+                new Began(1, s),
+                new Got(1, rowBytes()),
+                new Inserted(1, id()),
+                new Page(1, 3, List.of(rowBytes()), List.of(id()), true, List.of("a"), Specs.types(ALL_TYPES),
+                        List.of(Specs.id(ID2)), List.of(rowBytes()), Specs.audit(AUDIT)),
+                new Planned(1, Specs.plan(PLAN)),
+                new VectorFound(1, Specs.vec(VECS.get(0)), "a bio", true),
+                new Ended(1, Specs.outcome(OUTCOMES.get(4))),
+                new Described(1, Specs.table(MEMBER), Specs.graph(GRAPH), Specs.space(SPACE)),
+                new IdBlock(1, "member", List.of(id(), Specs.id(ID2))),
+                new Streamed(1, KEY, Specs.outcome(OUTCOMES.get(1))),
+                new Refused(1, "too old", "feed too old"),
+                new Changes(5, 4, s, List.of(new ChangeSpec("member", id(), rowBytes()),
+                        new ChangeSpec("member", Specs.id(ID2), null))),
+                new Watermark(6, 4, s),
+                new FeedLost(7, 4, s));
+    }
+
+    /** Whether two values are the same, field by field, arrays by content: records compare arrays by identity. */
+    static boolean same(Object a, Object b) {
+        if (a == null || b == null) {
+            return a == b;
+        }
+        if (a instanceof byte[] x && b instanceof byte[] y) {
+            return Arrays.equals(x, y);
+        }
+        if (a instanceof List<?> x && b instanceof List<?> y) {
+            if (x.size() != y.size()) {
+                return false;
+            }
+            for (int i = 0; i < x.size(); i++) {
+                if (!same(x.get(i), y.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (a instanceof Map<?, ?> x && b instanceof Map<?, ?> y) {
+            return x.equals(y);
+        }
+        if (a instanceof Record && a.getClass() == b.getClass()) {
+            try {
+                for (RecordComponent c : a.getClass().getRecordComponents()) {
+                    if (!same(c.getAccessor().invoke(a), c.getAccessor().invoke(b))) {
+                        return false;
+                    }
+                }
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError(e);
+            }
+            return true;
+        }
+        return a.equals(b);
+    }
+}

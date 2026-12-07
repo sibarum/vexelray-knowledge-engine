@@ -97,6 +97,11 @@
             <artifactId>knowledge-server</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-wire</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
