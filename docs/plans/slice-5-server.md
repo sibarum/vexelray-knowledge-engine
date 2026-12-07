@@ -146,7 +146,8 @@ C-16's bounds are still to be set, by the author, from the numbers W2 and W3 mea
 
 ## 5. What the runtime does not have yet
 
-Found while drafting. Each is raised in the runtime's plan as a question before W0 builds on it.
+Found while drafting. **Raised as the runtime's Q23** (2026-12-06, its clean-slate.md §5.5), with a recommendation
+that covers all four. G1 is built in the runtime once the author rules on it.
 
 | | Gap | For slice 5 |
 |---|---|---|
@@ -306,6 +307,24 @@ Each step ends with `mvn verify` green and a commit on `develop`.
 | **W5** | The log kept for the window; `Feeds`, replay and the seam; watermarks; `FeedLost` | The feed checker and `DifferentialTest` (§1 items 5 and 7) |
 | **W6** | `knowledge-embedded`; the client acceptance binary; native; the client kill test | §1 items 3 and 8 |
 | **W7** | architecture.md says what was built (§7.2, §8, §11.0, §11.4, §13, §15, §17 Q8 and Q18), with the measured latency | The docs say what was built |
+
+As built in W0 so far (2026-12-06):
+
+- **The proofs:** `proofs/KnowledgeProofs/Feed.lean` puts §6.7's lemmas on the commit model. A feed from `T` is the
+  log's entries above `T`.
+  - `mem_feed`, `feed_nodup` and `feed_ordered`: every entry once, in timestamp order.
+  - `feed_seam`: replay then live gives the whole later feed.
+  - `feed_final` and `feed_after_watermark`: once a read at `W` is servable, everything the log gains is above `W`.
+  - `read_your_writes`: a read at or above a session's commit timestamp sees the commit in any later state.
+  `lake build` is green, and `AxiomCheck.lean` finds only the standard axioms over 2,094 declarations in 15 modules.
+  - **A change to §6.7's wording:** a watermark is a timestamp a read could be served at (the model's `canRead`).
+    That is what `feed_final` needs, and it is what the Java's applied watermark is.
+  - **Not proved:** that watermarks only rise. The feed sends the highest it has computed, so that holds by
+    construction, not by the protocol.
+- **The runtime's Q23** (its clean-slate.md §5.5): accepted links, drafted for ruling with G2 to G4 folded in. The
+  recommendation is declared `@Accept` and `@Connect` ends, messages keyed by `Peer`, ends matched at connect by
+  intrabuf fingerprint, a bounded outbox per peer, and fragmentation in `-link` if messages outgrow a frame.
+- **Waiting on the author:** the ruling on Q23. G1 is then built in the runtime, which ends W0.
 
 ---
 

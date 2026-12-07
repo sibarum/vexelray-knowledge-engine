@@ -264,6 +264,25 @@ changes afterwards.
 **Publishing early misses rows** (`early_publish_misses`). Published before the backfill is done, the index serves
 a read that misses a row.
 
+## Changefeeds and a session's own writes
+
+`KnowledgeProofs/Feed.lean`, for slice 5 (`docs/plans/slice-5-server.md` §6.7), on the commit model. A changefeed
+from `T` replays the log, then gives what each log force appends, and sends watermarks. A session begins at or
+above its last commit's timestamp.
+
+**A feed gives every entry above `T`, once each, in timestamp order** (`mem_feed`, `feed_nodup`, `feed_ordered`).
+
+**Nothing is missed or repeated at the seam** (`feed_seam`). Replaying the log as it is when the feed starts, then
+giving what the log gains afterwards, gives exactly the feed of the later log.
+
+**A watermark is final** (`feed_final`, `feed_after_watermark`). If a read at `W` could be served in some state,
+everything the log gains from then on is above `W`. So a feed that has given that state's log and then sends `W` has
+given every entry at or below `W` it will ever give. The proof rests on two facts. Batches in flight are above any
+servable timestamp. Everything accepted later is above the clock at the time (`run_fresh`).
+
+**Read your writes** (`read_your_writes`). A commit accepted in some state, appended or still waiting for its force,
+is seen on every key it writes by any read at a snapshot at or above its timestamp that is served in any later state.
+
 ### Not covered
 
 - One node only in the commit model. `Moving.lean` combines copies and handoff for one unit, but leaves out
@@ -302,6 +321,7 @@ a read that misses a row.
 | `KnowledgeProofs/Partial.lean` | one shard of several units with copies of some of them and a lead per unit: partial copies' reads are exact and compose into snapshots; per-unit timestamp order; mixed leads break whole-log order; the HLC refuses leading stamps |
 | `KnowledgeProofs/References.lean` | rows and references over the log: with slice 2's guards, references never dangle at any timestamp; a delete without its range guard leaves one dangling |
 | `KnowledgeProofs/Backfill.lean` | an index built while writers run, backfilled below the watermark: exact from publication on, reads stable; publishing before the backfill misses rows |
+| `KnowledgeProofs/Feed.lean` | changefeeds over the log: every entry above `T` once, in order; replay then live misses nothing; a watermark is final; a session reads its own writes |
 | `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
 | `Differential.lean` | not a proof: the model as an oracle. Reads histories of model actions on stdin and prints what `Model.lean` does with them, for the Java sequencer's differential test (`knowledge-txn`'s `DifferentialTest`). Commit lines may carry guards (slice 2). Run with `lake env lean --run Differential.lean < histories.txt` after a build |
 
