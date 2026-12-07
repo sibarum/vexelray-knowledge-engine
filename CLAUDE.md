@@ -31,7 +31,7 @@ needs the dependency `mvn install`ed to the local `.m2` first.
 
 | Repo | Why it matters here |
 |---|---|
-| **vexelray-runtime** | What the engine is built on: daemons, lifecycle hooks, portable-daemon rules, runtimes spawning runtimes. Its `docs/plans/clean-slate.md` §2.4–§2.7 and R6 are about this engine. Not a dependency until slice R. |
+| **vexelray-runtime** | What the engine is built on: daemons, lifecycle hooks, portable-daemon rules, runtimes spawning runtimes. Its `docs/plans/clean-slate.md` §2.4–§2.7 and R6 are about this engine. A dependency since slice R. |
 | **atchung** | The typed bus; also `elektroq`, the wire between runtimes. |
 | **intrabuf** | Compile-time serialization; the engine's protocol messages will be intrabuf records. |
 | **vexelray-gui** | Its automation port (`vexelray-gui-automation`) and inspector link are mostly GUI-free and are the candidate diagnostics link for the engine, so ottermate and the Inspector could attach to it. Splitting them out is not started. |

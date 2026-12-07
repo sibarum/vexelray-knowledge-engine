@@ -9,7 +9,7 @@ built from it change in one atomic commit. Built as a network of portable daemon
 - [docs/plans/slice-2-objects-and-queries.md](docs/plans/slice-2-objects-and-queries.md): the second slice, done.
 - [docs/plans/slice-3-graph.md](docs/plans/slice-3-graph.md): the third slice, the graph, done.
 - [docs/plans/slice-4-vectors.md](docs/plans/slice-4-vectors.md): the fourth slice, vectors, done.
-- [docs/plans/slice-R-runtime.md](docs/plans/slice-R-runtime.md): slice R, the shard on `vexelray-runtime` daemons, in progress.
+- [docs/plans/slice-R-runtime.md](docs/plans/slice-R-runtime.md): slice R, the shard on `vexelray-runtime` daemons, done.
 - [proofs/](proofs/README.md): Lean proofs of the commit protocol and clock bounds, and an executable model of it.
 
 ## Status
@@ -46,6 +46,13 @@ indexes are kept current from the commits, versioned by snapshot, checkpointed t
 A vector fuzzer checks every flat path exactly, and every HNSW path for visibility and recall, under churn, at old
 snapshots and across restarts. The workload's vector half runs as a native binary, through the kill test. See the
 [slice plan](docs/plans/slice-4-vectors.md).
+
+Slice R, the shard on `vexelray-runtime`, is done. Each of the shard's five steps runs on a daemon, parked until work
+queued for it wakes it, so an idle shard does nothing. With a 100 µs frame, a lone commit is within 0.1 ms of the
+polling test driver. A server runtime spawns the shard-replica runtime in its JVM or as a child process, restarts it
+if it dies, and hears its status. The slice 1–4 suites pass again on daemons. The acceptance binary runs natively in
+both placements, and the kill test kills its child shard three times and finds every acknowledged row. See the
+[slice plan](docs/plans/slice-R-runtime.md).
 
 ## Build
 

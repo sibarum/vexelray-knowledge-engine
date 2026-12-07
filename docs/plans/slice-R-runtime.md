@@ -1,6 +1,6 @@
 # Slice R: the shard on `vexelray-runtime`
 
-Status: **in progress**: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04, W2 to W5 2026-12-05. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
+Status: **done** 2026-12-06: planned 2026-11-30, its decisions ruled as recommended by the author the same day (§4); W0 and W1 done 2026-12-04, W2 to W5 2026-12-05, W6 2026-12-06. This is the slice [architecture.md](../architecture.md) §15 lists as **R**:
 the shard hosted by `vexelray-runtime` daemons. It is also where the runtime's own milestone R6
 ([clean-slate.md](../../../vexelray-runtime/docs/plans/clean-slate.md) §4.1) starts. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
@@ -472,6 +472,27 @@ As built in W5 (2026-12-05):
 - **Shown by** `WorkloadTest` on the JVM program and `WorkloadNativeTest` on the binary from `mvn -Pnative verify`
   (empty reachability config): every part's three phases with the shard in the server's process and as a child, and
   the kill test with three restarts. The JVM kill test passed 4 runs out of 4.
+
+As built in W6 (2026-12-06), the docs:
+
+- **architecture.md:**
+  - §11.0 has *As built in slice R*: the step daemons and their wakes, the 100 µs frame with the measured latency, the
+    shard opened in a provider, the one binary, and what showed it.
+  - §10's registry is `All<IndexPlugin>`, built.
+  - §14 places the new modules: `knowledge-shard-runtime`, `knowledge-shard-replica` and `knowledge-acceptance` with
+    the daemons; `knowledge-server` and `knowledge-workload` with the deployables. Each runtime entry is in a module of
+    its own.
+  - §15 marks slice R done.
+  - §17 Q10 has the runtime's Q22 built.
+- **The runtime's clean-slate.md:**
+  - Its status and §4.0 have R6a built.
+  - R6 has *R6a as built*: the measured pacing, the spawn and kill, `Runtimes` as a test host, G5 and G6 fixed there,
+    and the processor that claimed `*`.
+  - §2.7 notes that the shard replica's daemons are the steps, not a split of storage and transactions, which is M8.
+  - Q9 has slice R's evidence for ruling. Q9 stays open: it is the author's to close.
+- **README** has slice R done, with a paragraph on it. **CLAUDE.md** has the runtime as a dependency.
+- §1's six items are each shown by the tests recorded at W2 to W5. Nothing but docs changed in W6, so W5's green
+  `mvn verify` and `mvn -Pnative verify` stand.
 
 ---
 
