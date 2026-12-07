@@ -147,7 +147,7 @@ C-16's bounds are still to be set, by the author, from the numbers W2 and W3 mea
 ## 5. What the runtime does not have yet
 
 Found while drafting. **Raised as the runtime's Q23** (2026-12-06, its clean-slate.md §5.5), with a recommendation
-that covers all four. G1 is built in the runtime once the author rules on it.
+that covers all four. **Ruled A and built in the runtime the same day**; what each became is in §10, "As built in W0".
 
 | | Gap | For slice 5 |
 |---|---|---|
@@ -308,7 +308,7 @@ Each step ends with `mvn verify` green and a commit on `develop`.
 | **W6** | `knowledge-embedded`; the client acceptance binary; native; the client kill test | §1 items 3 and 8 |
 | **W7** | architecture.md says what was built (§7.2, §8, §11.0, §11.4, §13, §15, §17 Q8 and Q18), with the measured latency | The docs say what was built |
 
-As built in W0 so far (2026-12-06):
+As built in W0 (2026-12-06), which is done:
 
 - **The proofs:** `proofs/KnowledgeProofs/Feed.lean` puts §6.7's lemmas on the commit model. A feed from `T` is the
   log's entries above `T`.
@@ -321,10 +321,27 @@ As built in W0 so far (2026-12-06):
     That is what `feed_final` needs, and it is what the Java's applied watermark is.
   - **Not proved:** that watermarks only rise. The feed sends the highest it has computed, so that holds by
     construction, not by the protocol.
-- **The runtime's Q23** (its clean-slate.md §5.5): accepted links, drafted for ruling with G2 to G4 folded in. The
-  recommendation is declared `@Accept` and `@Connect` ends, messages keyed by `Peer`, ends matched at connect by
-  intrabuf fingerprint, a bounded outbox per peer, and fragmentation in `-link` if messages outgrow a frame.
-- **Waiting on the author:** the ruling on Q23. G1 is then built in the runtime, which ends W0.
+- **The runtime's Q23** (its clean-slate.md §5.5, "Built"): accepted links, ruled A and built in `vexelray-runtime`
+  (`fb9c22c`, `d750f89` and the spawner's echo, on its `develop`). How slice 5 uses each gap:
+  - **G1.** The server's entry declares `@Accept(name = "clients")`, listening at the setting
+    `accept.clients.address`. The client runtime's entry declares `@Connect(name = "server", to = "clients", up = ...,
+    down = ...)`, connecting to `connect.server.address`.
+    - A `Sessions` daemon hears each request with the `Peer` that sent it (`void begin(Begin b, Peer from)`), and
+      answers that peer with a `PeerSender<T>`.
+    - Each peer is a `LinkState` keyed `clients-<n>`; a client that reconnects is a new peer.
+    - The two programs are matched at connect, by topic, direction and intrabuf schema; a mismatch is refused naming
+      the topic.
+    - Embedded mode is the same ends over `local:`.
+  - **G2.** Nothing built, as expected. The client's outside threads send through a `Sender` and wait on a future
+    completed by the reply its daemon hears (W2).
+  - **G3.** Each peer has its own queue of `outbox` edges (256 by default) and its own writer. A full queue refuses the
+    message and publishes `Overflow(peer, topic, "full", refused)` on the server's bus. It is a message, not an answer
+    at the call. The feed daemon hears it and ends that client's feed with `FeedLost` (C-9).
+  - **G4.** TCP and UDS frames are at most 64 MiB (`Link.MAX_FRAME`); in-VM has no limit. A larger message is refused
+    as it is sent and reported as `Overflow(..., "too large", ...)`, and the link stays up. Nothing fragments. W1 still
+    checks that a page of C-14's 1,000 rows stays well under it.
+  - **Not as drafted:** a connect end lists what it carries, since its accept end is another program. An accept end
+    carries what its daemons hear with a `Peer` and send with a `PeerSender`. Only a daemon may do either.
 
 ---
 
@@ -340,8 +357,8 @@ As built in W0 so far (2026-12-06):
   feed checker with the switch delayed.
 - **Sessions that leak.** A client that vanishes without its link noticing holds transactions open, and so holds back
   version GC. The link's heartbeat ends it, and each open transaction is still bounded by X.
-- **G1 is real work in the runtime,** and R6b waits on the same thing. If it slips, W2 can run on in-VM links spawned
-  by the test, but W3 cannot start.
+- **G1 was real work in the runtime,** and R6b waits on the same thing. Built in W0, so it no longer holds up W3. What
+  remains is that the engine is its first real user: a gap found in W2 or W3 goes back to the runtime as G1 did.
 
 ---
 
