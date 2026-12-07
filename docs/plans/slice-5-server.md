@@ -1,0 +1,333 @@
+# Slice 5: the server and its client
+
+Status: **drafted 2026-12-06, for ruling.** Nothing here is decided yet. §4's right-hand column gives the recommendations,
+and the author rules on them. This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
+needs, the order to build it in, and how each step is shown to be done.
+
+After slice R, code that uses the `Engine` runs inside the shard-replica runtime, as a `@Local` value (slice R, R-2).
+Nothing outside that runtime can reach the engine. This slice adds the following:
+
+- A **session** on the server.
+- A **wire protocol** of intrabuf records.
+- A **client** that implements the same `Engine` and `Txn` interfaces over that protocol. An application cannot tell
+  it from the engine in process, except by latency and by what a lost link can do.
+- **`knowledge-embedded`**: the same client, linked to a server in the application's own JVM over the in-VM transport.
+- The two streams of architecture.md §7.2:
+  - **changefeeds**, committed changes in timestamp order with watermarks;
+  - **streamed micro-commits**, pipelined independent commits, each with an idempotency key.
+
+**The commit protocol does not change.** A remote commit enters the sequencer the way a local one does, and a
+resend is answered from the idempotency key, which the proofs already cover (`resubmit`). The changefeed and
+read-your-writes are new promises made to clients. They are proved before they are built (§1 item 7, W0).
+
+---
+
+## 1. Done when
+
+All of these are green, checked by tests, not by eye:
+
+1. **The bar.** `mvn verify` on `develop` passes, including the architecture guards with this slice's rules (§9),
+   each shown red on a planted violation.
+2. **The same answers over the wire.** The suites that slice R runs on daemons run a third time with each engine
+   they open being a client linked to a server:
+   - the engine, entity, index, query, graph, anomaly, integrity and vector suites;
+   - over the in-VM transport, and one representative suite over loopback TCP;
+   - the history checkers find no anomaly.
+3. **Embedded.** An application calls `KnowledgeEmbedded.start(settings)` and gets an `Engine`, with the server and
+   shard-replica runtimes in its own JVM. The acceptance workload passes through it. Closing the engine closes the
+   runtimes in order.
+4. **Lost links lose nothing.** The test cuts the link of a client streaming micro-commits, at random points, ten
+   times. The client reconnects and resends what had no outcome. Every commit is applied exactly once: a resent one
+   is answered with its original outcome. Every acknowledged commit is there, and nothing unacknowledged is
+   half-there. The server releases each cut session's open transactions.
+5. **The changefeed is exact.** A feed subscribed from timestamp *T* gives every change committed after *T*, once
+   each, in commit-timestamp order, a commit's changes together. It holds for any table filter, through the server's
+   restart within the feed window, and through a feed dropped for falling behind and resumed. Each watermark *W* it
+   sends means no change at or below *W* is still to come, and watermarks only rise. A feed checker holds all of this
+   against the log.
+6. **Latency is measured and bounded.** The numbers are recorded here, as slice R did for its frame (C-16):
+   - a lone synchronous commit and a point read, through the client over in-VM and over loopback TCP, against the
+     engine in its own runtime;
+   - a stream of 10,000 micro-commits from one session, against the same commits from 16 threads in process.
+7. **Proved first.** The Lean model gains a changefeed reading the log and a session's read-your-writes rule, with
+   proofs that a watermark is final and that a session never reads below its own last commit. No `sorry`.
+   `DifferentialTest` checks the Java feed against the model's.
+8. **Native.** `mvn -Pnative verify` builds the server binary and a client acceptance binary, with empty reachability
+   config. The client binary's workload passes against the server binary over UDS and TCP. Slice R's kill test passes
+   with the writer in the client process, killed instead of the shard.
+
+---
+
+## 2. Scope
+
+**In:**
+
+- **`knowledge-wire`:** the protocol's intrabuf records and their topics. Rows travel as row-codec bytes, the plan
+  IR in its own codec, IDs as 12 bytes, and definitions as records.
+- **Sessions on the server:**
+  - a `Sessions` daemon in the shard-replica runtime, one session per client link, holding its open transactions;
+  - a query job lane for reads that run long.
+- **`knowledge-client`:**
+  - a client runtime the application launches in its JVM;
+  - `Engine` and `Txn` over it, with commit futures, read-your-writes and reconnection;
+  - a `Changefeed` and a `CommitStream`.
+- **`knowledge-embedded`:** a server and its client in one JVM, over the in-VM transport.
+- **A server that accepts clients:** it listens on `knowledge.listen` (UDS or TCP), once the runtime can accept a link
+  it did not spawn (G1).
+- **Registration as data.** `Engine.register(Schema)` sends the schema's definitions. The codecs stay with the
+  client, and the server registers from the definitions alone (§6.4).
+- **ID blocks** (§17 Q18): a session leases IDs in blocks, so a client allocates them without a round trip per
+  insert.
+- **Changefeeds** read from the log, kept for a feed window, and live from the sequencer's applied records.
+- **Streamed micro-commits:** a whole write set per message, pipelined, outcomes streamed back.
+- **The proofs** of §1 item 7.
+
+**Out, and where it goes:**
+
+| Not in slice 5 | Where |
+|---|---|
+| Priority transactions: pessimistic write intents, the lock budget (architecture.md §7.3) | Slice 6 (M7's second half, C-1). A commit protocol change, proved first, and it needs M6's `COMMIT_PRIORITY` |
+| Asynchronous embedding versions: embedders, conditional stale-refusing writes, the coverage watermark (§5.5, Q15, Q16) | Slice 6. The conditional write is a sequencer change; the embedder rides this slice's changefeed and micro-commits |
+| Authentication, privileges, row-level security | M6. Sessions are where it attaches. Until then every session is untrusted, without `TRUSTED_CLOCK` or `COMMIT_PRIORITY` (C-12) |
+| The gateway runtime: routing, scatter-gather | M9, when there is more than one shard to route to (C-2) |
+| Postgres wire protocol, JDBC (§17 Q4) | Later, if at all |
+| Client-side caching of reads, or a working copy kept from the feed | The application's, on top of the changefeed |
+| Several shards behind one client | M9 |
+
+---
+
+## 3. Rules that hold for the whole slice
+
+The earlier slices' rules hold unchanged: libraries own no threads, there is no reflection or runtime discovery, the
+outside is behind interfaces, every file format is versioned and checksummed, and only the daemon and deployable
+modules know the runtime. In addition:
+
+- **The client is the engine's interface, not a second one.** `knowledge-client` implements `Engine` and `Txn` from
+  `knowledge-api`. A behaviour that cannot be the same over a link is documented on the interface, not added beside
+  it. The cases are a lost link, and the commits whose outcome it leaves unknown.
+- **What crosses a link is an intrabuf record** in `knowledge-wire`, with a declared compatibility mode, `BACKWARD` at
+  least (architecture.md §13). Rows, IR and IDs travel in the engine's own versioned codecs, carried as bytes in
+  those records, so a schema of the wire and a format of the store never drift apart.
+- **Every ask has a deadline** (the runtime's §2.5). A request carries one, and a missed deadline is an
+  `EngineException` naming it, never a hang.
+- **The server trusts nothing from a client.** Rows are checked against the catalog, IR is analysed against it, and a
+  stamp or snapshot from an untrusted session is refused, as the engine in process already does.
+- **No engine module names elektro-Q.** Links remain the runtime's, as in slice R.
+
+---
+
+## 4. Decisions for this slice
+
+**For ruling.** Each recommendation is provisional until the author rules. A ruling that changes architecture.md
+updates its §17.
+
+| | Question | Recommendation |
+|---|---|---|
+| **C-1** | M7 holds the wire and client, both streams, priority transactions and asynchronous embedding versions: five pieces, two of them changes to the commit protocol. | **Split M7 in two.** This slice is the wire, sessions, client, embedded mode, changefeeds and micro-commits, with no change to the commit protocol. **Slice 6** holds priority transactions and asynchronous embedding versions, the two sequencer changes. Each is proved first, and both need privileges, so slice 6 comes with or after M6. |
+| **C-2** | Where sessions live. Slice R's §2 put the gateway runtime in M7. | **In the shard-replica runtime, as a `Sessions` daemon**, because the `Engine` is `@Local` there (R-2). A gateway runtime in front of one shard would only forward each request across one more link. The gateway arrives with something to route, in M9, and auth (M6) attaches to the session wherever it lives. architecture.md §11.0 and §15 move the gateway to M9. *Rejected:* a gateway now, which doubles every round trip for no routing. |
+| **C-3** | What the client is. An application need not be a VexelRay runtime, but a link is the runtime's, and libraries own no threads. | **A small client runtime in `knowledge-client`**, `@VexelRuntime(name = "client")`, which `KnowledgeClient.connect(address)` launches headless in the application's JVM. Its one daemon holds the link. The `Engine` it answers is hand-written code that sends requests through the runtime and completes futures from the replies. The threads are the runtime's, and the link is the runtime's. *Rejected:* a socket library of the engine's own, which would put a wire format and I/O threads in engine code outside the runtime. |
+| **C-4** | How a client reaches a server it did not spawn. Today the runtime's links are only between parent and child. | **The runtime gains accepted links (G1).** A runtime listens at an address, peers connect to it, and each connection is a link with its own key and state. It is fixed in the runtime, as ruled for slice R's gaps, and R6b's cluster needs the same. Embedded mode uses the same code over in-VM. |
+| **C-5** | Where an interactive transaction's state lives. | **On the server, in its session.** Each `Txn` call is an ask with a deadline, writes are buffered server-side as they are today, and the commit is one more ask. *Rejected:* buffering writes in the client. Queries, scans and checks read the transaction's own writes, and moving that overlay into the client would duplicate the read path. Streamed micro-commits (C-10) are the path without round trips. |
+| **C-6** | What a lost link does. | The server **abandons the session's open transactions** once the link is down, and the client **reconnects** with a new session. A commit whose outcome did not arrive is **resent with its idempotency key**: the client gives every commit a key, generated if the caller gave none. Its future then resolves with the original outcome, so `Duplicate` never reaches the caller for a resend it did not make. A `Txn` still open on the old session fails with `EngineException("link lost")`. A resend after the idempotency window (10 min) is refused as unknown, not retried. |
+| **C-7** | Read-your-writes (architecture.md §8) on one node. | **The client tracks the highest commit timestamp it has seen**, from outcomes and feeds, and sends it with each `begin`. The server's snapshot is at or above it, waiting for the applied watermark to reach it. On one node this already holds, but it is made explicit, and tested with async commits, so M8's copies keep it. |
+| **C-8** | Where a changefeed reads from. The log is deleted once flushed (slice 1, S4). | **The log, kept for a feed window.** A log segment is deleted once it is flushed *and* older than `knowledge.feed.window` (default R, 5 min). A feed from *T* inside the window replays the log from the first commit above *T*, then goes live from the sequencer's applied records, with no gap and no repeat at the seam. A *T* outside the window is refused (`feed too old`). With `withSnapshot`, a feed first gives the rows at *T*, then the changes after it. Watermarks are the applied watermark, sent after each batch and at least every `knowledge.feed.every` (100 ms). The log is already in timestamp order (`log_ordered`). *Rejected:* diffing MVCC versions. That gives no single order, and it loses deletes. |
+| **C-9** | A feed whose consumer is slow. | **Bounded and dropped, never blocking.** Each feed has a bounded outbox (`knowledge.feed.buffer`, 10,000 changes). A feed that overflows it is ended with `FeedLost(lastWatermark)`, and the client resubscribes from that watermark inside the window. The sequencer never waits for a consumer. |
+| **C-10** | What a streamed micro-commit carries. | **A whole write set in one message:** the rows written and deleted, a snapshot (normally the watermark of the client's working copy, from its feed), and an idempotency key. It is validated and ranked like any commit at that snapshot, with the deadline X applying. Outcomes stream back keyed by idempotency key, in completion order. The client does not wait between sends. Reads are not part of it: an application that needs reads in the commit uses a `Txn`. |
+| **C-11** | IDs for a client's inserts (§17 Q18: *"Later, gateways lease blocks of IDs to their clients"*). | **A session leases blocks.** The client asks for `n` IDs of a classifier (default 256), and the shard's generator allocates them at once, as it allocates for one insert. The client refills when half a block is used. A block is consumed or abandoned, never returned, so an abandoned block is a gap like an abort's. This needs no generator per client and no change to the 16-bit generator field. `Txn.insert` and `newRef` take from the block, so an insert costs no round trip unless the block is empty. |
+| **C-12** | Who may stream (§17 Q8), before M6 has privileges. | **Every session is untrusted until M6.** It may use changefeeds and micro-commits, but it gets server timestamps only: a stamp or a trusted snapshot is refused. A session has at most `knowledge.stream.inflight` (1,000) micro-commits without an outcome, and the next waits for one. M6 turns these into per-role limits. |
+| **C-13** | How registration crosses a link. A `Schema` holds codecs, which are code. | **As data.** The client sends the schema's `TableDef`s, `GraphDef`s and `EmbeddingDef`s, and the server registers from them. `Shard.register` is split so its checks take definitions only, which they nearly do already. The codecs stay in the client, which encodes entities to rows and decodes them back. `Result<T>` is decoded client-side from the rows a query returns. |
+| **C-14** | Large results: a scan or query may not fit one message. | **Pages.** A `RowCursor` and a query result arrive in pages of `knowledge.client.page` rows (1,000), each fetched by an ask as the cursor reaches it, at the transaction's snapshot. Closing the cursor releases the server's state. A query's `maxRows` bound still applies on the server. |
+| **C-15** | The wire's compatibility (architecture.md §13). | **`BACKWARD` for requests and `FULL` for replies and feed records**, names under `knowledge.wire.`. A client and server one build apart understand each other, and two further apart are refused at connect, by intrabuf's fingerprint, before anything is decoded. The rules for which builds must interoperate wait for the first release. |
+| **C-16** | The latency bounds of §1 item 6. | **Measured before bounded**, as R-6's frame was. W2 measures over in-VM and W3 over loopback TCP. The bounds written into the tests are then the author's, from those numbers. A first guess, for scale: in-VM within 0.2 ms of in-process per ask, and a micro-commit stream at least as fast as 16 threads in process. |
+
+---
+
+## 5. What the runtime does not have yet
+
+Found while drafting. Each is raised in the runtime's plan as a question before W0 builds on it.
+
+| | Gap | For slice 5 |
+|---|---|---|
+| **G1** | **Accepted links.** A link exists only between a parent and the child it spawned. A server cannot accept a client it did not start, and R6b's cluster cannot join peers. | **Build it in the runtime:** a runtime listens at an address (`uds:` or `tcp:`), each peer that connects is a link with its own key and `LinkState`, and the peer's records cross as a spawned child's do. The client connects to an address instead of spawning. Q7's rule for what a link carries applies unchanged. |
+| **G2** | **Replies to a caller outside parts.** The application's threads call `Txn.get` and wait. Those threads are not daemons, and the runtime's asks are made by parts. | Probably nothing to build. The client daemon sends on behalf of an outside caller and completes a `CompletableFuture` keyed by request id when the reply arrives. A `Sender` is already safe from any thread. Shown in W2. If it needs a runtime API (an "ask from outside" end), that goes to the runtime as G1 does. |
+| **G3** | **A bounded outbox per peer.** A feed must not let one slow client fill the server's memory. `Outbox` bounds a spawn link. | Check that an accepted link gets the same bound, and that overflowing it is reported to the sender (C-9) rather than blocking it. |
+| **G4** | **Message size.** A page of rows, or a large IR, may be larger than elektro-Q sends in one message. | Find the limit in W1. If it is below a page, either the runtime fragments, or pages are sized to fit. The runtime is the better place. |
+
+---
+
+## 6. Design, by component
+
+### 6.1 The wire (`knowledge-wire`)
+
+- **Requests**, from the client. Each has a request id and a deadline:
+  - `Begin` (options, the read-your-writes floor);
+  - `Get`, `Scan`, `ScanIndex`, `ScanUnder`, `Insert`, `Update`, `Delete`, `Embed`, `Unembed`, `Vector`;
+  - `Query` (IR bytes), `Explain`, `NextPage`, `CloseCursor`;
+  - `Commit` (options, async flag), `Abandon`;
+  - `Ddl`, `Register` (definitions), `Definitions` (a table, graph or space by name);
+  - `Ids` (classifier, count);
+  - `Subscribe` (tables, from *T*, with or without a snapshot), `Unsubscribe`;
+  - `Stream` (one micro-commit).
+- **Replies.** Each carries the request id:
+  - a value: rows, a page, an ID block, definitions, a plan;
+  - an `Outcome`;
+  - or a refusal, carrying the `EngineException`'s text and a kind (refused, unknown, too old, link lost).
+- **Feed records:** `Change` (commit timestamp, table, ID, the row after or a delete) grouped in `CommitChanges`, then
+  `Watermark` and `FeedLost`.
+- **A session is the link.** No session id travels, because the link's key is the session's. A request arriving on
+  a link with no session opens one.
+
+### 6.2 Sessions (`knowledge-shard-runtime`)
+
+- **A `Sessions` daemon** takes the `@Local Engine`, hears the requests of every client link keyed by link, and keeps
+  each session's open `Txn`s, cursors, ID-block lease and feeds.
+- **A `Txn` is touched by one thread at a time.** Requests for one session are handled in arrival order on the
+  daemon's thread.
+- **Nothing blocks the daemon:**
+  - A commit uses `commitAsync`, and its outcome is sent when the future completes.
+  - A read that must wait for the applied watermark waits on the query lane.
+  - Queries and scans run on a `@Job` lane (`queries`), so a long query does not hold up other sessions.
+- **A session ends** when its link is lost or closed. Its open transactions are abandoned, its cursors closed and its
+  feeds ended. Its ID block is simply forgotten.
+- **Feeds** are fed by a `Feeds` part listening to the sequencer's applied records (the hook `VectorIndexes` already
+  uses), and by a log reader for the replay from *T* (C-8). The seam is taken at the applied watermark, under the
+  sequencer's publish, so no commit is in both or neither.
+
+### 6.3 The client (`knowledge-client`)
+
+- **`KnowledgeClient.connect(address, settings)`** launches the client runtime and links it. It answers an `Engine`.
+- **`ClientEngine` and `ClientTxn`** implement the interfaces. Each call is one ask. `Txn.insert` takes an ID from the
+  session's block. `commitAsync` answers the future of the outcome.
+- **Reconnection** (C-6): on `LinkState` down, the client reconnects with backoff, opens a new session, and resends
+  every commit still without an outcome, with its key. Open transactions fail.
+- **`Changefeed`** is an iterator of `CommitChanges` and `Watermark`. On `FeedLost` it resubscribes from its last
+  watermark, so the caller only sees a gap if the window has passed.
+- **`CommitStream`**: `send(writes)` answers a future. At most the in-flight limit are open at once.
+
+### 6.4 Registration as data (`knowledge-txn`)
+
+- `Shard.register` splits into reading a `Schema` into definitions, which stays in process, and registering those
+  definitions, which is what the server runs. The compatibility checks already compare definitions.
+- The client keeps the `Schema`'s codecs, encodes entities to rows, and decodes rows to entities.
+
+### 6.5 The log kept for feeds (`knowledge-storage`)
+
+- `VersionStore` deletes a flushed log segment only once its last commit is older than the feed window. The manifest
+  records the first segment still kept. A log reader reads committed records from a position, or from the first
+  commit above a timestamp, over whole segments.
+- The disk this costs is the window's worth of log. It is reported by the shard, and `knowledge.feed.window = 0`
+  keeps today's behaviour and refuses every feed from the past.
+
+### 6.6 Embedded (`knowledge-embedded`)
+
+- `KnowledgeEmbedded.start(settings)` launches the server runtime with `spawn.shard.in=same` and `knowledge.listen` at
+  an in-VM address. It then connects a client to that address and answers the client's `Engine`.
+- `close()` closes the client, then the server, which closes the shard.
+
+### 6.7 The proofs (`proofs/`)
+
+- **A feed in the model:** a function of the log and the applied watermark, giving the records above *T* in order,
+  with each watermark at or below the applied one.
+  - `feed_final`: no record at or below a sent watermark appears later.
+  - `feed_complete`: every record in the log above *T* is given once.
+  - `feed_seam`: replay then live gives the same sequence as live alone would have.
+- **A session in the model:** each `begin` carries a floor, and the snapshot is at or above the floor and the applied
+  watermark.
+  - `read_your_writes`: a session's read after its commit sees that commit.
+- `AxiomCheck.lean` lists the new theorems. `DifferentialTest` replays Java feeds against the model's.
+
+---
+
+## 7. Modules
+
+| Module | Changes |
+|---|---|
+| `knowledge-storage` | The log kept for the feed window; a log reader from a position or a timestamp |
+| `knowledge-txn` | `Shard.register` split (C-13); ID blocks from the generator (C-11); the applied records as a feed source |
+| `knowledge-shard-runtime` | `Sessions`, `Feeds`, the query lane; the listen setting |
+| **`knowledge-wire`** (new) | The protocol's records, topics and their codecs over rows, IR and IDs |
+| **`knowledge-client`** (new) | The client runtime's entry, `ClientEngine`, `ClientTxn`, `Changefeed`, `CommitStream`, reconnection |
+| **`knowledge-embedded`** (new) | `KnowledgeEmbedded`: a server and its client in one JVM |
+| `knowledge-server` | Listens for clients (G1) |
+| `knowledge-workload`, `knowledge-acceptance` | The workload through a client; a client acceptance binary; the client kill test |
+| `knowledge-architecture` | The guards of §9 |
+| `proofs/` | The feed and session lemmas (§6.7) |
+
+---
+
+## 8. Tests
+
+- **Unit, deterministic:**
+  - every wire record round-trips, and a record from the previous build reads (C-15);
+  - pages, ID blocks, the feed's seam with a `ManualDriver`;
+  - log retention by window.
+- **The suites a third time:** through `Hosts`, as slice R did, with a third host. Each engine a suite opens is a
+  client linked to a server runtime in the test's JVM (in-VM). `EngineTest` and `QueryTest` also run over loopback
+  TCP.
+- **Lost links:** a link cut at random points under a micro-commit stream and under interactive transactions
+  (§1 item 4), with the integrity checker and the idempotency outcomes checked.
+- **The feed checker:**
+  - a feed against the log, for random workloads, table filters and subscription points;
+  - with server restarts inside the window, and with a consumer slowed until its feed is dropped (§1 item 5);
+  - `DifferentialTest` against the model.
+- **Read-your-writes:** async commits followed at once by reads from the same session, across reconnections.
+- **Latency:** `ClientLatencyTest`, alternating hosts as slice R's `CommitLatencyTest` does (§1 item 6).
+- **Native:** the server and client binaries (§1 item 8).
+
+---
+
+## 9. Architecture guards (`knowledge-architecture`)
+
+1. **Only the daemon, wire, client and deployable modules know the runtime:** `knowledge-wire`, `knowledge-client`
+   and `knowledge-embedded` join slice R's list. No library does.
+2. **`knowledge-client` depends on no server code:** not `-txn`, `-storage`, `-shard` or their runtime. A client is
+   `knowledge-api`, `knowledge-wire`, the encoding and expression codecs, and the runtime.
+3. **The wire's records declare a compatibility mode,** checked on every `@IntrabufMessage` in `knowledge-wire`.
+4. Slice R's rules hold: no elektro-Q in engine modules, no testkit in main code, no constructed threads outside the
+   testkit.
+
+Each is shown red on a planted violation.
+
+---
+
+## 10. Work order
+
+Each step ends with `mvn verify` green and a commit on `develop`.
+
+| Step | What | Shown by |
+|---|---|---|
+| **W0** | The rulings on §4; G1 to G4 raised in the runtime's plan, and G1 built there; the feed and session lemmas in Lean | `lake build`, no `sorry`; the runtime's tests for accepted links |
+| **W1** | `knowledge-wire`; registration as data (C-13); the message size found (G4) | Round trips of every record; registration from definitions passes the registration suite |
+| **W2** | `Sessions`; the client runtime and `ClientEngine` over in-VM; pages; read-your-writes | The suites a third time, in-VM (§1 item 2); the in-VM latency |
+| **W3** | The server listening over UDS and TCP; lost links, reconnection and resends (C-6) | §1 item 4 for interactive transactions; the TCP latency |
+| **W4** | ID blocks; `CommitStream` and its in-flight limit | §1 item 4 for streams; the stream's throughput (§1 item 6) |
+| **W5** | The log kept for the window; `Feeds`, replay and the seam; watermarks; `FeedLost` | The feed checker and `DifferentialTest` (§1 items 5 and 7) |
+| **W6** | `knowledge-embedded`; the client acceptance binary; native; the client kill test | §1 items 3 and 8 |
+| **W7** | architecture.md says what was built (§7.2, §8, §11.0, §11.4, §13, §15, §17 Q8 and Q18), with the measured latency | The docs say what was built |
+
+---
+
+## 11. Risks
+
+- **Round trips make interactive transactions slow over a network.** One ask per call is honest but costly at a
+  millisecond a round trip. The answers are micro-commits and queries, which do much per message. Batching `Txn`
+  calls is a later optimisation, if the numbers ask for it.
+- **The feed window costs disk.** Five minutes of log under a heavy write load can be large. The window is a
+  setting, reported by the shard, and 0 turns it off.
+- **The seam between replay and live.** A commit applied while a feed switches from the log to live records could be
+  lost or repeated. It is taken under the sequencer's publish, proved in the model (`feed_seam`), and attacked by the
+  feed checker with the switch delayed.
+- **Sessions that leak.** A client that vanishes without its link noticing holds transactions open, and so holds back
+  version GC. The link's heartbeat ends it, and each open transaction is still bounded by X.
+- **G1 is real work in the runtime,** and R6b waits on the same thing. If it slips, W2 can run on in-VM links spawned
+  by the test, but W3 cannot start.
+
+---
+
+## 12. After this slice
+
+**M6** puts authentication on the session and privileges on its requests. That lifts C-12's "every session is
+untrusted", and lets row-level security filter queries, traversals and vector search. **Slice 6** builds priority
+transactions and asynchronous embedding versions. Its embedders are clients that read this slice's changefeed and
+write with its micro-commits. Together they close M7 and the MVP.
