@@ -1,7 +1,7 @@
 # Slice 5: the server and its client
 
-Status: **drafted 2026-12-06, for ruling.** Nothing here is decided yet. §4's right-hand column gives the recommendations,
-and the author rules on them. This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+Status: **planned**: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4). Not
+started. This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
 an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -119,10 +119,11 @@ modules know the runtime. In addition:
 
 ## 4. Decisions for this slice
 
-**For ruling.** Each recommendation is provisional until the author rules. A ruling that changes architecture.md
-updates its §17.
+**Ruled as recommended** (the author, 2026-12-06): each row's right-hand column is now the decision. Those that change
+architecture.md are carried into it: C-1 into §15, C-2 into §11.0 and §15, C-11 into §17 Q18, and C-12 into §17 Q8.
+C-16's bounds are still to be set, by the author, from the numbers W2 and W3 measure.
 
-| | Question | Recommendation |
+| | Question | Decision |
 |---|---|---|
 | **C-1** | M7 holds the wire and client, both streams, priority transactions and asynchronous embedding versions: five pieces, two of them changes to the commit protocol. | **Split M7 in two.** This slice is the wire, sessions, client, embedded mode, changefeeds and micro-commits, with no change to the commit protocol. **Slice 6** holds priority transactions and asynchronous embedding versions, the two sequencer changes. Each is proved first, and both need privileges, so slice 6 comes with or after M6. |
 | **C-2** | Where sessions live. Slice R's §2 put the gateway runtime in M7. | **In the shard-replica runtime, as a `Sessions` daemon**, because the `Engine` is `@Local` there (R-2). A gateway runtime in front of one shard would only forward each request across one more link. The gateway arrives with something to route, in M9, and auth (M6) attaches to the session wherever it lives. architecture.md §11.0 and §15 move the gateway to M9. *Rejected:* a gateway now, which doubles every round trip for no routing. |

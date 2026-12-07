@@ -596,7 +596,7 @@ hooks, portability rules, spawning) is specified in `vexelray-runtime`'s `docs/p
 
 | Runtime kind | Daemons (indicative) |
 |---|---|
-| **Gateway** | Planner and router, scatter-gather, auth, clock sync, audit. Its listener is a `@Source`/`@Destination` per client connection. |
+| **Gateway** | Planner and router, scatter-gather, auth, clock sync, audit. Its listener is a `@Source`/`@Destination` per client connection. From M9, when there is more than one shard to route to. Until then a client's session lives in the shard-replica runtime (slice 5, C-2). |
 | **Shard replica** | Log writer, Raft, conflict validation and ranking, version store, local indexes, changefeed. A provider opens the shard and replays its log before any daemon is built, so a failed recovery is a failed start; the runtime closes it after its daemons stop (slice R, R-8). |
 | **Index node** | Log consumer, remote index applier, watermark, query serving. |
 | **Server** | Spawns and watches the other runtimes on a machine (`knowledge-server`); placement. |
@@ -918,7 +918,8 @@ with its own plan in `docs/plans/`:
 | **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md) |
 | **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
 | **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md) |
-| **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); drafted 2026-12-06, for ruling. Priority transactions and asynchronous embedding versions would be slice 6 (its C-1) |
+| **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06. The gateway runtime moves to M9 (its C-2) |
+| **6** | M7's second half: priority transactions, asynchronous embedding versions; with or after M6 (slice 5, C-1) | Not planned yet |
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -1037,6 +1038,9 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
    adopting a placement; how SLAs are declared; how small a placement unit may get before the directory costs more
    than it saves; how hub copies in a graph are chosen.
 8. **Untrusted clients and streaming.** May untrusted clients use streamed micro-commits, and with what limits?
+   *Decided for slice 5 (2026-12-06, its C-12):* yes, with server timestamps only, and at most
+   `knowledge.stream.inflight` (1,000) micro-commits per session without an outcome. Every session is untrusted
+   until M6, which turns the limit into one per role.
 9. **Intrabuf on disk.** Use intrabuf for log and segment records (§9), or a hand-written format there and intrabuf
    only on the wire? Depends on how its compatibility modes hold up over many releases of stored data.
    *Provisional: hand-written formats in slice 1.*
@@ -1075,7 +1079,10 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     how a generator survives a restart without reissuing an ID it handed to a transaction that then aborted; and how
     a remote client gets IDs before commit without a round trip per insert. *Provisional: one generator per shard,
     its id in the shard's manifest; it reserves timestamps ahead in the log and resumes above the last reservation.
-    Later, gateways lease blocks of IDs to their clients.*
+    Later, gateways lease blocks of IDs to their clients.* *Decided for slice 5 (2026-12-06, its C-11):* a client's
+    session leases blocks of IDs per classifier (256 by default), which the shard's generator allocates when asked,
+    so an insert costs no round trip. A block not used up is a gap, like an abort's. With no gateway until M9, the
+    session holds the lease.
 19. **Finding a hierarchical entity by ID alone (§3.3).** An ID index per hierarchical type, as provisional, or IDs
     that carry their root so the path can be found without one? *Provisional (slice 2): the ID index, unique,
     maintained in the writing transaction.*
