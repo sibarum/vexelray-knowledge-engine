@@ -70,7 +70,8 @@ final class LostLinkTest {
         if (m.contains("not applied")) {
             return Fate.NOT_APPLIED;
         }
-        if (m.startsWith("link lost") && !m.contains("unknown")) {
+        // A lost link may be met first by an insert, whose answer the next call waits for and names (C-11).
+        if (m.contains("link lost") && !m.contains("unknown")) {
             return Fate.LOST;
         }
         return Fate.UNKNOWN;

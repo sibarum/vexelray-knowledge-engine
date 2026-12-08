@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.client;
 
+import dev.vexelray.knowledge.api.CommitStream;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.Definitions;
 import dev.vexelray.knowledge.api.EmbeddingDef;
@@ -16,6 +17,8 @@ import dev.vexelray.knowledge.wire.Began;
 import dev.vexelray.knowledge.wire.Describe;
 import dev.vexelray.knowledge.wire.Described;
 import dev.vexelray.knowledge.wire.Ended;
+import dev.vexelray.knowledge.wire.IdBlock;
+import dev.vexelray.knowledge.wire.Ids;
 import dev.vexelray.knowledge.wire.Specs;
 import dev.vexelray.knowledge.wire.Wire;
 
@@ -43,6 +46,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * with {@code link lost}; a commit whose outcome was lost is settled by its key ({@link ClientLink}). Every commit
  * carries a key: the caller's, or one this client makes.
  *
+ * <p><b>New IDs</b> (C-11) come from blocks this client holds, a block per table ({@link IdBlocks}), so an insert
+ * needs no answer to know its ID and does not wait for one ({@link ClientTxn}).
+ *
+ * <p><b>Micro-commits</b> ({@link #stream}): at most {@link CommitStream#INFLIGHT} open at once from all of this
+ * engine's streams, the limit of its one session on the server.
+ *
  * <p>Thread-safe: each call is its own request. A {@link Txn} is used by one thread at a time, as in process.
  */
 public final class ClientEngine implements Engine {
@@ -64,6 +73,10 @@ public final class ClientEngine implements Engine {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final long keyPrefix = new java.security.SecureRandom().nextLong();
     private final AtomicLong keys = new AtomicLong();
+    /** The blocks inserts, new references and streams take new IDs from (C-11). */
+    final IdBlocks ids;
+    /** Micro-commits open without an outcome, from all this engine's streams: its session's limit (C-12). */
+    final java.util.concurrent.Semaphore streaming = new java.util.concurrent.Semaphore(CommitStream.INFLIGHT);
 
     /**
      * The engine over {@code link}, whose runtime {@code onClose} stops.
@@ -76,6 +89,8 @@ public final class ClientEngine implements Engine {
         this.onClose = onClose;
         this.within = within;
         this.page = page;
+        this.ids = new IdBlocks((table, count) -> link.send(id -> new Ids(id, within, table, count))
+                .thenApply(r -> ((IdBlock) r).ids().stream().map(Specs::id).toList()), IdBlocks.BLOCK, within);
     }
 
     /** The engine over {@code link} with the default deadline and page. */
@@ -136,6 +151,7 @@ public final class ClientEngine implements Engine {
         tables.clear();
         classifiers.clear();
         indexes.clear();
+        ids.forget();
     }
 
     @Override
@@ -236,6 +252,14 @@ public final class ClientEngine implements Engine {
         Timestamp at = options.trustedSnapshot() == null ? floor.get() : null;
         Began b = link.ask(session, Began.class, within, id -> Specs.begin(id, within, txn, options, at));
         return new ClientTxn(this, txn, Specs.timestamp(b.snapshot()), session);
+    }
+
+    @Override
+    public CommitStream stream() {
+        if (closed.get()) {
+            throw new EngineException("the engine is closed");
+        }
+        return new ClientCommitStream(this);
     }
 
     /** Stops the client runtime; what was open on the server is abandoned with the link. */

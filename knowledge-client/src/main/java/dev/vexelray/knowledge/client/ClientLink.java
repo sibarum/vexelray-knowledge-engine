@@ -35,6 +35,8 @@ import dev.vexelray.knowledge.wire.Settle;
 import dev.vexelray.knowledge.wire.Snapshot;
 import dev.vexelray.knowledge.wire.SpaceAt;
 import dev.vexelray.knowledge.wire.Specs;
+import dev.vexelray.knowledge.wire.Stream;
+import dev.vexelray.knowledge.wire.Streamed;
 import dev.vexelray.knowledge.wire.Unembed;
 import dev.vexelray.knowledge.wire.Update;
 import dev.vexelray.knowledge.wire.Vector;
@@ -69,8 +71,12 @@ import java.util.function.LongFunction;
  *       once with {@code link lost};</li>
  *   <li>a request still waiting fails the same way, except a commit, which is resent by its idempotency key as a
  *       {@link Settle} once the link is back, and answered with its first outcome, or refused as not applied;</li>
- *   <li>a commit sent longer ago than {@link #SETTLE_WITHIN_NANOS} is not settled, since the server forgets keys
- *       after its idempotency window, and fails as unknown.</li>
+ *   <li>a micro-commit ({@link Stream}) holds its whole write set, so it is sent again whole, under the same key, and
+ *       is applied once: if the first was decided, the server answers the resend as a duplicate, and its caller gets
+ *       the first outcome;</li>
+ *   <li>a request for a block of IDs is sent again; a block the cut took is a gap;</li>
+ *   <li>a commit sent longer ago than {@link #SETTLE_WITHIN_NANOS} is not settled or resent, since the server forgets
+ *       keys after its idempotency window, and fails as unknown.</li>
  * </ul>
  * A request made for no session in particular, such as a begin, is held while the link is down and sent once it is
  * back. Only a link closed or refused for good fails everything.
@@ -114,6 +120,7 @@ public final class ClientLink {
     private final Sender<Describe> describe;
     private final Sender<Ids> ids;
     private final Sender<Settle> settle;
+    private final Sender<Stream> stream;
 
     /** A request made for no session in particular. */
     public static final long ANY = -1;
@@ -124,9 +131,13 @@ public final class ClientLink {
      */
     static final long SETTLE_WITHIN_NANOS = TimeUnit.MINUTES.toNanos(5);
 
-    /** A request waiting for its reply; {@code key} is a commit's idempotency key, by which it is settled. */
+    /**
+     * A request waiting for its reply. {@code key} is a commit's idempotency key, by which it is settled; {@code again}
+     * is a request sent again whole after a lost link, a micro-commit or a block of IDs, or null; {@code resent} says it
+     * has been.
+     */
     private record Waiting(CompletableFuture<Record> reply, byte[] key, long sent, boolean settling, long begins,
-                           String onLoss) {
+                           String onLoss, Record again, boolean resent) {
     }
 
     /**
@@ -139,6 +150,8 @@ public final class ClientLink {
     private final AtomicLong settles = new AtomicLong();
     private final AtomicLong settledDecided = new AtomicLong();
     private final AtomicLong settledNot = new AtomicLong();
+    private final AtomicLong resends = new AtomicLong();
+    private final AtomicLong resentDecided = new AtomicLong();
 
     private final Object lock = new Object();
     private final Map<Long, Waiting> waiting = new HashMap<>();     // guarded by lock
@@ -153,7 +166,7 @@ public final class ClientLink {
                       Sender<ScanUnder> scanUnder, Sender<Query> query, Sender<NextPage> nextPage,
                       Sender<CloseCursor> closeCursor, Sender<Explain> explain, Sender<Alter> alter,
                       Sender<Register> register, Sender<Describe> describe, Sender<Ids> ids,
-                      Sender<Settle> settle) {
+                      Sender<Settle> settle, Sender<Stream> stream) {
         this.begin = begin;
         this.snapshot = snapshot;
         this.commit = commit;
@@ -179,6 +192,7 @@ public final class ClientLink {
         this.describe = describe;
         this.ids = ids;
         this.settle = settle;
+        this.stream = stream;
     }
 
     // ---- asking ----
@@ -216,8 +230,9 @@ public final class ClientLink {
             id = ++next;
             request = make.apply(id);
             byte[] key = request instanceof Commit c && c.key().length > 0 ? c.key() : null;
+            Record again = request instanceof Stream || request instanceof Ids ? request : null;
             waiting.put(id, new Waiting(reply, key, System.nanoTime(), false, request instanceof Begin b ? b.txn() : -1,
-                    onLoss(session, request)));
+                    onLoss(session, request), again, false));
         }
         try {
             emit(request);
@@ -245,6 +260,16 @@ public final class ClientLink {
         return settledNot.get();
     }
 
+    /** How many micro-commits have been sent again after a lost link: each resend counts. */
+    public long resends() {
+        return resends.get();
+    }
+
+    /** How many resent micro-commits were answered as duplicates: decided before the link was lost. */
+    public long resentDecided() {
+        return resentDecided.get();
+    }
+
     /** What a request waiting when the link dropped fails with: whether what it asked for may yet have been done. */
     private static String onLoss(long session, Record request) {
         return switch (request) {
@@ -262,6 +287,7 @@ public final class ClientLink {
     private void emit(Record request) {
         switch (request) {
             case Settle r -> settle.send(r);
+            case Stream r -> stream.send(r);
             case Begin r -> begin.send(r);
             case Snapshot r -> snapshot.send(r);
             case Commit r -> commit.send(r);
@@ -409,6 +435,24 @@ public final class ClientLink {
         complete(r.id(), r);
     }
 
+    /**
+     * A micro-commit's outcome. One sent again after a lost link and answered as a duplicate was decided before the
+     * cut: its caller gets the first outcome, since it sent the commit once.
+     */
+    @Subscribe(capacity = MAILBOX)
+    public void streamed(Streamed r) {
+        Waiting w = taken(r.id());
+        if (w == null) {
+            return;
+        }
+        Streamed reply = r;
+        if (w.resent() && r.outcome() != null && r.outcome().original() != null) {
+            resentDecided.incrementAndGet();
+            reply = new Streamed(r.id(), r.key(), r.outcome().original());
+        }
+        w.reply().complete(reply);
+    }
+
     @Subscribe(capacity = MAILBOX)
     public void refused(Refused r) {
         Waiting w = taken(r.id());
@@ -448,14 +492,31 @@ public final class ClientLink {
 
     private void dropped() {
         List<Waiting> failed = new ArrayList<>();
-        List<Settle> settles = new ArrayList<>();
+        List<Record> resent = new ArrayList<>();
         Map<Long, Waiting> retried = new HashMap<>();
         long now = System.nanoTime();
+        long streams = 0;
+        long settling = 0;
         synchronized (lock) {
             session++;
-            for (Map.Entry<Long, Waiting> e : waiting.entrySet()) {
+            for (Map.Entry<Long, Waiting> e : new java.util.TreeMap<>(waiting).entrySet()) {     // in the order sent
                 Waiting w = e.getValue();
-                if (w.key() == null) {
+                if (w.again() instanceof Ids i) {
+                    long id = ++next;
+                    resent.add(new Ids(id, i.within(), i.table(), i.count()));
+                    retried.put(id, w);
+                } else if (w.again() instanceof Stream s) {
+                    if (now - w.sent() > SETTLE_WITHIN_NANOS) {
+                        w.reply().completeExceptionally(new EngineException("link lost: whether the micro-commit was"
+                                + " applied is unknown, since it was sent too long ago to be sent again by its key"));
+                        continue;
+                    }
+                    long id = ++next;
+                    Stream again = new Stream(id, s.within(), s.key(), s.snapshot(), s.writes());
+                    resent.add(again);
+                    retried.put(id, new Waiting(w.reply(), null, w.sent(), false, -1, w.onLoss(), again, true));
+                    streams++;
+                } else if (w.key() == null) {
                     failed.add(w);
                     if (w.begins() >= 0) {
                         orphans.put(e.getKey(), w.begins());
@@ -465,15 +526,17 @@ public final class ClientLink {
                             + " is unknown, since it was sent too long ago to be settled by its key"));
                 } else {
                     long id = ++next;
-                    settles.add(new Settle(id, ClientEngine.WITHIN_MILLIS, w.key()));
-                    retried.put(id, new Waiting(w.reply(), w.key(), w.sent(), true, -1, w.onLoss()));
+                    resent.add(new Settle(id, ClientEngine.WITHIN_MILLIS, w.key()));
+                    retried.put(id, new Waiting(w.reply(), w.key(), w.sent(), true, -1, w.onLoss(), null, true));
+                    settling++;
                 }
             }
             waiting.clear();
             waiting.putAll(retried);
         }
         failed.forEach(w -> w.reply().completeExceptionally(new EngineException(w.onLoss())));
-        this.settles.addAndGet(settles.size());
-        settles.forEach(settle::send);      // held by the connect end until it is connected again
+        this.settles.addAndGet(settling);
+        this.resends.addAndGet(streams);
+        resent.forEach(this::emit);         // in the order first sent; held by the connect end until it is back
     }
 }

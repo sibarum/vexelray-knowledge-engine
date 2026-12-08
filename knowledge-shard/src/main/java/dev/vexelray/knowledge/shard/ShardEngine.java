@@ -104,6 +104,11 @@ public final class ShardEngine implements Engine {
     }
 
     @Override
+    public dev.vexelray.knowledge.api.CommitStream stream() {
+        return new ShardCommitStream(this);
+    }
+
+    @Override
     public Optional<TableDef> table(String name) {
         return shard.table(name);
     }

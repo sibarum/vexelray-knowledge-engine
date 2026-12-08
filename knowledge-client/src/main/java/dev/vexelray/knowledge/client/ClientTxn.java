@@ -35,10 +35,7 @@ import dev.vexelray.knowledge.wire.Ended;
 import dev.vexelray.knowledge.wire.Explain;
 import dev.vexelray.knowledge.wire.Get;
 import dev.vexelray.knowledge.wire.Got;
-import dev.vexelray.knowledge.wire.IdBlock;
-import dev.vexelray.knowledge.wire.Ids;
 import dev.vexelray.knowledge.wire.Insert;
-import dev.vexelray.knowledge.wire.Inserted;
 import dev.vexelray.knowledge.wire.Page;
 import dev.vexelray.knowledge.wire.Planned;
 import dev.vexelray.knowledge.wire.Reparent;
@@ -75,6 +72,15 @@ final class ClientTxn implements Txn {
     private final long session;
     private boolean ended;
 
+    /** How many writes may be sent without their answers before the next waits for them. */
+    static final int PIPELINE = 256;
+
+    /** A write sent and not yet answered, and what it was, for the error that names it. */
+    private record Pending(CompletableFuture<Record> reply, String what) {
+    }
+
+    private final java.util.ArrayDeque<Pending> pending = new java.util.ArrayDeque<>();
+
     ClientTxn(ClientEngine engine, long txn, Timestamp began, long session) {
         this.session = session;
         this.engine = engine;
@@ -89,9 +95,52 @@ final class ClientTxn implements Txn {
         return link.ask(session, reply, withinMillis, make);
     }
 
-    private void open() {
+    /** Checks it has not ended. */
+    private void live() {
         if (ended) {
             throw new EngineException("the transaction has ended");
+        }
+    }
+
+    /** Checks it has not ended, and that every insert sent so far was taken: what a call other than an insert does. */
+    private void open() {
+        live();
+        drain();
+    }
+
+    /**
+     * Sends a write whose answer nobody waits for (C-11): an insert or a put, whose ID the client knows. It is
+     * waited for by the transaction's next other call, in {@link #drain}; at most {@link #PIPELINE} are open at once.
+     */
+    private void write(String what, java.util.function.LongFunction<Record> make) {
+        if (pending.size() >= PIPELINE) {
+            drain();
+        }
+        CompletableFuture<Record> reply = link.send(session, make);
+        pending.addLast(new Pending(reply, what));
+        if (reply.isCompletedExceptionally()) {
+            drain();
+        }
+    }
+
+    /**
+     * Waits for every write sent and not yet answered; the first refused is thrown, naming it. A session handles its
+     * requests in order, so each is answered before anything sent after it.
+     */
+    private void drain() {
+        EngineException first = null;
+        while (!pending.isEmpty()) {
+            Pending p = pending.removeFirst();
+            try {
+                ClientLink.await(Record.class, within, p.reply());
+            } catch (EngineException e) {
+                if (first == null) {
+                    first = new EngineException(p.what() + " failed: " + e.getMessage(), e);
+                }
+            }
+        }
+        if (first != null) {
+            throw first;
         }
     }
 
@@ -100,6 +149,7 @@ final class ClientTxn implements Txn {
         if (ended) {
             return began;
         }
+        drain();
         return Specs.timestamp(ask(Began.class, within, id -> new Snapshot(id, within, txn)).snapshot());
     }
 
@@ -111,10 +161,20 @@ final class ClientTxn implements Txn {
 
     @Override
     public Id insert(String table, Row row) {
-        open();
-        var bytes = encode(engine.tableNamed(table), row);
-        return Specs.id(ask(Inserted.class, within, id -> new Insert(id, within, txn, table, null, bytes))
-                .rowId());
+        live();
+        TableDef t = engine.tableNamed(table);
+        var bytes = encode(t, row);
+        if (t.extensionOf() != null) {
+            // Refused by the engine, whose rows have their base's IDs; asked as before blocks, so it says why as in
+            // process, a table only it writes first.
+            open();
+            return Specs.id(ask(dev.vexelray.knowledge.wire.Inserted.class, within,
+                    id -> new Insert(id, within, txn, table, null, bytes)).rowId());
+        }
+        Id rowId = engine.ids.take(table);
+        byte[] at = Specs.id(rowId);
+        write("the insert of " + rowId + " into " + table, id -> new Insert(id, within, txn, table, at, bytes));
+        return rowId;
     }
 
     @Override
@@ -181,11 +241,9 @@ final class ClientTxn implements Txn {
 
     @Override
     public <T> Ref<T> newRef(EntityType<T> type) {
-        open();
+        live();
         engine.entities.require(type.javaType(), type);
-        String table = type.table().name();
-        IdBlock b = ask(IdBlock.class, within, id -> new Ids(id, within, table, 1));
-        return Ref.of(Specs.id(b.ids().getFirst()));
+        return Ref.of(engine.ids.take(type.table().name()));
     }
 
     @Override
@@ -193,7 +251,7 @@ final class ClientTxn implements Txn {
         if (entity == null) {
             throw new EngineException("put(null)");
         }
-        open();
+        live();
         EntityType<T> type = engine.entities.typeOf(entity);
         Ref<T> ref = type.id(entity);
         if (ref == null) {
@@ -208,8 +266,10 @@ final class ClientTxn implements Txn {
         }
         var bytes = encode(stored, row);
         // An insert under the entity's own ID writes it whether or not it exists, once the server has checked that
-        // the ID is one of the table's.
-        ask(Inserted.class, within, id -> new Insert(id, within, txn, stored.name(), Specs.id(ref.id()), bytes));
+        // the ID is one of the table's. Not waited for, as an insert is not.
+        byte[] at = Specs.id(ref.id());
+        write("the put of " + type.javaType().getSimpleName() + " " + ref.id(),
+                id -> new Insert(id, within, txn, stored.name(), at, bytes));
     }
 
     private static dev.vexelray.knowledge.wire.RowBytes encode(TableDef stored, Row row) {
@@ -436,6 +496,7 @@ final class ClientTxn implements Txn {
             return;
         }
         ended = true;
+        pending.clear();        // abandoned with the transaction: their answers matter to nobody
         try {
             ask(Done.class, within, id -> new Abandon(id, within, txn));
         } catch (EngineException e) {

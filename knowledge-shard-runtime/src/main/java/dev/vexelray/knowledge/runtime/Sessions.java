@@ -1,6 +1,7 @@
 package dev.vexelray.knowledge.runtime;
 
 import dev.vexelray.knowledge.api.ColumnType;
+import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
@@ -10,6 +11,7 @@ import dev.vexelray.knowledge.api.RowCursor;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
+import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.Ref;
 import dev.vexelray.knowledge.api.query.QueryResult;
 import dev.vexelray.knowledge.txn.Shard;
@@ -47,11 +49,14 @@ import dev.vexelray.knowledge.wire.Settle;
 import dev.vexelray.knowledge.wire.Snapshot;
 import dev.vexelray.knowledge.wire.SpaceAt;
 import dev.vexelray.knowledge.wire.Specs;
+import dev.vexelray.knowledge.wire.Stream;
+import dev.vexelray.knowledge.wire.Streamed;
 import dev.vexelray.knowledge.wire.Unembed;
 import dev.vexelray.knowledge.wire.Update;
 import dev.vexelray.knowledge.wire.Vector;
 import dev.vexelray.knowledge.wire.VectorFound;
 import dev.vexelray.knowledge.wire.Wire;
+import dev.vexelray.knowledge.wire.WriteSpec;
 import dev.vexelray.runtime.api.Daemon;
 import dev.vexelray.runtime.api.Local;
 import dev.vexelray.runtime.api.Subscribe;
@@ -65,6 +70,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -77,6 +83,10 @@ import java.util.function.Supplier;
  * that completes it, as a send from outside the daemon's round. A request that fails is answered with {@link Refused},
  * carrying the {@code EngineException}'s text; what comes off the link is not trusted, so a malformed one is refused
  * the same way.
+ *
+ * <p><b>Micro-commits</b> (C-10, C-12): a {@link Stream} is a whole write set, applied to a transaction at the
+ * engine's snapshot now and committed by its key without holding the thread. A session has at most
+ * {@link SessionLimits#streamInflight} without an outcome; one past it is refused, not waited for.
  *
  * <p>Not yet as §6.2 drafts: queries and scans run on this thread, not on a query lane of their own, so a long one holds
  * up the other sessions (slice 5 plan G7: a lane cannot be handed the session's open transaction).
@@ -94,6 +104,8 @@ public final class Sessions {
     private static final class Session {
         final Map<Long, Txn> txns = new HashMap<>();
         final Map<Long, Cursor> cursors = new HashMap<>();
+        /** Micro-commits sent and not ended: counted down from the threads that end them. */
+        final AtomicInteger streaming = new AtomicInteger();
     }
 
     /** An open cursor: what is still to send, as pages. */
@@ -117,12 +129,15 @@ public final class Sessions {
     private final PeerSender<Described> described;
     private final PeerSender<IdBlock> blocks;
     private final PeerSender<Refused> refused;
+    private final PeerSender<Streamed> streamed;
+    private final SessionLimits limits;
     private final Map<Peer, Session> sessions = new HashMap<>();
 
     public Sessions(@Local Engine engine, @Local Shard shard, PeerSender<Done> done, PeerSender<Began> began,
                     PeerSender<Got> got, PeerSender<Inserted> inserted, PeerSender<Page> pages,
                     PeerSender<Planned> planned, PeerSender<VectorFound> vectors, PeerSender<Ended> ended,
-                    PeerSender<Described> described, PeerSender<IdBlock> blocks, PeerSender<Refused> refused) {
+                    PeerSender<Described> described, PeerSender<IdBlock> blocks, PeerSender<Refused> refused,
+                    PeerSender<Streamed> streamed, @Local SessionLimits limits) {
         this.engine = engine;
         this.shard = shard;
         this.done = done;
@@ -136,6 +151,8 @@ public final class Sessions {
         this.described = described;
         this.blocks = blocks;
         this.refused = refused;
+        this.streamed = streamed;
+        this.limits = limits;
     }
 
     // ---- sessions ----
@@ -270,6 +287,59 @@ public final class Sessions {
         }
     }
 
+    /**
+     * A micro-commit (C-10): its writes applied to a transaction at the engine's snapshot now, each a write of its whole
+     * row or a delete, and committed by its key, its outcome sent when it ends. One past the session's limit in flight
+     * is refused (C-12). The key is the client's, so a resend after a lost link is answered with the first outcome.
+     */
+    @Subscribe(capacity = MAILBOX)
+    public void stream(Stream s, Peer from) {
+        Session session = session(from);
+        Txn t = null;
+        try {
+            if (s.key().length == 0) {
+                throw new EngineException("a micro-commit without an idempotency key");
+            }
+            if (s.snapshot() != null) {
+                throw new EngineException("a micro-commit at a snapshot of its own is not taken yet: it commits at the"
+                        + " server's snapshot");
+            }
+            if (s.writes().isEmpty()) {
+                throw new EngineException("a micro-commit of no writes");
+            }
+            if (session.streaming.get() >= limits.streamInflight()) {
+                throw new EngineException("more than " + limits.streamInflight()
+                        + " micro-commits in flight in this session (knowledge.stream.inflight)");
+            }
+            t = engine.begin(TxnOptions.snapshot());
+            for (WriteSpec w : s.writes()) {
+                if (w.row() == null) {
+                    t.delete(w.table(), Specs.id(w.rowId()));
+                } else {
+                    t.update(w.table(), idOf(w.table(), w.rowId()), row(w.table(), w.row()));
+                }
+            }
+            Txn committing = t;
+            t = null;
+            session.streaming.incrementAndGet();
+            committing.commitAsync(CommitOptions.idempotencyKey(s.key())).whenComplete((o, x) -> {
+                session.streaming.decrementAndGet();
+                if (x != null) {
+                    Throwable cause = x instanceof java.util.concurrent.CompletionException && x.getCause() != null
+                            ? x.getCause() : x;
+                    refused.send(from, Specs.refused(s.id(), cause));
+                } else {
+                    streamed.send(from, new Streamed(s.id(), s.key(), Specs.outcome(o)));
+                }
+            });
+        } catch (RuntimeException e) {
+            if (t != null) {
+                t.close();
+            }
+            refused.send(from, Specs.refused(s.id(), e));
+        }
+    }
+
     @Subscribe(capacity = MAILBOX)
     public void abandon(Abandon a, Peer from) {
         answer(from, a.id(), done, () -> {
@@ -317,14 +387,23 @@ public final class Sessions {
             if (i.rowId() == null) {
                 return new Inserted(i.id(), Specs.id(t.insert(i.table(), row)));
             }
-            Id id = Specs.id(i.rowId());
-            TableDef table = engine.table(i.table()).orElseThrow();
-            if (!shard.tableOf(id.classifier()).map(TableDef::name).equals(Optional.of(table.name()))) {
-                throw new EngineException(id + " is not an ID of " + i.table());
-            }
-            t.update(i.table(), id, row);
+            t.update(i.table(), idOf(i.table(), i.rowId()), row);
             return new Inserted(i.id(), i.rowId());
         });
+    }
+
+    /**
+     * The ID {@code rowId} names, which must be one of {@code table}'s, or for an extension's table its base's: so a
+     * client cannot write a row of one table under another's ID.
+     */
+    private Id idOf(String table, byte[] rowId) {
+        Id id = Specs.id(rowId);
+        TableDef t = engine.table(table).orElseThrow(() -> new EngineException("table " + table + " does not exist"));
+        String owner = t.extensionOf() != null ? t.extensionOf() : t.name();
+        if (!shard.tableOf(id.classifier()).map(TableDef::name).equals(Optional.of(owner))) {
+            throw new EngineException(id + " is not an ID of " + owner);
+        }
+        return id;
     }
 
     @Subscribe(capacity = MAILBOX)

@@ -1,7 +1,7 @@
 # Slice 5: the server and its client
 
 Status: **in progress**: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
-W0 to W3 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+W0 to W4 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
 an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -424,7 +424,7 @@ As built in W2 (2026-12-07), which is done:
   - `put` is an `Insert` under the entity's own ID; the server checks the ID is the table's and writes it whether or
     not it exists.
   - `get(Ref)` and `delete(Ref)` find the table by the ID's classifier (`Describe`, cached).
-  - `newRef` is `Ids(table, 1)`. ID blocks come with W4.
+  - `newRef` is `Ids(table, 1)`. ID blocks came with W4, and `newRef` takes from them.
   - `promote` is an `Update` of the extension's table under the base's ID; `extension` a `Get`; `demote` a `Delete`.
   - `under` is a `ScanUnder`, decoded by the type.
   - A typed query is its relational query, decoded here. With one scope, the rows are the source's stored rows and
@@ -543,6 +543,89 @@ As built in W3 (2026-12-07), which is done:
     to every request. That is a choice to make from a load test, not from these numbers.
 - **G8, found:** an accept end given port 0 cannot tell its runtime's parts which port it bound. Tests choose a free
   port first.
+
+As built in W4 (2026-12-07), which is done:
+
+- **`CommitStream` is the engine's interface, not the client's** (§3: one interface, its differences over a link
+  documented on it). `knowledge-api` gains `Write` (a whole row put under its ID, whether or not it exists, or a
+  delete), `CommitStream` and `Engine.stream()`.
+  - `send(writes, options)` answers the future of the outcome. What the engine refuses, such as a row that does not
+    fit, fails the future, and nothing of the commit is applied. Empty writes or a stamp (C-12) throw.
+  - `newId(table)` gives a new ID, from the client's block over a link.
+  - **Not as §6.3 drafted:** the stream is also built in process (`ShardCommitStream`). Each micro-commit there is a
+    transaction at the engine's snapshot now, with at most `INFLIGHT` (1,000) open per stream. So an application
+    streams the same way embedded, remote or in process, and the throughput below has an in-process stream to
+    compare against.
+- **Micro-commits on the server** (C-10, C-12). `Sessions` hears `Stream`. Each one's writes are applied to a
+  transaction at the engine's snapshot now, and committed by its key without holding the thread. The outcome goes
+  back as `Streamed`.
+  - A session has at most `knowledge.stream.inflight` (1,000, `SessionLimits`, provided by `SessionsStarter`)
+    without an outcome. One past it is refused, since the daemon does not wait. The client never sends one past it:
+    a semaphore on `ClientEngine` holds all its streams to the limit, and `send` waits for one to end.
+  - A put's ID must be its table's, or for an extension's table its base's (`Sessions.idOf`, which `Insert` now
+    uses too). So a client cannot write one table's row under another's ID.
+  - **Not as C-10 drafted:** a micro-commit carries no snapshot of its own yet. It commits at the server's snapshot
+    when it arrives, so a stream of blind writes conflicts only with what commits in between. A snapshot from the
+    client's working copy is the feed's watermark, which W5 builds; W5 decides how the server checks it.
+- **A lost link resends a micro-commit whole** (§1 item 4, C-6). A `Stream` holds its whole write set, so unlike an
+  interactive commit (W3's settle) it is sent again, under the same key, once the link is back. The server applies
+  it once, whichever copy the sequencer decides first.
+  - A resend answered as `Duplicate` was decided before the cut, so the client gives its caller the first outcome.
+  - One sent more than 5 minutes before fails as unknown, as a settle does.
+  - A request for a block of IDs is sent again too. A block the cut took is a gap.
+- **ID blocks** (C-11). The client holds a block per table (`IdBlocks`, 256 IDs). It asks for the next block once
+  half of one is taken, so only an empty block waits. `Txn.insert`, `Txn.newRef` and `CommitStream.newId` take from
+  it.
+  - **An insert does not wait for its answer.** The client knows the ID, so `insert` and `put` send and return.
+    The transaction's next call first waits for every such answer, at most 256 open at once, and throws the first
+    refused, naming it, before that call is made. A commit waits for them first, so it never commits without a row
+    its caller thinks it wrote.
+  - What the client can check, the row's types and `NOT NULL`, still throws from the insert. What only the server
+    can, such as a reference's target, throws from the next call. `Txn.insert` says so.
+  - **The server keeps no lease.** An ID the generator allocated is unused until written, whoever writes it. The
+    server writes a block's ID as it writes a put, reading first, so a client cannot overwrite a row by passing its
+    ID as new. That is one read per insert, small next to a round trip. So a block outlives a lost link, and one
+    forgotten when the client changes the schema is a gap, as an abort's is.
+  - `Shard.ids` refuses an extension's table, whose rows have their base's IDs.
+- **Tests:**
+  - `IdBlocksTest` (`knowledge-client`, deterministic) plays the server by hand. It checks:
+    - the next block is asked for at half;
+    - never two at once;
+    - an empty block waits, up to its deadline;
+    - a refused block is thrown only once none are left;
+    - a forgotten block is a gap.
+  - `EngineTest` gains two cases, on every host:
+    - micro-commits each end on their future, a caller's resend by key is a `Duplicate`, and a refused one applies
+      nothing;
+    - an insert refused by the engine alone throws from the insert or from the next call, and is never committed.
+  - Suites over in-VM: 107 run, 99 pass, 8 skipped as needing the engine in process. Over TCP: 17 run, 16 pass,
+    1 skipped.
+  - The full build found one difference: an insert into an extension's table was refused by the client before the
+    engine could say the table is one only it writes. Such an insert now asks, as before blocks, so the engine refuses
+    it with its own reason.
+- **Lost links, for streams** (§1 item 4, `LostStreamTest`).
+  - Four threads stream micro-commits of three rows each through one `CommitStream`, through the W3 relay, cut ten
+    times at random points.
+  - Each run: 6,000 to 7,500 micro-commits, every one committed. About 1,000 were sent again, nearly all answered as
+    decided before the cut.
+  - Every micro-commit has an outcome, none unknown. Every one is whole and once. Afterwards the server holds no
+    transaction open.
+  - `LostLinkTest` still passes, now with inserts that do not wait. A lost link is often met first by an insert,
+    whose error names it.
+- **The stream's throughput** (§1 item 6, `StreamThroughputTest`): 10,000 commits of one row, three alternating
+  rounds, default settings on a real directory, four runs:
+
+  | | Commits/s |
+  |---|---|
+  | 16 threads in process, a transaction of one insert each | 5,700 to 10,600 |
+  | One stream in process | 22,000 to 31,000 |
+  | One stream through the client over in-VM | 9,200 to 17,700 |
+  | One stream through the client over loopback TCP | 10,400 to 15,200 |
+
+  - So a client's stream is about as fast as 16 threads in process, or faster: C-16's first guess.
+  - It runs at about half an in-process stream. The difference is the one `Sessions` thread, which decodes, checks
+    and applies every micro-commit.
+  - C-16: measured, not yet bounded. The bounds are the author's.
 
 ---
 

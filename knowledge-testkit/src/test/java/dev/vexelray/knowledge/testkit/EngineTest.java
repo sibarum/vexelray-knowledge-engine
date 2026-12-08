@@ -3,6 +3,8 @@ package dev.vexelray.knowledge.testkit;
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
+import dev.vexelray.knowledge.api.CommitStream;
+import dev.vexelray.knowledge.api.Write;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
@@ -242,6 +244,97 @@ final class EngineTest {
             assertEquals(List.of("decided"), names, "the late commit wrote nothing");
         }
         assertThrows(EngineException.class, () -> shard.shard().settle(new byte[0]));
+    }
+
+    /** Slice 5 plan C-10: micro-commits, each its own commit, each ending on its future. */
+    @Test
+    void microCommitsAreEachAppliedAndEachEndsOnItsFuture() throws Exception {
+        Engine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        try (CommitStream s = e.stream()) {
+            Id ada = s.newId("person");
+            Id bob = s.newId("person");
+            assertTrue(ada.compareTo(bob) < 0, "new IDs in order");
+            Outcome o = s.send(List.of(Write.put("person", ada, Row.of("Ada", null)),
+                    Write.put("person", bob, Row.of("Bob", "bob@example.org")))).get();
+            assertTrue(o.committed(), o.toString());
+            assertTrue(s.send(List.of(Write.put("person", ada, Row.of("Ada", "ada@example.org")))).get().committed(),
+                    "a write over a row that exists");
+            assertTrue(s.send(List.of(Write.delete("person", bob))).get().committed());
+
+            byte[] key = {1, 2, 3};
+            Id cy = s.newId("person");
+            Outcome first = s.send(List.of(Write.put("person", cy, Row.of("Cy", null))),
+                    CommitOptions.idempotencyKey(key)).get();
+            assertTrue(first.committed());
+            assertEquals(new Outcome.Duplicate(first), s.send(List.of(Write.put("person", cy, Row.of("Cy again", null))),
+                    CommitOptions.idempotencyKey(key)).get(), "the caller's own resend, by its key");
+
+            // What the engine refuses fails the future, and applies nothing of the commit.
+            Id dee = s.newId("person");
+            var misfit = s.send(List.of(Write.put("person", dee, Row.of("Dee", null)),
+                    Write.put("person", s.newId("person"), Row.of(1, 2))));
+            var failure = assertThrows(java.util.concurrent.ExecutionException.class, misfit::get);
+            assertInstanceOf(EngineException.class, failure.getCause());
+            var nowhere = s.send(List.of(Write.delete("nowhere", dee)));
+            assertInstanceOf(EngineException.class,
+                    assertThrows(java.util.concurrent.ExecutionException.class, nowhere::get).getCause());
+
+            assertThrows(EngineException.class, () -> s.send(List.of()), "no writes");
+            assertThrows(EngineException.class, () -> s.send(List.of(Write.delete("person", ada)),
+                    new CommitOptions(null, Timestamp.ZERO)), "a micro-commit takes no stamp");
+            assertThrows(EngineException.class, () -> s.newId("nowhere"));
+            assertEquals(0, s.inFlight());
+
+            try (Txn t = e.begin(TxnOptions.snapshot())) {
+                assertEquals(Optional.of(Row.of("Ada", "ada@example.org")), t.get("person", ada));
+                assertEquals(Optional.empty(), t.get("person", bob), "deleted");
+                assertEquals(Optional.of(Row.of("Cy", null)), t.get("person", cy), "the resend applied nothing");
+                assertEquals(Optional.empty(), t.get("person", dee), "the refused commit applied nothing");
+            }
+        }
+        CommitStream closed = e.stream();
+        closed.close();
+        assertThrows(EngineException.class, () -> closed.send(List.of(Write.delete("person", Id.of(1, 1, 1, 1)))));
+    }
+
+    /**
+     * Slice 5 plan C-11: an insert only the engine can refuse, a reference of the wrong table's ID, throws from the
+     * insert in process, and from the transaction's next call over a link; either way, the commit has no row of it.
+     */
+    @Test
+    void anInsertRefusedIsThrownByTheInsertOrTheNextCallAndNeverCommitted() throws IOException {
+        Engine e = open();
+        e.ddl(Ddl.createTable(PERSON));
+        e.ddl(Ddl.createTable(TableDef.builder("pet")
+                .column("name", ColumnType.TEXT).notNull()
+                .column("owner", ColumnType.ID).references("person", dev.vexelray.knowledge.api.DeleteRule.CASCADE)
+                .build()));
+        Id ada;
+        Id stray;
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            ada = t.insert("person", Row.of("Ada", null));
+            stray = t.insert("pet", Row.of("Rex", null));
+            boolean refused = false;
+            try {
+                t.insert("pet", Row.of("Tom", stray));      // a pet's ID where a person's belongs
+            } catch (EngineException x) {
+                refused = true;
+            }
+            if (!refused) {
+                EngineException x = assertThrows(EngineException.class, () -> t.get("person", ada),
+                        "the next call throws it");
+                assertTrue(x.getMessage().contains("references person"), x.getMessage());
+            }
+            assertTrue(t.commit(CommitOptions.none()).committed());
+        }
+        try (Txn t = e.begin(TxnOptions.snapshot()); RowCursor c = t.scan("pet")) {
+            List<String> names = new ArrayList<>();
+            while (c.next()) {
+                names.add((String) c.row().get(0));
+            }
+            assertEquals(List.of("Rex"), names, "nothing of the refused insert");
+        }
     }
 
     @Test

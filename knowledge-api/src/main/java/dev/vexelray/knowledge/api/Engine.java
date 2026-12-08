@@ -57,6 +57,14 @@ public interface Engine extends AutoCloseable {
      */
     Txn begin(TxnOptions options);
 
+    /**
+     * A stream of micro-commits (architecture.md §7.2): independent write sets committed without waiting for each
+     * outcome. Close it when done.
+     *
+     * @throws EngineException if the engine is closed
+     */
+    CommitStream stream();
+
     /** The table's definition now, if it exists. */
     Optional<TableDef> table(String name);
 

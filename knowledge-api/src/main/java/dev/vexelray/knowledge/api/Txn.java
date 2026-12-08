@@ -31,6 +31,12 @@ public interface Txn extends AutoCloseable {
     /**
      * Inserts a row and answers its new entity ID, allocated now, before commit. An abort leaves a gap.
      *
+     * <p><b>Over a link</b> (slice 5 plan C-11), the ID comes from a block the client holds, and the insert does not
+     * wait for the server, so inserts one after another cost one round trip, not one each. What the client can check,
+     * the row's types and {@code NOT NULL}, throws here as in process. What only the server can, such as a reference's
+     * target, throws from the transaction's next call instead, naming the insert, before that call is made; a commit
+     * waits for every insert's answer first, so it never commits without a row the caller thinks it wrote.
+     *
      * @throws EngineException if the table does not exist or the row does not fit it
      */
     Id insert(String table, Row row);
@@ -60,7 +66,7 @@ public interface Txn extends AutoCloseable {
 
     /**
      * A new ID for an entity of {@code type}, allocated now, before anything is written, so a transaction can create
-     * entities that refer to each other.
+     * entities that refer to each other. Over a link it comes from the client's block, as an insert's does.
      *
      * @throws EngineException if the type is not registered
      */

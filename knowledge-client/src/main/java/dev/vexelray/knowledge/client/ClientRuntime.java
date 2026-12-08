@@ -32,6 +32,8 @@ import dev.vexelray.knowledge.wire.ScanUnder;
 import dev.vexelray.knowledge.wire.Settle;
 import dev.vexelray.knowledge.wire.Snapshot;
 import dev.vexelray.knowledge.wire.SpaceAt;
+import dev.vexelray.knowledge.wire.Stream;
+import dev.vexelray.knowledge.wire.Streamed;
 import dev.vexelray.knowledge.wire.Unembed;
 import dev.vexelray.knowledge.wire.Update;
 import dev.vexelray.knowledge.wire.Vector;
@@ -42,16 +44,16 @@ import dev.vexelray.runtime.api.VexelRuntime;
 /**
  * The client runtime (slice 5 plan §6.3, C-3): one daemon, {@link ClientLink}, and a connect end named {@code server}
  * to a server's accept end named {@code clients}, at the setting {@code connect.server.address}. Its lists are the
- * requests and replies of {@code Wire.UP} and {@code Wire.DOWN} that W2 carries; the feeds' come with W4 and W5.
+ * requests and replies of {@code Wire.UP} and {@code Wire.DOWN} that W2 to W4 carry; the feeds' come with W5.
  */
 @VexelRuntime(name = "client", starters = ClientStarter.class)
 @Connect(name = ClientLink.END, to = "clients", outbox = 4096,
         up = {Begin.class, Snapshot.class, Commit.class, Abandon.class, Get.class, Insert.class, Update.class,
                 Delete.class, Reparent.class, Embed.class, Unembed.class, Vector.class, SpaceAt.class, Scan.class,
                 ScanIndex.class, ScanUnder.class, Query.class, NextPage.class, CloseCursor.class, Explain.class,
-                Alter.class, Register.class, Describe.class, Ids.class, Settle.class},
+                Alter.class, Register.class, Describe.class, Ids.class, Settle.class, Stream.class},
         down = {Done.class, Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class,
-                Ended.class, Described.class, IdBlock.class, Refused.class})
+                Ended.class, Described.class, IdBlock.class, Streamed.class, Refused.class})
 public final class ClientRuntime {
 
     private ClientRuntime() {

@@ -924,7 +924,7 @@ public final class Shard implements AutoCloseable {
      * {@code count} new IDs for rows of {@code table}, allocated now as an insert allocates one (slice 5 plan C-11): a
      * block a client takes its inserts and new references from. One not used is a gap, as an abort's is.
      *
-     * @throws EngineException if there is no such table, or the count is not 1 to 65,536
+     * @throws EngineException if there is no such table, it is an extension's, or the count is not 1 to 65,536
      */
     public List<Id> ids(String table, int count) {
         if (count < 1 || count > 1 << 16) {
@@ -932,6 +932,10 @@ public final class Shard implements AutoCloseable {
         }
         Catalog.Table t = schema(hlc.now()).table(table)
                 .orElseThrow(() -> new EngineException("table " + table + " does not exist"));
+        if (t.def().extensionOf() != null) {
+            throw new EngineException(table + " is an extension: its rows have their base's IDs, from "
+                    + t.def().extensionOf());
+        }
         List<Id> out = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             out.add(generator.next(t.id()));
