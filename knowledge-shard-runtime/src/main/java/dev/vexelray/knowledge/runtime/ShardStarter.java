@@ -10,6 +10,7 @@ import dev.vexelray.knowledge.storage.log.LogConfig;
 import dev.vexelray.knowledge.storage.store.StoreConfig;
 import dev.vexelray.knowledge.txn.SequencerConfig;
 import dev.vexelray.knowledge.txn.Shard;
+import dev.vexelray.knowledge.txn.FeedSettings;
 import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.knowledge.txn.Wakeup;
 import dev.vexelray.runtime.api.All;
@@ -72,6 +73,8 @@ public final class ShardStarter {
                                   @Setting(value = "knowledge.store.logSegmentBytes", def = "67108864") int logBytes,
                                   @Setting(value = "knowledge.sequencer.deadline", def = "10s") String deadline,
                                   @Setting(value = "knowledge.sequencer.maxBatch", def = "1000") int maxBatch,
+                                  @Setting(value = "knowledge.feed.window", def = "5m") String feedWindow,
+                                  @Setting(value = "knowledge.feed.buffer", def = "10000") int feedBuffer,
                                   All<IndexPlugin> indexes) {
         ShardSettings d = ShardSettings.defaults();
         LogConfig log = new LogConfig(logBytes, StoreConfig.DEFAULT.log().maxRecordBytes());
@@ -80,7 +83,8 @@ public final class ShardStarter {
         SequencerConfig sequencer = new SequencerConfig(Durations.micros(deadline), s.idempotencyMicros(),
                 s.rankClampMicros(), maxBatch, s.cacheCapacity());
         return new ShardSettings(d.clock(), store, sequencer, Durations.micros(maxOffset), Durations.micros(retention),
-                generator, d.waitMillis(), d.audit(), d.maxRows(), d.indexes(), d.vectorIndexes(), d.checkpoints())
+                generator, d.waitMillis(), d.audit(), d.maxRows(), d.indexes(), d.vectorIndexes(), d.checkpoints(),
+                new FeedSettings(Durations.micros(feedWindow), feedBuffer))
                 .withIndexes(indexes.list());
     }
 

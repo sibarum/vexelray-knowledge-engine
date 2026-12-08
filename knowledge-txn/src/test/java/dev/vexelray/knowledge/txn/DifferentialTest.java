@@ -1,6 +1,8 @@
 package dev.vexelray.knowledge.txn;
 
 import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.storage.log.CommitRecord;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
@@ -10,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -25,7 +28,10 @@ import static org.junit.jupiter.api.Assertions.fail;
  * Slice 1 plan §8.1a: seeded histories of clock ticks, reads, batches and forces, run through the Lean model
  * ({@code proofs/Differential.lean}, which calls {@code Model.lean}'s own {@code prepare}, {@code serve} and
  * {@code publish}) and through the Java sequencer on a real version store. Every outcome, every read's result and
- * every final log must match.
+ * every final log must match. Since slice 5, changefeeds too: each opened on the sequencer's {@link FeedLog} at some
+ * point of the history, replaying the log as it was then and taking each later batch, must give what
+ * {@code Feed.lean}'s {@code feed} of the model's log gives, the seam composed as {@code feed_seam} composes it, and
+ * stand at the applied watermark {@code canRead} allows.
  *
  * <p>How they cross: a line-based text format (documented in {@code Differential.lean}); the Lean side runs under
  * {@code lake env lean --run}, which interprets the model from the built proofs without compiling Mathlib natively.
@@ -55,6 +61,7 @@ final class DifferentialTest {
         assertEquals(count, lean.size(), "the model answered a different number of histories");
         int decided = 0;
         int served = 0;
+        int fed = 0;
         for (int i = 0; i < count; i++) {
             List<String> java = runJava(histories.get(i));
             if (!java.equals(lean.get(i))) {
@@ -63,12 +70,14 @@ final class DifferentialTest {
             }
             decided += (int) java.stream().filter(l -> l.startsWith("decided")).count();
             served += (int) java.stream().filter(l -> l.startsWith("served")).count();
+            fed += (int) java.stream().filter(l -> l.startsWith("fed") && l.contains("@")).count();
         }
-        assertTrue(decided > count * 3 && served > count, "too little exercised: " + decided + " batches, "
-                + served + " reads served");
+        assertTrue(decided > count * 3 && served > count && fed > count / 2, "too little exercised: " + decided
+                + " batches, " + served + " reads served, " + fed + " feeds read with something in them");
     }
 
-    /** A random history: ticks, reads (some above the clock, some at timestamps in flight), batches, forces. */
+    /** A random history: ticks, reads (some above the clock, some at timestamps in flight), batches, forces, and
+     * changefeeds subscribed and read. */
     static List<String> history(Random r) {
         List<String> h = new ArrayList<>();
         h.add("config " + X + " " + W);
@@ -76,9 +85,12 @@ final class DifferentialTest {
         long nextId = 0;
         List<Long> idems = new ArrayList<>();
         boolean inFlight = false;
+        int feeds = 0;
         for (int step = 0; step < 25; step++) {
             int a = r.nextInt(10);
-            if (a < 2) {
+            if (step == 24 && feeds > 0) {
+                h.add("feed " + r.nextInt(feeds));     // always one read at the end
+            } else             if (a < 2) {
                 long d = r.nextInt(4);
                 h.add("tick " + d);
                 clock += d;
@@ -119,6 +131,10 @@ final class DifferentialTest {
                 inFlight = true;
                 // The model's clock moves with the stamps; the generator only needs it roughly.
                 clock += 2;
+            } else if (a == 8 && (feeds == 0 || r.nextBoolean())) {
+                h.add("subscribe " + feeds++ + " " + Math.max(0, clock - r.nextInt(8)));
+            } else if (a == 8) {
+                h.add("feed " + r.nextInt(feeds));
             } else if (inFlight) {
                 h.add("publish");
                 inFlight = false;
@@ -134,11 +150,22 @@ final class DifferentialTest {
         Bench b = null;
         List<String> log = new ArrayList<>();
         List<String> inFlight = new ArrayList<>();
+        FeedLog feeds = null;
+        Map<Long, FeedLog.Tap> taps = new HashMap<>();
+        Map<Long, Long> starts = new HashMap<>();
+        Map<Long, List<String>> given = new HashMap<>();
         try {
             for (int i = 0; i < history.size(); i++) {
                 String[] w = history.get(i).split(" ");
                 switch (w[0]) {
-                    case "config" -> b = new Bench(Long.parseLong(w[1]), Long.parseLong(w[2]), Long.MAX_VALUE);
+                    case "config" -> {
+                        b = new Bench(Long.parseLong(w[1]), Long.parseLong(w[2]), Long.MAX_VALUE);
+                        Bench bench = b;
+                        feeds = new FeedLog(b.store, b.sequencer::appliedWatermark, bench.clock::value,
+                                FeedSettings.DEFAULT, Timestamp.ZERO);
+                        b.sequencer.applied(feeds::applied);
+                        b.sequencer.wakeups(() -> { }, feeds::published);
+                    }
                     case "tick" -> b.clock.advance(Long.parseLong(w[1]));
                     case "readkey" -> out.add(read(b, Long.parseLong(w[1]), Long.parseLong(w[1]), Long.parseLong(w[2]),
                             new CommitRequest.KeyRead(Bench.OBJECT, Bench.key(Long.parseLong(w[1])))));
@@ -183,6 +210,22 @@ final class DifferentialTest {
                         b.sequencer.publish();
                         log.addAll(inFlight);
                         inFlight.clear();
+                    }
+                    case "subscribe" -> {
+                        long f = Long.parseLong(w[1]);
+                        long t = Long.parseLong(w[2]);
+                        taps.put(f, feeds.open(NatClock.ts(t)));
+                        starts.put(f, t);
+                        given.put(f, new ArrayList<>());
+                    }
+                    case "feed" -> {
+                        long f = Long.parseLong(w[1]);
+                        Timestamp wm = b.sequencer.appliedWatermark();
+                        for (CommitRecord c : taps.get(f).take(wm, Integer.MAX_VALUE)) {
+                            given.get(f).add(c.txnId() + "@" + c.commitTs().wallMicros());
+                        }
+                        out.add("fed " + f + " " + String.join(",", given.get(f)) + " wm="
+                                + Math.max(starts.get(f), wm.wallMicros()));
                     }
                     case "end" -> out.add("end clock=" + b.clock.value() + " log=" + String.join(",", log));
                     default -> throw new IllegalArgumentException(history.get(i));
@@ -241,7 +284,8 @@ final class DifferentialTest {
             List<List<String>> out = new ArrayList<>();
             List<String> current = new ArrayList<>();
             for (String line : stdout.get().split("\r?\n")) {
-                if (line.startsWith("decided") || line.startsWith("served") || line.equals("waiting")) {
+                if (line.startsWith("decided") || line.startsWith("served") || line.startsWith("fed ")
+                        || line.equals("waiting")) {
                     current.add(line);
                 } else if (line.startsWith("end clock=")) {
                     current.add(line);

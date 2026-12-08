@@ -1,4 +1,5 @@
 import KnowledgeProofs.Model
+import KnowledgeProofs.Feed
 
 /-!
 # The model as an oracle for the Java sequencer
@@ -20,12 +21,17 @@ Input, one action per line (slice 1 plan §8.1a):
     commit id idem snapshot stamp trusted priority t...     trusted and priority are 0 or 1; each t is
                             a key written (`k`), a key guarded (`gk`) or a range guarded (`glo-hi`), slice 2 §7.4
     publish                 the log force completes
+    subscribe f T           changefeed f starts, from T (slice 5): it replays the log as it is now, then takes
+                            what each later force appends
+    feed f                  what changefeed f has given so far, and its watermark
     end                     end of the history
 
 Output, one line per action that has one:
 
     decided id=o ...        each commit's outcome in the order decided: c<ts> committed, x conflict, e expired
     served k:ts ...         the newest version per key the read saw, by key; or `waiting` if it was not served
+    fed f id@ts,... wm=<W>  the feed's entries, the replay then the live part (`feed_seam`), and the highest
+                            timestamp a read could be served at now (`canRead`), or T if none is higher
     end clock=<n> log=id@ts,...
 -/
 
@@ -58,36 +64,55 @@ def parseCommit (l : String) : Option Commit :=
     some ⟨id.toNat!, idem.toNat!, snap.toNat!, stamp.toNat!, tr == "1", pr == "1", [], keys, guards⟩
   | _ => none
 
-/-- Runs the lines, from a node in state `s` under `cfg`, appending output lines to `out`. -/
-partial def run (cfg : Config) (s : State) (out : Array String) : List String → Array String
+/-- The highest timestamp a read could be served at in `s`, by the model's own `canRead`; 0 if none. -/
+def watermark (cfg : Config) (s : State) : ℕ :=
+  ((List.range (s.clock + 1)).reverse.find? (canRead cfg s ·)).getD 0
+
+/-- A changefeed: its number, its start `T`, and how long the log was when it started. -/
+structure Tap where
+  id : ℕ
+  T : ℕ
+  len : ℕ
+
+/-- Runs the lines, from a node in state `s` under `cfg` with feeds `fs`, appending output lines to `out`. -/
+partial def run (cfg : Config) (s : State) (fs : List Tap) (out : Array String) : List String → Array String
   | [] => out
   | l :: rest =>
     match words l with
-    | ["config", x, w] => run { X := x.toNat!, W := w.toNat! } State.init out rest
-    | ["tick", d] => run cfg (exec cfg (.tick d.toNat!) s) out rest
-    | ["readkey", k, t] => read cfg s out rest (.key k.toNat!) t.toNat!
-    | ["readrange", lo, hi, t] => read cfg s out rest (.range lo.toNat! hi.toNat!) t.toNat!
+    | ["config", x, w] => run { X := x.toNat!, W := w.toNat! } State.init [] out rest
+    | ["tick", d] => run cfg (exec cfg (.tick d.toNat!) s) fs out rest
+    | ["readkey", k, t] => read cfg s fs out rest (.key k.toNat!) t.toNat!
+    | ["readrange", lo, hi, t] => read cfg s fs out rest (.range lo.toNat! hi.toNat!) t.toNat!
     | ["prepare", n] =>
       let b := (rest.take n.toNat!).filterMap parseCommit
       let (s', outcomes) := prepare cfg s b
       let line := " ".intercalate (outcomes.map fun (c, o) => s!"{c.id}={showOutcome o}")
-      run cfg s' (out.push s!"decided {line}") (rest.drop n.toNat!)
-    | ["publish"] => run cfg (publish s) out rest
+      run cfg s' fs (out.push s!"decided {line}") (rest.drop n.toNat!)
+    | ["publish"] => run cfg (publish s) fs out rest
+    | ["subscribe", f, t] => run cfg s (⟨f.toNat!, t.toNat!, s.log.length⟩ :: fs) out rest
+    | ["feed", f] =>
+      match fs.find? (·.id == f.toNat!) with
+      | some sub =>
+        -- The replay of the log as it was at the start, then what it has gained since: `feed_seam`.
+        let given := feed (s.log.take sub.len) sub.T ++ feed (s.log.drop sub.len) sub.T
+        let line := ",".intercalate (given.map fun e => s!"{e.id}@{e.ts}")
+        run cfg s fs (out.push s!"fed {sub.id} {line} wm={max sub.T (watermark cfg s)}") rest
+      | none => run cfg s fs out rest
     | ["end"] =>
       let log := ",".intercalate (s.log.map fun e => s!"{e.id}@{e.ts}")
-      run cfg s (out.push s!"end clock={s.clock} log={log}") rest
-    | _ => run cfg s out rest
+      run cfg s fs (out.push s!"end clock={s.clock} log={log}") rest
+    | _ => run cfg s fs out rest
 where
-  read (cfg : Config) (s : State) (out : Array String) (rest : List String) (r : ReadItem) (t : ℕ) :
-      Array String :=
+  read (cfg : Config) (s : State) (fs : List Tap) (out : Array String) (rest : List String) (r : ReadItem)
+      (t : ℕ) : Array String :=
     if canRead cfg s t then
       let seen := " ".intercalate ((newest (visible s.log r t)).map fun (k, ts) => s!"{k}:{ts}")
-      run cfg (serve cfg s r t) (out.push (if seen.isEmpty then "served" else s!"served {seen}")) rest
+      run cfg (serve cfg s r t) fs (out.push (if seen.isEmpty then "served" else s!"served {seen}")) rest
     else
-      run cfg s (out.push "waiting") rest
+      run cfg s fs (out.push "waiting") rest
 
 def main : IO Unit := do
   let input ← (← IO.getStdin).readToEnd
   let lines := input.splitOn "\n"
-  for l in run { X := 10, W := 600 } State.init #[] lines do
+  for l in run { X := 10, W := 600 } State.init [] #[] lines do
     IO.println l

@@ -1,9 +1,11 @@
 package dev.vexelray.knowledge.txn;
 
+import dev.vexelray.knowledge.api.Changefeed;
 import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.FeedOptions;
 import dev.vexelray.knowledge.api.Definitions;
 import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.GraphDef;
@@ -65,6 +67,8 @@ public final class Shard implements AutoCloseable {
     final Registry registry = new Registry();
     final IndexBuilder builder = new IndexBuilder(this);
     final VectorIndexes vectors;
+    /** Where changefeeds come from: the log kept for the feed window, and each published batch (slice 5 plan C-8). */
+    final FeedLog feeds;
     final Wakeup wakeup;
     private final Map<TableDef, List<NamedCheck>> compiledChecks = new ConcurrentHashMap<>();
     private final AtomicLong txnIds;
@@ -85,6 +89,8 @@ public final class Shard implements AutoCloseable {
         this.txnIds = new AtomicLong(hlc.current().wallMicros() << 4);
         this.recoveredTo = sequencer.appliedWatermark();
         this.vectors = new VectorIndexes(this, catalog.at(store, Timestamp.MAX));
+        this.feeds = new FeedLog(store, sequencer::appliedWatermark, settings.clock()::nowMicros, settings.feeds(),
+                recoveredTo);
         sequencer.applied(this::applied);
         sequencer.wakeups(() -> wakeup.wake(Step.SEQUENCER), this::published);
         store.wakeups(() -> wakeup.wake(Step.FLUSHER), () -> wakeup.wake(Step.COMPACTOR));
@@ -159,6 +165,7 @@ public final class Shard implements AutoCloseable {
     /** A published batch, applied: onto the vector step's pending lists; a catalog write may register a build. */
     private void applied(List<CommitRecord> records, List<dev.vexelray.knowledge.storage.log.LogPosition> positions) {
         vectors.applied(records, positions);
+        feeds.applied(records, positions);
         for (CommitRecord r : records) {
             for (CommitRecord.Write w : r.writes()) {
                 if (w.objectId() == SystemObjects.TABLE) {
@@ -171,6 +178,7 @@ public final class Shard implements AutoCloseable {
 
     /** After a publish, once reads at it are let through: wakes the steps that wait for that. */
     private void published() {
+        feeds.published();
         if (builder.awaitingRead) {
             wakeup.wake(Step.BUILDER);
         }
@@ -195,6 +203,22 @@ public final class Shard implements AutoCloseable {
     /** The HNSW indexes (slice 4 plan §7.5). */
     public VectorIndexes vectors() {
         return vectors;
+    }
+
+    /** Where changefeeds come from (slice 5 plan C-8): the log kept for the feed window, and each published batch. */
+    public FeedLog feeds() {
+        return feeds;
+    }
+
+    /**
+     * A changefeed of the changes committed after {@code options}' start to its tables (slice 5 plan C-8, C-9). The
+     * caller's thread reads it; a consumer that waits on nothing else is told by {@link FeedLog#onReady} when it may
+     * have more.
+     *
+     * @throws EngineException if a table does not exist, or the start is further back than the feed window
+     */
+    public Changefeed feed(FeedOptions options) {
+        return new ShardFeed(this, options);
     }
 
     /** The GC horizon: min(oldest open snapshot, now − R). Nothing at or above it is collected. */
@@ -232,6 +256,26 @@ public final class Shard implements AutoCloseable {
             snapshot = hlc.now();
         }
         return new Transaction(this, options, snapshot);
+    }
+
+    /**
+     * Begins a transaction at {@code snapshot}, a timestamp this shard has applied, such as a changefeed's watermark:
+     * what a micro-commit validated at its sender's view is (slice 5 plan C-10). Unlike a trusted snapshot it needs no
+     * trust, since it reads nothing not yet applied, and so moves no clock.
+     *
+     * @throws EngineException if {@code snapshot} is above the applied watermark, or further back than the deadline X
+     */
+    public Txn beginApplied(Timestamp snapshot) {
+        Timestamp applied = sequencer.appliedWatermark();
+        if (snapshot.isAfter(applied)) {
+            throw new EngineException("a snapshot of " + snapshot + " is above what the shard has applied, " + applied);
+        }
+        Timestamp earliest = hlc.now().plusMicros(-settings.sequencer().deadlineMicros());
+        if (snapshot.isBefore(earliest)) {
+            throw new EngineException("a snapshot of " + snapshot + " is further back than the deadline allows, "
+                    + earliest);
+        }
+        return new Transaction(this, TxnOptions.snapshot(), snapshot);
     }
 
     /**

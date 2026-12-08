@@ -1,6 +1,8 @@
 package dev.vexelray.knowledge.client;
 
+import dev.vexelray.knowledge.api.Changefeed;
 import dev.vexelray.knowledge.api.CommitStream;
+import dev.vexelray.knowledge.api.FeedOptions;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.Definitions;
 import dev.vexelray.knowledge.api.EmbeddingDef;
@@ -70,6 +72,7 @@ public final class ClientEngine implements Engine {
     private final AtomicReference<Timestamp> floor = new AtomicReference<>();
     private final AtomicLong txns = new AtomicLong();
     private final AtomicLong cursors = new AtomicLong();
+    private final AtomicLong feeds = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final long keyPrefix = new java.security.SecureRandom().nextLong();
     private final AtomicLong keys = new AtomicLong();
@@ -128,9 +131,18 @@ public final class ClientEngine implements Engine {
     Outcome saw(Outcome o) {
         Outcome c = o instanceof Outcome.Duplicate d ? d.original() : o;
         if (c instanceof Outcome.Committed k && k.commitTs() != null) {
-            floor.accumulateAndGet(k.commitTs(), (a, b) -> a == null || b.compareTo(a) > 0 ? b : a);
+            sawAt(k.commitTs());
         }
         return o;
+    }
+
+    /** Raises the floor to {@code ts}: a commit or watermark a feed gave (C-7). */
+    void sawAt(Timestamp ts) {
+        floor.accumulateAndGet(ts, (a, b) -> a == null || b.compareTo(a) > 0 ? b : a);
+    }
+
+    long nextFeed() {
+        return feeds.incrementAndGet();
     }
 
     long nextCursor() {
@@ -260,6 +272,14 @@ public final class ClientEngine implements Engine {
             throw new EngineException("the engine is closed");
         }
         return new ClientCommitStream(this);
+    }
+
+    @Override
+    public Changefeed feed(FeedOptions options) {
+        if (closed.get()) {
+            throw new EngineException("the engine is closed");
+        }
+        return new ClientChangefeed(this, options);
     }
 
     /** Stops the client runtime; what was open on the server is abandoned with the link. */

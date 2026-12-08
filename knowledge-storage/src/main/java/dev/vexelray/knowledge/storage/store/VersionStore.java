@@ -186,9 +186,9 @@ public final class VersionStore implements Closeable {
             io.syncDirectory();
             LogPosition covered = manifest.covered();
             LogRecovery.Recovered rec = LogRecovery.recover(io, config.log(), manifest.logFrom());
-            for (long n : rec.obsolete()) {
-                io.delete(LogFormat.segmentName(n));
-            }
+            // The segments below are not read, but not deleted here either: a changefeed may keep them for its window
+            // (slice 5 plan §6.5), and its pin is not set until the store is open. The next deletion takes what no pin
+            // keeps.
             LogWriter log = LogWriter.open(io, config.log(), rec);
             VersionStore store = new VersionStore(io, config, log, rec, manifest, segments, highest + 1);
             store.nextIndexFile = highestIndex + 1;
@@ -697,34 +697,78 @@ public final class VersionStore implements Closeable {
         return segments.stream().map(s -> s.file.number()).toList();
     }
 
-    /** The first log segment still needed: by a flush, an index file, or the owner of the log pin. */
+    /** The first log segment still needed: by a flush, an index file, or the owner of a log pin. */
     private long logFrom() {
         long from;
         synchronized (this) {
             from = manifest.logFrom();
         }
-        java.util.function.LongSupplier pin = logPin;
-        return pin == null ? from : Math.min(from, pin.getAsLong());
+        for (java.util.function.LongSupplier pin : logPins) {
+            from = Math.min(from, pin.getAsLong());
+        }
+        return from;
     }
 
-    private volatile java.util.function.LongSupplier logPin;
+    private final List<java.util.function.LongSupplier> logPins = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     /**
-     * Keeps the log from the segment {@code pin} answers on, as well as what the manifest needs: for an owner that may
-     * yet name a position there in an index file. Its answer must never fall: a segment deleted is gone.
+     * Keeps the log from the segment {@code pin} answers on, as well as what the manifest needs and what every other
+     * pin keeps: for an owner that may yet name a position there in an index file, or a changefeed's window. Its
+     * answer must never fall: a segment deleted is gone.
      */
     public void logPin(java.util.function.LongSupplier pin) {
-        this.logPin = pin;
+        logPins.add(pin);
     }
 
-    /** Deletes the log segments below {@code from}: those no flush and no index file needs any more. */
+    /**
+     * Deletes the log segments below {@code from}: those no flush, index file or pin needs any more. Oldest first, so a
+     * crash part way leaves the segments kept a run without a gap.
+     */
     private void deleteLogBefore(long from) throws IOException {
+        List<Long> below = new ArrayList<>();
         for (String name : io.list()) {
             long s = LogFormat.segmentNumber(name);
             if (s > 0 && s < from) {
-                io.delete(name);
+                below.add(s);
             }
         }
+        below.sort(null);
+        for (long s : below) {
+            io.delete(LogFormat.segmentName(s));
+        }
+    }
+
+    // ---- the log kept for changefeeds (slice 5 plan §6.5) ----
+
+    /**
+     * The log segments on disk that a reader may read, oldest first: the run without a gap that ends at the one being
+     * written. A segment below the first may be deleted at any moment by a flush, unless a pin keeps it.
+     */
+    public List<Long> logSegments() throws IOException {
+        java.util.TreeSet<Long> present = new java.util.TreeSet<>();
+        for (String name : io.list()) {
+            long s = LogFormat.segmentNumber(name);
+            if (s > 0) {
+                present.add(s);
+            }
+        }
+        long last = log.segment();
+        List<Long> run = new ArrayList<>();
+        for (long s = last; present.contains(s); s--) {
+            run.add(s);
+        }
+        java.util.Collections.reverse(run);
+        return run;
+    }
+
+    /**
+     * The records of log segment {@code segment}, read from disk. The one being written is read up to the last record
+     * whole on disk: everything forced is.
+     *
+     * @throws FileNotFoundException if it has been deleted
+     */
+    public List<LogRecord> readLog(long segment) throws IOException {
+        return LogRecovery.read(io, config.log(), segment, segment >= log.segment());
     }
 
     // ---- index files (slice 4 plan §7.5) ----

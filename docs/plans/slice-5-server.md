@@ -1,7 +1,7 @@
 # Slice 5: the server and its client
 
 Status: **in progress**: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
-W0 to W4 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+W0 to W5 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
 an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -159,6 +159,7 @@ that covers all four. **Ruled A and built in the runtime the same day**; what ea
 | **G6** | **The processor's peer check in a library** (found in W2). A daemon taking a `Peer`, compiled with no entry, is refused for want of an accept end. | A fault in Q23's own commit. `knowledge-shard-runtime` is compiled without the processor until the runtime is fixed, after its refactor. |
 | **G7** | **A lane for a session's long reads** (found in W3). A `@Job` takes only messages, deeply immutable, and only a daemon may answer a `Peer`, so a query cannot be handed to a lane with the open transaction it reads in. | Queries and scans run on the `Sessions` daemon's thread, and a long one holds up the other sessions. Raised with the runtime after its refactor, with G5 and G6. |
 | **G8** | **The address an accept end bound** (found in W3). Given `tcp:<host>:0`, the end listens at a port the system picks and logs it, but the runtime's parts cannot read it. | Tests choose a free port first. A server meant to be found is given its port. Raised with G7. |
+| **G9** | **An overflow a daemon can hear** (found in W5). A record a peer's link cannot take is refused and reported as an `Overflow`, which is not an intrabuf record, so a daemon cannot subscribe to it. | Feeds number their records, and the client finds a refused one by the gap. Raised with G7. |
 
 ---
 
@@ -567,6 +568,7 @@ As built in W4 (2026-12-07), which is done:
   - **Not as C-10 drafted:** a micro-commit carries no snapshot of its own yet. It commits at the server's snapshot
     when it arrives, so a stream of blind writes conflicts only with what commits in between. A snapshot from the
     client's working copy is the feed's watermark, which W5 builds; W5 decides how the server checks it.
+    *Built in W5:* `CommitStream.send(snapshot, ...)`, checked as W5 says.
 - **A lost link resends a micro-commit whole** (§1 item 4, C-6). A `Stream` holds its whole write set, so unlike an
   interactive commit (W3's settle) it is sent again, under the same key, once the link is back. The server applies
   it once, whichever copy the sequencer decides first.
@@ -626,6 +628,66 @@ As built in W4 (2026-12-07), which is done:
   - It runs at about half an in-process stream. The difference is the one `Sessions` thread, which decodes, checks
     and applies every micro-commit.
   - C-16: measured, not yet bounded. The bounds are the author's.
+
+As built in W5 (2026-12-08), which is done:
+
+- **The log kept for the window** (§6.5, C-8). `VersionStore` no longer deletes a flushed segment at open, takes any
+  number of log pins (it keeps from the lowest), and deletes oldest first. `logSegments()` and `readLog(segment)` read
+  what is kept, the open segment leniently.
+  - **Not as §6.5 drafted:** the manifest records no first kept segment. Nothing is deleted at open, and the pin
+    decides from then on, so there is nothing to record.
+  - `knowledge.feed.window = 0` keeps only what is not yet flushed: a feed reaches back that far, no further, and one
+    from before it is refused (`feed too old`).
+- **`FeedLog`** (`knowledge-txn`), each shard's source of feeds.
+  - The sequencer tells it each published batch, under its lock, as it tells the vector step.
+  - A tap opened from *T* replays the log up to the last record told, a segment at a time, then takes what is told
+    after: the seam of `feed_seam`.
+  - **The window's pin:** the first segment holding a commit younger than the window, and no later than any tap still
+    replaying. It never falls. The floor is the newest commit of the segments it has passed; at open, just below the
+    first kept segment's first commit. A tap from below the floor is refused.
+  - A tap holds at most `knowledge.feed.buffer` changes (10,000). Past it the tap is lost, never waited for, and its
+    reader opens it again from where it reached.
+- **The in-process feed** (`ShardFeed`, `Engine.feed(FeedOptions)`). It gives a commit only once the applied watermark
+  reaches it, decodes rows by the schema at the commit (cached until a catalog write), and gives a `Watermark` as the
+  applied watermark rises past what it has given. With a snapshot it first gives the rows at its start as `Rows`
+  pages, then `Watermark(start)`.
+- **The server's feeds** (`Feeds`, §6.2, C-9). A daemon of its own hears `Subscribe` and `Unsubscribe`, answers
+  `Began` with the feed's start, and sends `Changes`, `Watermark` and `FeedLost`, each numbered in its feed. The shard
+  wakes it as a batch is published; it sends at most 256 records of a feed a round, then wakes itself again.
+  - **Not as drafted, its own daemon.** `Sessions` runs back to back, and the processor refuses a back-to-back daemon
+    that wakes itself. `Feeds` has a frame of 1 ms, which is what a commit can wait.
+  - **A slow client** (C-9). A record the client's link cannot take is refused by the runtime and reported as an
+    `Overflow`, which a daemon cannot hear (G9). So the numbers tell: the client sees a gap and subscribes again from
+    where it reached. For a gap at the end to be seen, every `knowledge.feed.every` (100 ms) each feed sends its
+    watermark again, even if it has not risen.
+  - The snapshot's rows go as `Changes` at the start, ended by `Watermark(start)`.
+- **The client's feed** (`ClientChangefeed`). It queues what its link hears, at most 10,000 events. It subscribes
+  again, as a new feed number, from where what it queued reached, on a gap in the numbers, `FeedLost`, a dropped link
+  or a full queue, once its caller has read what is queued. A feed still in its snapshot subscribes again with it and
+  skips the rows it has. Each commit and watermark raises the session's floor (C-7).
+- **A micro-commit's snapshot** (C-10, the decision W4 left). `CommitStream.send(snapshot, writes, options)` carries
+  one, normally the feed's position. The server takes it as given if it is at or below the applied watermark and no
+  further back than the deadline X (`Shard.beginApplied`); otherwise it is refused. It needs no trust: a snapshot that
+  old is refused anyway, and one at or below the watermark is a snapshot any transaction could read at.
+- **Tests:**
+  - `FeedTest` (`knowledge-testkit`), seven cases, in process and on the daemon host, over in-VM and over TCP:
+    - the checker: 4 writers, 8 feeds from different starts, some read slowly. Each gives every commit above its
+      start, once, in order, with what each wrote, and no watermark falls or passes a commit given after it;
+    - a restart inside the window, the feed reopened from its position;
+    - beyond the window (window 0): `feed too old`;
+    - an unknown table refused;
+    - `withSnapshot`: the rows at the start, then the changes;
+    - a slow consumer with a buffer of 20, taken up again with no gap;
+    - a micro-commit at the feed's position commits; another at the same position over the same row conflicts; one
+      above what the shard has applied is refused.
+  - `LostStreamTest` reads a feed through its ten cuts: every micro-commit (6,200 to 7,300 a run) given once, in
+    order, with its three rows, the feed subscribing again at least once a cut.
+  - `SlowFeedTest` (`knowledge-server`): 30,000 micro-commits nobody reads, then read. Every one given once, in order,
+    after one resubscribe.
+  - **`DifferentialTest`** (§1 item 7) gains `subscribe` and `feed`. `Differential.lean` gives the model's feed as
+    `feed_seam` composes it, the log at the subscribe then what it gained, and the watermark as the highest timestamp
+    `canRead` allows. The Java opens taps on a `FeedLog` fed by the sequencer. 2,000 histories, the same line for line,
+    feeds read between a batch's decision and its force included.
 
 ---
 

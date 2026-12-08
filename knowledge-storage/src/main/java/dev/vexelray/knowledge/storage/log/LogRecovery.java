@@ -114,6 +114,20 @@ public final class LogRecovery {
         return new Recovered(List.copyOf(records), segments.getFirst(), tail, List.copyOf(obsolete));
     }
 
+    /**
+     * Reads one segment's records again, for a reader of the log kept for changefeeds (slice 5 plan §6.5). A sealed
+     * segment must be whole. The segment being written ({@code open}) is read up to the first record not yet whole on
+     * disk: a record appended after the caller's last force may be half there, and is left out with what follows.
+     *
+     * @throws java.io.FileNotFoundException if the segment has been deleted
+     * @throws LogCorruptedException if a sealed segment is damaged
+     */
+    public static List<LogRecord> read(FileIO io, LogConfig config, long segment, boolean open) throws IOException {
+        List<LogRecord> records = new ArrayList<>();
+        readSegment(io.readAll(LogFormat.segmentName(segment)), segment, open, config, records);
+        return records;
+    }
+
     private static Tail readSegment(byte[] bytes, long segment, boolean last, LogConfig config,
                                     List<LogRecord> into) throws LogCorruptedException {
         Frames.Read header = Frames.read(bytes, 0, bytes.length, config.maxRecordBytes());

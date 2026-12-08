@@ -14,7 +14,9 @@ import dev.vexelray.knowledge.wire.Described;
 import dev.vexelray.knowledge.wire.Done;
 import dev.vexelray.knowledge.wire.Embed;
 import dev.vexelray.knowledge.wire.Ended;
+import dev.vexelray.knowledge.wire.Changes;
 import dev.vexelray.knowledge.wire.Explain;
+import dev.vexelray.knowledge.wire.FeedLost;
 import dev.vexelray.knowledge.wire.Get;
 import dev.vexelray.knowledge.wire.Got;
 import dev.vexelray.knowledge.wire.IdBlock;
@@ -38,7 +40,9 @@ import dev.vexelray.knowledge.wire.Specs;
 import dev.vexelray.knowledge.wire.Stream;
 import dev.vexelray.knowledge.wire.Streamed;
 import dev.vexelray.knowledge.wire.Unembed;
+import dev.vexelray.knowledge.wire.Unsubscribe;
 import dev.vexelray.knowledge.wire.Update;
+import dev.vexelray.knowledge.wire.Watermark;
 import dev.vexelray.knowledge.wire.Vector;
 import dev.vexelray.knowledge.wire.VectorFound;
 import dev.vexelray.runtime.api.Daemon;
@@ -121,6 +125,11 @@ public final class ClientLink {
     private final Sender<Ids> ids;
     private final Sender<Settle> settle;
     private final Sender<Stream> stream;
+    private final Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe;
+    private final Sender<Unsubscribe> unsubscribe;
+
+    /** The changefeeds listening, by the feed numbers this client gave them. */
+    final Map<Long, ClientChangefeed> feeds = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** A request made for no session in particular. */
     public static final long ANY = -1;
@@ -152,6 +161,7 @@ public final class ClientLink {
     private final AtomicLong settledNot = new AtomicLong();
     private final AtomicLong resends = new AtomicLong();
     private final AtomicLong resentDecided = new AtomicLong();
+    final AtomicLong resubscribed = new AtomicLong();
 
     private final Object lock = new Object();
     private final Map<Long, Waiting> waiting = new HashMap<>();     // guarded by lock
@@ -166,7 +176,8 @@ public final class ClientLink {
                       Sender<ScanUnder> scanUnder, Sender<Query> query, Sender<NextPage> nextPage,
                       Sender<CloseCursor> closeCursor, Sender<Explain> explain, Sender<Alter> alter,
                       Sender<Register> register, Sender<Describe> describe, Sender<Ids> ids,
-                      Sender<Settle> settle, Sender<Stream> stream) {
+                      Sender<Settle> settle, Sender<Stream> stream,
+                      Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe, Sender<Unsubscribe> unsubscribe) {
         this.begin = begin;
         this.snapshot = snapshot;
         this.commit = commit;
@@ -193,6 +204,8 @@ public final class ClientLink {
         this.ids = ids;
         this.settle = settle;
         this.stream = stream;
+        this.subscribe = subscribe;
+        this.unsubscribe = unsubscribe;
     }
 
     // ---- asking ----
@@ -270,6 +283,11 @@ public final class ClientLink {
         return resentDecided.get();
     }
 
+    /** How many times a changefeed has subscribed again, after a lost link, a gap, or falling behind (C-9). */
+    public long resubscribed() {
+        return resubscribed.get();
+    }
+
     /** What a request waiting when the link dropped fails with: whether what it asked for may yet have been done. */
     private static String onLoss(long session, Record request) {
         return switch (request) {
@@ -288,6 +306,8 @@ public final class ClientLink {
         switch (request) {
             case Settle r -> settle.send(r);
             case Stream r -> stream.send(r);
+            case dev.vexelray.knowledge.wire.Subscribe r -> subscribe.send(r);
+            case Unsubscribe r -> unsubscribe.send(r);
             case Begin r -> begin.send(r);
             case Snapshot r -> snapshot.send(r);
             case Commit r -> commit.send(r);
@@ -453,6 +473,32 @@ public final class ClientLink {
         w.reply().complete(reply);
     }
 
+    // ---- changefeeds: each record to the feed it names, if one listens ----
+
+    @Subscribe(capacity = MAILBOX)
+    public void changes(Changes r) {
+        ClientChangefeed f = feeds.get(r.feed());
+        if (f != null) {
+            f.changes(r);
+        }
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void watermark(Watermark r) {
+        ClientChangefeed f = feeds.get(r.feed());
+        if (f != null) {
+            f.watermark(r);
+        }
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void feedLost(FeedLost r) {
+        ClientChangefeed f = feeds.get(r.feed());
+        if (f != null) {
+            f.lost(r);
+        }
+    }
+
     @Subscribe(capacity = MAILBOX)
     public void refused(Refused r) {
         Waiting w = taken(r.id());
@@ -484,6 +530,7 @@ public final class ClientLink {
                 }
                 EngineException x = new EngineException("link lost: " + why);
                 all.forEach(w -> w.reply().completeExceptionally(x));
+                new ArrayList<>(feeds.values()).forEach(f -> f.ended(why));
             }
             default -> {
             }
@@ -534,6 +581,7 @@ public final class ClientLink {
             waiting.clear();
             waiting.putAll(retried);
         }
+        new ArrayList<>(feeds.values()).forEach(ClientChangefeed::dropped);     // the session's feeds went with it
         failed.forEach(w -> w.reply().completeExceptionally(new EngineException(w.onLoss())));
         this.settles.addAndGet(settling);
         this.resends.addAndGet(streams);

@@ -83,6 +83,7 @@
                                 <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EngineTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EntityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/FeedTest</include>
                                 <include>dev/vexelray/knowledge/testkit/GraphFuzzTest</include>
                                 <include>dev/vexelray/knowledge/testkit/GraphTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
@@ -126,6 +127,7 @@
                                 <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EngineTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EntityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/FeedTest</include>
                                 <include>dev/vexelray/knowledge/testkit/GraphFuzzTest</include>
                                 <include>dev/vexelray/knowledge/testkit/GraphTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
@@ -163,6 +165,7 @@
                             </dependenciesToScan>
                             <includes>
                                 <include>dev/vexelray/knowledge/testkit/EngineTest</include>
+                                <include>dev/vexelray/knowledge/testkit/FeedTest</include>
                                 <include>dev/vexelray/knowledge/testkit/QueryTest</include>
                             </includes>
                         </configuration>

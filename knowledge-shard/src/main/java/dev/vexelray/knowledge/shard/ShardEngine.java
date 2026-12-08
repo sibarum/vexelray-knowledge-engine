@@ -109,6 +109,11 @@ public final class ShardEngine implements Engine {
     }
 
     @Override
+    public dev.vexelray.knowledge.api.Changefeed feed(dev.vexelray.knowledge.api.FeedOptions options) {
+        return shard.feed(options);
+    }
+
+    @Override
     public Optional<TableDef> table(String name) {
         return shard.table(name);
     }

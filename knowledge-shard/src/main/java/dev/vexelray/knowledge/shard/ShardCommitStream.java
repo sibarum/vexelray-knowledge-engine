@@ -5,6 +5,7 @@ import dev.vexelray.knowledge.api.CommitStream;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.Write;
@@ -16,7 +17,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Micro-commits in process (architecture.md §7.2): each is a transaction at the engine's snapshot now, its writes
+ * Micro-commits in process (architecture.md §7.2): each is a transaction at the engine's snapshot now, or at the
+ * applied timestamp its sender gives ({@link dev.vexelray.knowledge.txn.Shard#beginApplied}), its writes
  * applied as {@link Txn#update} and {@link Txn#delete} apply them, committed without waiting. At most
  * {@link CommitStream#INFLIGHT} are open at once; a send waits for one to end.
  */
@@ -58,7 +60,7 @@ final class ShardCommitStream implements CommitStream {
     }
 
     @Override
-    public CompletableFuture<Outcome> send(List<Write> writes, CommitOptions options) {
+    public CompletableFuture<Outcome> send(Timestamp snapshot, List<Write> writes, CommitOptions options) {
         if (closed.get()) {
             throw new EngineException("the stream is closed");
         }
@@ -75,7 +77,7 @@ final class ShardCommitStream implements CommitStream {
         CompletableFuture<Outcome> out;
         Txn t = null;
         try {
-            t = engine.begin(TxnOptions.snapshot());
+            t = snapshot == null ? engine.begin(TxnOptions.snapshot()) : engine.shard().beginApplied(snapshot);
             apply(t, writes);
             out = t.commitAsync(options == null ? CommitOptions.none() : options);
         } catch (RuntimeException e) {

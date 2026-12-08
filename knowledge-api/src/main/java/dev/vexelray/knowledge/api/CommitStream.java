@@ -41,12 +41,27 @@ public interface CommitStream extends AutoCloseable {
      * @throws EngineException if the stream is closed, the writes are empty, a stamp is given, or no commit in flight
      *                         ends before the engine's deadline
      */
-    CompletableFuture<Outcome> send(List<Write> writes, CommitOptions options);
+    default CompletableFuture<Outcome> send(List<Write> writes, CommitOptions options) {
+        return send(null, writes, options);
+    }
 
     /** Sends a micro-commit with no key of the caller's: {@link #send(List, CommitOptions)}. */
     default CompletableFuture<Outcome> send(List<Write> writes) {
         return send(writes, CommitOptions.none());
     }
+
+    /**
+     * Sends a micro-commit validated at {@code snapshot} (C-10): it conflicts, as a transaction begun there would, with
+     * any commit after {@code snapshot} that wrote a row it writes. So a consumer of a changefeed that writes back at
+     * the feed's last watermark, the state it holds, is refused if a row changed since it saw it. Otherwise as
+     * {@link #send(List, CommitOptions)}.
+     *
+     * @param snapshot a timestamp the engine has applied, such as a changefeed's watermark, no further back than the
+     *                 engine's deadline X; null for the engine's snapshot when the commit arrives
+     * @throws EngineException as {@link #send(List, CommitOptions)} throws; the future fails if the snapshot is above
+     *                         what the engine has applied, or too old
+     */
+    CompletableFuture<Outcome> send(Timestamp snapshot, List<Write> writes, CommitOptions options);
 
     /**
      * A new ID for a row of {@code table}, allocated now, as {@link Txn#insert} allocates one. Over a link it is taken

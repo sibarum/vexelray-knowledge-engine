@@ -85,8 +85,11 @@ import java.util.function.Supplier;
  * the same way.
  *
  * <p><b>Micro-commits</b> (C-10, C-12): a {@link Stream} is a whole write set, applied to a transaction at the
- * engine's snapshot now and committed by its key without holding the thread. A session has at most
+ * engine's snapshot now, or at its own, and committed by its key without holding the thread. A session has at most
  * {@link SessionLimits#streamInflight} without an outcome; one past it is refused, not waited for.
+ *
+ * <p>A micro-commit may carry a snapshot, a timestamp the shard has applied such as a changefeed's watermark, and is
+ * then validated there ({@link Shard#beginApplied}). Changefeeds are not this daemon's but {@link Feeds}'.
  *
  * <p>Not yet as §6.2 drafts: queries and scans run on this thread, not on a query lane of their own, so a long one holds
  * up the other sessions (slice 5 plan G7: a lane cannot be handed the session's open transaction).
@@ -288,9 +291,10 @@ public final class Sessions {
     }
 
     /**
-     * A micro-commit (C-10): its writes applied to a transaction at the engine's snapshot now, each a write of its whole
-     * row or a delete, and committed by its key, its outcome sent when it ends. One past the session's limit in flight
-     * is refused (C-12). The key is the client's, so a resend after a lost link is answered with the first outcome.
+     * A micro-commit (C-10): its writes applied to a transaction at the engine's snapshot now, or at the snapshot it
+     * carries if the shard has applied it ({@link Shard#beginApplied}), each a write of its whole row or a delete, and
+     * committed by its key, its outcome sent when it ends. One past the session's limit in flight is refused (C-12).
+     * The key is the client's, so a resend after a lost link is answered with the first outcome.
      */
     @Subscribe(capacity = MAILBOX)
     public void stream(Stream s, Peer from) {
@@ -300,10 +304,6 @@ public final class Sessions {
             if (s.key().length == 0) {
                 throw new EngineException("a micro-commit without an idempotency key");
             }
-            if (s.snapshot() != null) {
-                throw new EngineException("a micro-commit at a snapshot of its own is not taken yet: it commits at the"
-                        + " server's snapshot");
-            }
             if (s.writes().isEmpty()) {
                 throw new EngineException("a micro-commit of no writes");
             }
@@ -311,7 +311,8 @@ public final class Sessions {
                 throw new EngineException("more than " + limits.streamInflight()
                         + " micro-commits in flight in this session (knowledge.stream.inflight)");
             }
-            t = engine.begin(TxnOptions.snapshot());
+            Timestamp at = Specs.timestamp(s.snapshot());
+            t = at == null ? engine.begin(TxnOptions.snapshot()) : shard.beginApplied(at);
             for (WriteSpec w : s.writes()) {
                 if (w.row() == null) {
                     t.delete(w.table(), Specs.id(w.rowId()));

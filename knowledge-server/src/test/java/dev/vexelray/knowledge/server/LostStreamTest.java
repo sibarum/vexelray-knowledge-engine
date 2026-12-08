@@ -1,12 +1,17 @@
 package dev.vexelray.knowledge.server;
 
+import dev.vexelray.knowledge.api.Change;
+import dev.vexelray.knowledge.api.Changefeed;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitStream;
 import dev.vexelray.knowledge.api.Ddl;
+import dev.vexelray.knowledge.api.FeedEvent;
+import dev.vexelray.knowledge.api.FeedOptions;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.RowCursor;
 import dev.vexelray.knowledge.api.TableDef;
+import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.Write;
@@ -18,12 +23,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -41,7 +48,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  *   <li>every micro-commit has an outcome: none is lost, and none is unknown;</li>
  *   <li>every number has all its rows or none: nothing is half-there, and nothing twice;</li>
  *   <li>every one committed has its rows, and every one refused has none;</li>
- *   <li>the server holds no transaction open.</li>
+ *   <li>the server holds no transaction open;</li>
+ *   <li>a changefeed of the table, read throughout, taken up again after each cut, gave every micro-commit that
+ *       committed, once, in commit order, with its rows (slice 5 plan §1 item 5, a feed dropped and resumed).</li>
  * </ul>
  */
 final class LostStreamTest {
@@ -79,6 +88,17 @@ final class LostStreamTest {
                 assertTrue(e.ddl(Ddl.createTable(ITEM)).committed());
                 AtomicInteger next = new AtomicInteger();
                 AtomicBoolean stop = new AtomicBoolean();
+                Map<Integer, Timestamp> stamps = new ConcurrentHashMap<>();
+                Changefeed feed = e.feed(FeedOptions.now().tables("item"));
+                List<FeedEvent.Commit> fed = new CopyOnWriteArrayList<>();
+                AtomicBoolean reading = new AtomicBoolean(true);
+                Thread reader = Thread.ofPlatform().name("feed-reader").start(() -> {
+                    while (reading.get()) {
+                        if (feed.poll(Duration.ofMillis(20)) instanceof FeedEvent.Commit c) {
+                            fed.add(c);
+                        }
+                    }
+                });
                 List<Thread> senders = new ArrayList<>();
                 for (int s = 0; s < SENDERS; s++) {
                     senders.add(Thread.ofPlatform().name("sender-" + s).start(() -> {
@@ -93,6 +113,9 @@ final class LostStreamTest {
                                     fates.put(n, Fate.FAILED);
                                     failed.put(n, String.valueOf(x));
                                 } else {
+                                    if (o instanceof Outcome.Committed c) {
+                                        stamps.put(n, c.commitTs());
+                                    }
                                     fates.put(n, o.committed() ? Fate.COMMITTED : Fate.REFUSED);
                                 }
                             });
@@ -150,6 +173,29 @@ final class LostStreamTest {
                         case FAILED -> fail("micro-commit " + f.getKey() + " failed: " + failed.get(f.getKey()));
                     }
                 }
+                // The feed: read until it has passed the last commit, then held against what committed.
+                Timestamp last = stamps.values().stream().max(Timestamp::compareTo).orElseThrow();
+                until = System.nanoTime() + 60_000_000_000L;
+                while (feed.position().compareTo(last) < 0 && System.nanoTime() < until) {
+                    Thread.sleep(5);
+                }
+                reading.set(false);
+                reader.join(10_000);
+                feed.close();
+                System.out.println("[lost streams] the feed gave " + fed.size() + " commits, subscribing again "
+                        + link.resubscribed() + " times");
+                Map<Timestamp, Integer> committed = new TreeMap<>();
+                stamps.forEach((n, ts) -> committed.put(ts, n));
+                List<Timestamp> given = fed.stream().map(FeedEvent.Commit::commitTs).toList();
+                assertEquals(List.copyOf(committed.keySet()), given, "the feed gave every commit once, in order");
+                for (FeedEvent.Commit c : fed) {
+                    int n = committed.get(c.commitTs());
+                    assertEquals(PARTS, c.changes().size(), "micro-commit " + n + "'s rows together");
+                    for (Change ch : c.changes()) {
+                        assertEquals(n, ch.row().get(1), "micro-commit " + n + "'s own rows");
+                    }
+                }
+                assertTrue(link.resubscribed() >= CUTS, "the feed was taken up again after each cut");
                 assertEquals(CUTS + 1, relay.accepted(), "a new session after each cut");
                 assertTrue(counts.getOrDefault(Fate.COMMITTED, 0) > 0, "some committed");
                 assertTrue(link.resends() > 0, "a cut caught a micro-commit on its way at least once");

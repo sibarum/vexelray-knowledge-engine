@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.client;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.CommitStream;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.TableDef;
@@ -37,7 +38,7 @@ final class ClientCommitStream implements CommitStream {
     }
 
     @Override
-    public CompletableFuture<Outcome> send(List<Write> writes, CommitOptions options) {
+    public CompletableFuture<Outcome> send(Timestamp snapshot, List<Write> writes, CommitOptions options) {
         if (closed.get()) {
             throw new EngineException("the stream is closed");
         }
@@ -68,7 +69,7 @@ final class ClientCommitStream implements CommitStream {
         open.incrementAndGet();
         CompletableFuture<Record> reply;
         try {
-            reply = engine.link.send(id -> new Stream(id, within, key, null, specs));
+            reply = engine.link.send(id -> new Stream(id, within, key, Specs.stamp(snapshot), specs));
         } catch (RuntimeException e) {
             ended();
             throw e;

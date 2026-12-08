@@ -65,6 +65,14 @@ public interface Engine extends AutoCloseable {
      */
     CommitStream stream();
 
+    /**
+     * A changefeed of the changes committed to {@code options}' tables after its start (architecture.md §7.2). Close it
+     * when done.
+     *
+     * @throws EngineException if a table does not exist, or the start is further back than the feed window
+     */
+    Changefeed feed(FeedOptions options);
+
     /** The table's definition now, if it exists. */
     Optional<TableDef> table(String name);
 
