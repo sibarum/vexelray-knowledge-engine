@@ -205,6 +205,45 @@ final class EngineTest {
         }
     }
 
+    /**
+     * Slice 5 plan C-6: settling a key answers the first outcome under it, and a key with none is decided as not
+     * applied, so a commit under it that arrives later, as one sent before its link was lost would, applies nothing.
+     * The settle is in process: the client's resend reaches it through the server's sessions.
+     */
+    @Test
+    void settlingAKeyAnswersItsFirstOutcomeOrDecidesItAsNotApplied() throws Exception {
+        Engine e = open();
+        ShardEngine shard = Hosts.inProcess(e);
+        e.ddl(Ddl.createTable(PERSON));
+        byte[] decided = {4, 5, 6};
+        Outcome first;
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            t.insert("person", Row.of("decided", null));
+            first = t.commit(CommitOptions.idempotencyKey(decided));
+        }
+        assertTrue(first.committed());
+        assertEquals(Optional.of(first), shard.shard().settle(decided).get());
+        assertEquals(Optional.of(first), shard.shard().settle(decided).get(), "and again");
+
+        byte[] undecided = {7, 8, 9};
+        assertEquals(Optional.empty(), shard.shard().settle(undecided).get());
+        try (Txn t = e.begin(TxnOptions.snapshot())) {
+            t.insert("person", Row.of("too late", null));
+            Outcome late = t.commit(CommitOptions.idempotencyKey(undecided));
+            assertEquals(new Outcome.Duplicate(new Outcome.DeadlineExceeded()), late, "settled as not applied");
+        }
+        assertEquals(Optional.of(new Outcome.DeadlineExceeded()), shard.shard().settle(undecided).get(),
+                "settled once, the same answer after");
+        try (Txn t = e.begin(TxnOptions.snapshot()); RowCursor c = t.scan("person")) {
+            List<String> names = new ArrayList<>();
+            while (c.next()) {
+                names.add((String) c.row().get(0));
+            }
+            assertEquals(List.of("decided"), names, "the late commit wrote nothing");
+        }
+        assertThrows(EngineException.class, () -> shard.shard().settle(new byte[0]));
+    }
+
     @Test
     void trustedSnapshotsAreHonouredOnlyInsideTheirWindow() throws IOException {
         Engine e = open();

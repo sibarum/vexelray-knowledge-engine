@@ -38,7 +38,7 @@ public final class Wire {
             ScanIndex.class, ScanUnder.class, Insert.class, Update.class, Delete.class, Embed.class, Unembed.class,
             Vector.class, SpaceAt.class, Query.class, Explain.class, NextPage.class, CloseCursor.class, Commit.class,
             Abandon.class, Alter.class, Register.class, Describe.class, Ids.class, Subscribe.class, Unsubscribe.class,
-            Stream.class, Reparent.class, Snapshot.class);
+            Stream.class, Reparent.class, Snapshot.class, Settle.class);
 
     /** What a server sends: replies, each naming its request, and feed records. FULL (C-15). */
     public static final List<Class<? extends Record>> DOWN = List.of(Done.class, Began.class, Got.class,

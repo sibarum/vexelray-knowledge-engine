@@ -145,6 +145,28 @@
                             </includes>
                         </configuration>
                     </execution>
+                    <!-- Slice 5 plan W3, §1 item 2 and §8: a representative pair of the suites over loopback
+                         TCP, each engine a ClientEngine connected to its runtime's accept end at a TCP port. -->
+                    <execution>
+                        <id>suites-over-tcp</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <knowledge.host>ClientHost</knowledge.host>
+                                <knowledge.client.over>tcp</knowledge.client.over>
+                            </systemPropertyVariables>
+                            <dependenciesToScan>
+                                <dependency>dev.vexelray.knowledge:knowledge-testkit:test-jar:tests</dependency>
+                            </dependenciesToScan>
+                            <includes>
+                                <include>dev/vexelray/knowledge/testkit/EngineTest</include>
+                                <include>dev/vexelray/knowledge/testkit/QueryTest</include>
+                            </includes>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
             <plugin>

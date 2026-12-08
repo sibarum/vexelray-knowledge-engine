@@ -178,7 +178,14 @@ public interface Txn extends AutoCloseable {
         throw new EngineException("this transaction cannot plan queries");
     }
 
-    /** Commits, waiting until the outcome is durable. A transaction commits at most once. */
+    /**
+     * Commits, waiting until the outcome is durable. A transaction commits at most once.
+     *
+     * <p><b>Over a link</b> (slice 5 plan C-6), two things differ from the engine in process. A transaction whose link
+     * was lost before its commit was sent fails with {@code link lost}, and nothing of it is applied. A commit whose
+     * outcome the link lost is settled by its idempotency key once the link is back: it answers the first outcome, or
+     * fails as {@code not applied}, which it then never will be. One sent too long before to settle fails as unknown.
+     */
     Outcome commit(CommitOptions options);
 
     /** Commits without waiting; the outcome arrives durable, as with {@link #commit}. */

@@ -17,6 +17,7 @@ import dev.vexelray.knowledge.wire.Specs;
 final class PageCursor implements RowCursor {
 
     private final ClientEngine engine;
+    private final long session;
     private final long cursor;
     private Page page;
     private int at = -1;
@@ -24,15 +25,17 @@ final class PageCursor implements RowCursor {
     private Row row;
     private boolean closed;
 
-    PageCursor(ClientEngine engine, long cursor, Page first) {
+    PageCursor(ClientEngine engine, long session, long cursor, Page first) {
         this.engine = engine;
+        this.session = session;
         this.cursor = cursor;
         this.page = first;
     }
 
     /** The next page of {@code cursor}. */
-    static Page next(ClientEngine engine, long cursor) {
-        return engine.link.ask(Page.class, engine.within, id -> new NextPage(id, engine.within, cursor, engine.page));
+    static Page next(ClientEngine engine, long session, long cursor) {
+        return engine.link.ask(session, Page.class, engine.within,
+                id -> new NextPage(id, engine.within, cursor, engine.page));
     }
 
     @Override
@@ -47,7 +50,7 @@ final class PageCursor implements RowCursor {
                 row = null;
                 return false;
             }
-            page = next(engine, cursor);
+            page = next(engine, session, cursor);
             at = 0;
         }
         id = Specs.id(page.ids().get(at));
@@ -79,7 +82,8 @@ final class PageCursor implements RowCursor {
         closed = true;
         if (!page.last()) {
             try {
-                engine.link.ask(Done.class, engine.within, id -> new CloseCursor(id, engine.within, cursor));
+                engine.link.ask(session, Done.class, engine.within,
+                        id -> new CloseCursor(id, engine.within, cursor));
             } catch (EngineException e) {
                 // the link is gone, and the server's cursor with its session
             }

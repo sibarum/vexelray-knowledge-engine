@@ -422,6 +422,12 @@ public final class Specs {
     /** A refusal's kind for a query whose result is over its limit; {@link QueryTooLarge} at the client. */
     public static final String TOO_LARGE = "too large";
 
+    /**
+     * A refusal's kind for a {@link Settle} whose key had nothing decided under it: the commit was not applied, and now
+     * never will be (C-6).
+     */
+    public static final String NOT_APPLIED = "not applied";
+
     /** A refusal's kind for any other failure; an {@link EngineException} at the client. */
     public static final String REFUSED = "refused";
 

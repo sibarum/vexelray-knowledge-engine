@@ -39,6 +39,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * has the tables. Stored table definitions are cached until this client changes the schema: a column another client
  * adds is seen once this client registers or alters again, as a refused row tells it to.
  *
+ * <p><b>A lost link</b> (C-6): the client reconnects as a new session. A transaction or cursor of the old one fails
+ * with {@code link lost}; a commit whose outcome was lost is settled by its key ({@link ClientLink}). Every commit
+ * carries a key: the caller's, or one this client makes.
+ *
  * <p>Thread-safe: each call is its own request. A {@link Txn} is used by one thread at a time, as in process.
  */
 public final class ClientEngine implements Engine {
@@ -58,6 +62,8 @@ public final class ClientEngine implements Engine {
     private final AtomicLong txns = new AtomicLong();
     private final AtomicLong cursors = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final long keyPrefix = new java.security.SecureRandom().nextLong();
+    private final AtomicLong keys = new AtomicLong();
 
     /**
      * The engine over {@code link}, whose runtime {@code onClose} stops.
@@ -93,6 +99,11 @@ public final class ClientEngine implements Engine {
 
     // ---- the floor ----
 
+    /** The client runtime's link daemon, which this engine asks through. */
+    public ClientLink link() {
+        return link;
+    }
+
     /** The highest commit timestamp this client has seen; null before its first. */
     public Timestamp floor() {
         return floor.get();
@@ -109,6 +120,14 @@ public final class ClientEngine implements Engine {
 
     long nextCursor() {
         return cursors.incrementAndGet();
+    }
+
+    /**
+     * A new idempotency key, for a commit the caller gave none (C-6): this client's random prefix, then a count, so a
+     * commit can be settled by its key after a lost link without a key from another client ever matching it.
+     */
+    byte[] newKey() {
+        return java.nio.ByteBuffer.allocate(16).putLong(keyPrefix).putLong(keys.incrementAndGet()).array();
     }
 
     // ---- the schema ----
@@ -213,9 +232,10 @@ public final class ClientEngine implements Engine {
             throw new EngineException("the engine is closed");
         }
         long txn = txns.incrementAndGet();
+        long session = link.session();
         Timestamp at = options.trustedSnapshot() == null ? floor.get() : null;
-        Began b = link.ask(Began.class, within, id -> Specs.begin(id, within, txn, options, at));
-        return new ClientTxn(this, txn, Specs.timestamp(b.snapshot()));
+        Began b = link.ask(session, Began.class, within, id -> Specs.begin(id, within, txn, options, at));
+        return new ClientTxn(this, txn, Specs.timestamp(b.snapshot()), session);
     }
 
     /** Stops the client runtime; what was open on the server is abandoned with the link. */

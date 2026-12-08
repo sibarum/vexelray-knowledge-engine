@@ -72,14 +72,21 @@ final class ClientTxn implements Txn {
     private final long within;
     private final long txn;
     private final Timestamp began;
+    private final long session;
     private boolean ended;
 
-    ClientTxn(ClientEngine engine, long txn, Timestamp began) {
+    ClientTxn(ClientEngine engine, long txn, Timestamp began, long session) {
+        this.session = session;
         this.engine = engine;
         this.link = engine.link;
         this.within = engine.within;
         this.txn = txn;
         this.began = began;
+    }
+
+    /** Asks within this transaction's session, which fails at once if the link has lost it (C-6). */
+    private <R extends Record> R ask(Class<R> reply, long withinMillis, java.util.function.LongFunction<Record> make) {
+        return link.ask(session, reply, withinMillis, make);
     }
 
     private void open() {
@@ -93,7 +100,7 @@ final class ClientTxn implements Txn {
         if (ended) {
             return began;
         }
-        return Specs.timestamp(link.ask(Began.class, within, id -> new Snapshot(id, within, txn)).snapshot());
+        return Specs.timestamp(ask(Began.class, within, id -> new Snapshot(id, within, txn)).snapshot());
     }
 
     // ---- rows ----
@@ -106,7 +113,7 @@ final class ClientTxn implements Txn {
     public Id insert(String table, Row row) {
         open();
         var bytes = encode(engine.tableNamed(table), row);
-        return Specs.id(link.ask(Inserted.class, within, id -> new Insert(id, within, txn, table, null, bytes))
+        return Specs.id(ask(Inserted.class, within, id -> new Insert(id, within, txn, table, null, bytes))
                 .rowId());
     }
 
@@ -114,19 +121,19 @@ final class ClientTxn implements Txn {
     public void update(String table, Id rowId, Row row) {
         open();
         var bytes = encode(engine.tableNamed(table), row);
-        link.ask(Done.class, within, id -> new Update(id, within, txn, table, Specs.id(rowId), bytes));
+        ask(Done.class, within, id -> new Update(id, within, txn, table, Specs.id(rowId), bytes));
     }
 
     @Override
     public void delete(String table, Id rowId) {
         open();
-        link.ask(Done.class, within, id -> new Delete(id, within, txn, table, Specs.id(rowId)));
+        ask(Done.class, within, id -> new Delete(id, within, txn, table, Specs.id(rowId)));
     }
 
     @Override
     public Optional<Row> get(String table, Id rowId) {
         open();
-        Got g = link.ask(Got.class, within, id -> new Get(id, within, txn, table, Specs.id(rowId)));
+        Got g = ask(Got.class, within, id -> new Get(id, within, txn, table, Specs.id(rowId)));
         return g.row() == null ? Optional.empty() : Optional.of(Specs.row(g.row()));
     }
 
@@ -134,7 +141,7 @@ final class ClientTxn implements Txn {
     public RowCursor scan(String table) {
         open();
         long cursor = engine.nextCursor();
-        return cursor(cursor, link.ask(Page.class, within, id -> new Scan(id, within, txn, cursor, engine.page,
+        return cursor(cursor, ask(Page.class, within, id -> new Scan(id, within, txn, cursor, engine.page,
                 table)));
     }
 
@@ -150,7 +157,7 @@ final class ClientTxn implements Txn {
         }
         var spec = Specs.range(range, types);
         long cursor = engine.nextCursor();
-        return cursor(cursor, link.ask(Page.class, within, id -> new ScanIndex(id, within, txn, cursor, engine.page,
+        return cursor(cursor, ask(Page.class, within, id -> new ScanIndex(id, within, txn, cursor, engine.page,
                 index, spec)));
     }
 
@@ -158,12 +165,12 @@ final class ClientTxn implements Txn {
     public RowCursor scanUnder(String table, Id ancestor) {
         open();
         long cursor = engine.nextCursor();
-        return cursor(cursor, link.ask(Page.class, within, id -> new ScanUnder(id, within, txn, cursor, engine.page,
+        return cursor(cursor, ask(Page.class, within, id -> new ScanUnder(id, within, txn, cursor, engine.page,
                 table, Specs.id(ancestor))));
     }
 
     private RowCursor cursor(long cursor, Page first) {
-        return new PageCursor(engine, cursor, first);
+        return new PageCursor(engine, session, cursor, first);
     }
 
     // ---- entities ----
@@ -177,7 +184,7 @@ final class ClientTxn implements Txn {
         open();
         engine.entities.require(type.javaType(), type);
         String table = type.table().name();
-        IdBlock b = link.ask(IdBlock.class, within, id -> new Ids(id, within, table, 1));
+        IdBlock b = ask(IdBlock.class, within, id -> new Ids(id, within, table, 1));
         return Ref.of(Specs.id(b.ids().getFirst()));
     }
 
@@ -202,7 +209,7 @@ final class ClientTxn implements Txn {
         var bytes = encode(stored, row);
         // An insert under the entity's own ID writes it whether or not it exists, once the server has checked that
         // the ID is one of the table's.
-        link.ask(Inserted.class, within, id -> new Insert(id, within, txn, stored.name(), Specs.id(ref.id()), bytes));
+        ask(Inserted.class, within, id -> new Insert(id, within, txn, stored.name(), Specs.id(ref.id()), bytes));
     }
 
     private static dev.vexelray.knowledge.wire.RowBytes encode(TableDef stored, Row row) {
@@ -232,7 +239,7 @@ final class ClientTxn implements Txn {
     @Override
     public void reparent(Ref<?> ref, Ref<?> newParent) {
         open();
-        link.ask(Done.class, within, id -> new Reparent(id, within, txn, Specs.id(ref.id()),
+        ask(Done.class, within, id -> new Reparent(id, within, txn, Specs.id(ref.id()),
                 Specs.id(newParent.id())));
     }
 
@@ -271,7 +278,7 @@ final class ClientTxn implements Txn {
             throw codec(type.javaType(), e);
         }
         var bytes = encode(x, row);
-        link.ask(Done.class, within, id -> new Update(id, within, txn, x.name(), Specs.id(base.id()), bytes));
+        ask(Done.class, within, id -> new Update(id, within, txn, x.name(), Specs.id(base.id()), bytes));
     }
 
     @SuppressWarnings("unchecked")
@@ -303,27 +310,27 @@ final class ClientTxn implements Txn {
             throw new EngineException("embedding " + key + " of a null vector");
         }
         var spec = Specs.vec(vec);
-        link.ask(Done.class, within, id -> new Embed(id, within, txn, table, Specs.id(rowId), key, spec,
+        ask(Done.class, within, id -> new Embed(id, within, txn, table, Specs.id(rowId), key, spec,
                 instruction));
     }
 
     @Override
     public void unembed(String table, Id rowId, String key) {
         open();
-        link.ask(Done.class, within, id -> new Unembed(id, within, txn, table, Specs.id(rowId), key));
+        ask(Done.class, within, id -> new Unembed(id, within, txn, table, Specs.id(rowId), key));
     }
 
     @Override
     public Optional<Embedded> vector(String table, Id rowId, String key) {
         open();
-        return Specs.embedded(link.ask(VectorFound.class, within, id -> new Vector(id, within, txn, table,
+        return Specs.embedded(ask(VectorFound.class, within, id -> new Vector(id, within, txn, table,
                 Specs.id(rowId), key)));
     }
 
     @Override
     public Optional<EmbeddingDef> embedding(String name) {
         open();
-        return Optional.ofNullable(Specs.space(link.ask(Described.class, within,
+        return Optional.ofNullable(Specs.space(ask(Described.class, within,
                 id -> new SpaceAt(id, within, txn, name)).space()));
     }
 
@@ -335,11 +342,11 @@ final class ClientTxn implements Txn {
         byte[] ir = Specs.ir(query);
         long cursor = engine.nextCursor();
         List<Page> pages = new ArrayList<>();
-        Page p = link.ask(Page.class, within, id -> new dev.vexelray.knowledge.wire.Query(id, within, txn, cursor,
+        Page p = ask(Page.class, within, id -> new dev.vexelray.knowledge.wire.Query(id, within, txn, cursor,
                 engine.page, ir));
         pages.add(p);
         while (!p.last()) {
-            p = PageCursor.next(engine, cursor);
+            p = PageCursor.next(engine, session, cursor);
             pages.add(p);
         }
         return Specs.result(pages);
@@ -399,7 +406,7 @@ final class ClientTxn implements Txn {
     public Plan explain(Rel query) {
         open();
         byte[] ir = Specs.ir(query);
-        return Specs.plan(link.ask(Planned.class, within, id -> new Explain(id, within, txn, ir)).plan());
+        return Specs.plan(ask(Planned.class, within, id -> new Explain(id, within, txn, ir)).plan());
     }
 
     // ---- the end ----
@@ -419,7 +426,8 @@ final class ClientTxn implements Txn {
         open();
         ended = true;
         CommitOptions o = options == null ? CommitOptions.none() : options;
-        return link.send(id -> Specs.commit(id, within, txn, o, o.idempotencyKey(), async));
+        byte[] key = o.idempotencyKey() != null ? o.idempotencyKey() : engine.newKey();
+        return link.send(session, id -> Specs.commit(id, within, txn, o, key, async));
     }
 
     @Override
@@ -429,7 +437,7 @@ final class ClientTxn implements Txn {
         }
         ended = true;
         try {
-            link.ask(Done.class, within, id -> new Abandon(id, within, txn));
+            ask(Done.class, within, id -> new Abandon(id, within, txn));
         } catch (EngineException e) {
             // the link is gone, and the session with it: nothing is held for this transaction any more
         }

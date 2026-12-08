@@ -10,33 +10,78 @@ import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.runtime.link.Runtimes;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The suites over a link (slice 5 plan W2, §1 item 2): each engine a suite opens is a {@link SuiteShard} runtime, its
  * shard on the production daemons as {@link DaemonHost}'s is, and a client runtime linked to it in this JVM; the suite
- * calls a {@link ClientEngine}, so every call is a request over the in-VM link and a reply. Registered as the
- * testkit's {@link Hosts.Host} service beside {@link DaemonHost}, and picked by {@code -Dknowledge.host=ClientHost}.
+ * calls a {@link ClientEngine}, so every call is a request over the link and a reply. Registered as the testkit's
+ * {@link Hosts.Host} service beside {@link DaemonHost}, and picked by {@code -Dknowledge.host=ClientHost}.
+ *
+ * <p>The link is in-VM by default; {@code -Dknowledge.client.over=tcp} puts it on loopback TCP and {@code uds} on a
+ * Unix domain socket (W3).
  *
  * <p>Closing the engine stops the client runtime, then the server's, which closes the shard. It fails if a step failed
  * or either runtime did not close in order.
  */
 public final class ClientHost implements Hosts.Host {
 
+    /** The link's transport for the suites: {@code local}, {@code tcp} or {@code uds}. */
+    static final String OVER = System.getProperty("knowledge.client.over", "local");
+
     private static final AtomicLong NEXT = new AtomicLong();
 
     public ClientHost() {
     }
 
+    /** A server and the client linked to it, and the client's engine, which closes both. */
+    record Linked(ClientEngine engine, SuiteShardWiring server, ClientRuntimeWiring client) {
+    }
+
     @Override
     public Engine open(FileIO io, ShardSettings settings) throws IOException {
+        String at = address(OVER);
+        return open(io, settings, at, at).engine();
+    }
+
+    /** A new address over {@code over}, nobody's yet. */
+    static String address(String over) {
+        String name = "knowledge-suite-" + ProcessHandle.current().pid() + "-" + NEXT.incrementAndGet();
+        return switch (over) {
+            case "local" -> "local:" + name;
+            case "tcp" -> "tcp:127.0.0.1:" + freePort();
+            case "uds" -> "uds:" + Path.of(System.getProperty("java.io.tmpdir"), name + ".sock");
+            default -> throw new IllegalArgumentException("knowledge.client.over is local, tcp or uds, not " + over);
+        };
+    }
+
+    /**
+     * A loopback port free a moment ago. A runtime's accept end does not tell its parts the port the system picked for
+     * {@code tcp:...:0}, so a test chooses one.
+     */
+    static int freePort() {
+        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            return s.getLocalPort();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * A server accepting clients at {@code accept}, and a client runtime connecting to {@code connect}: the same
+     * address, or one that leads there, as a relay's does.
+     */
+    static Linked open(FileIO io, ShardSettings settings, String accept, String connect) throws IOException {
         SuiteShardWiring server = new SuiteShardWiring();
-        String at = "local:knowledge-suite-" + ProcessHandle.current().pid() + "-" + NEXT.incrementAndGet();
         String key = SuiteStarter.hand(io, settings);
         Runtimes.Running s;
         try {
-            s = Runtimes.of(server).launch("--suite.shard=" + key, "--accept.clients.address=" + at);
+            s = Runtimes.of(server).launch("--suite.shard=" + key, "--accept.clients.address=" + accept);
         } finally {
             SuiteStarter.forget(key);
         }
@@ -44,7 +89,7 @@ public final class ClientHost implements Hosts.Host {
             throw new IOException("the suite's shard runtime did not start: status " + s.status(Runtimes.CLOSE));
         }
         ClientRuntimeWiring client = new ClientRuntimeWiring();
-        Runtimes.Running c = Runtimes.of(client).launch("--connect.server.address=" + at);
+        Runtimes.Running c = Runtimes.of(client).launch("--connect.server.address=" + connect);
         if (!c.started()) {
             int status = c.status(Runtimes.CLOSE);
             s.stop();
@@ -52,7 +97,7 @@ public final class ClientHost implements Hosts.Host {
         }
         List<StepDaemon> daemons = List.of(server.sequencerDaemon(), server.flusherDaemon(),
                 server.compactorDaemon(), server.builderDaemon(), server.vectorsDaemon());
-        return ClientEngine.over(client, () -> {
+        ClientEngine engine = ClientEngine.over(client, () -> {
             int clientStatus = c.stop();
             int serverStatus = s.stop();
             for (StepDaemon d : daemons) {
@@ -67,5 +112,6 @@ public final class ClientHost implements Hosts.Host {
                 throw new AssertionError("the suite's shard runtime closed with status " + serverStatus);
             }
         });
+        return new Linked(engine, server, client);
     }
 }

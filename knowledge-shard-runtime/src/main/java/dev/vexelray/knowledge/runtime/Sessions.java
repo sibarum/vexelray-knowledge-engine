@@ -43,6 +43,7 @@ import dev.vexelray.knowledge.wire.RowBytes;
 import dev.vexelray.knowledge.wire.Scan;
 import dev.vexelray.knowledge.wire.ScanIndex;
 import dev.vexelray.knowledge.wire.ScanUnder;
+import dev.vexelray.knowledge.wire.Settle;
 import dev.vexelray.knowledge.wire.Snapshot;
 import dev.vexelray.knowledge.wire.SpaceAt;
 import dev.vexelray.knowledge.wire.Specs;
@@ -78,7 +79,7 @@ import java.util.function.Supplier;
  * the same way.
  *
  * <p>Not yet as §6.2 drafts: queries and scans run on this thread, not on a query lane of their own, so a long one holds
- * up the other sessions. A lane comes with W3, with the server that listens for clients over a network.
+ * up the other sessions (slice 5 plan G7: a lane cannot be handed the session's open transaction).
  *
  * <p>Paced back to back: a client waits for each answer, so a frame between batches would be paid on every request
  * (30 Hz, about 33 ms, by the runtime's headless pacing).
@@ -240,6 +241,32 @@ public final class Sessions {
             });
         } catch (RuntimeException e) {
             refused.send(from, Specs.refused(c.id(), e));
+        }
+    }
+
+    /**
+     * A commit resent after a lost link (C-6), by its key: the first outcome under it, or refused as not applied, which
+     * the key is then decided as ({@link Shard#settle}). It needs no transaction, since its own went with the session
+     * the link was.
+     */
+    @Subscribe(capacity = MAILBOX)
+    public void settle(Settle s, Peer from) {
+        try {
+            shard.settle(s.key()).whenComplete((o, x) -> {
+                if (x != null) {
+                    Throwable cause = x instanceof java.util.concurrent.CompletionException && x.getCause() != null
+                            ? x.getCause() : x;
+                    refused.send(from, Specs.refused(s.id(), cause));
+                } else if (o.isPresent()) {
+                    ended.send(from, new Ended(s.id(), Specs.outcome(o.get())));
+                } else {
+                    refused.send(from, new Refused(s.id(), Specs.NOT_APPLIED,
+                            "the commit was not applied: its link was lost before it was decided, and now it never"
+                                    + " will be"));
+                }
+            });
+        } catch (RuntimeException e) {
+            refused.send(from, Specs.refused(s.id(), e));
         }
     }
 

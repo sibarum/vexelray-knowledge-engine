@@ -204,6 +204,18 @@ public final class Shard implements AutoCloseable {
         return oldest == null ? retained : Timestamp.min(oldest.getKey(), retained);
     }
 
+    /**
+     * How many transactions are open: begun, and neither committed nor closed. Each holds back the horizon, so a server
+     * shows with it that a lost client's are released (slice 5 plan §1 item 4).
+     */
+    public int openTransactions() {
+        int n = 0;
+        for (int each : snapshots.values()) {
+            n += each;
+        }
+        return n;
+    }
+
     /** Begins a transaction (slice 1 plan §7.5). */
     public Txn begin(TxnOptions options) {
         Timestamp snapshot;
@@ -879,6 +891,33 @@ public final class Shard implements AutoCloseable {
      */
     public Optional<TableDef> tableOfIndex(String index) {
         return schema(hlc.now()).index(index).map(e -> e.getKey().def());
+    }
+
+    /**
+     * Settles the idempotency key {@code key} (slice 5 plan C-6): the first outcome decided under it, or none, in
+     * which case the key is now decided, as not applied. A client resends a commit whose outcome a lost link took this
+     * way, since the transaction itself went with the link's session.
+     *
+     * <p>It is an ordinary commit, of nothing, under the key and at the snapshot {@link Timestamp#ZERO}, so the
+     * commit protocol is unchanged: the sequencer answers it as a duplicate if the key was decided within the window
+     * (the model's {@code resubmit}), and otherwise refuses it as past its deadline and records the key with that
+     * outcome. A commit under the key still on its way, sent before the link was lost, is then answered as its
+     * duplicate and applies nothing. Whichever the sequencer decides first is the only one applied, if either is.
+     *
+     * <p>Past the idempotency window a key is forgotten, so a commit decided that long ago would be reported as not
+     * applied: the caller does not settle a commit that old.
+     *
+     * @return the first outcome under the key; empty if nothing had been decided under it
+     * @throws EngineException if the key is empty
+     */
+    public CompletableFuture<Optional<Outcome>> settle(byte[] key) {
+        if (key == null || key.length == 0) {
+            throw new EngineException("only a commit with an idempotency key can be settled");
+        }
+        CommitRequest nothing = new CommitRequest(nextTxnId(), key, Timestamp.ZERO, hlc.current(), false, false,
+                List.of(), List.of(), List.of(), List.of());
+        return sequencer.submit(nothing).thenApply(o -> o instanceof Outcome.Duplicate d
+                ? Optional.of(d.original()) : Optional.<Outcome>empty());
     }
 
     /**

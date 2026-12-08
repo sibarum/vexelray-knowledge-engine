@@ -1,7 +1,7 @@
 # Slice 5: the server and its client
 
 Status: **in progress**: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
-W0, W1 and W2 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+W0 to W3 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
 an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -157,6 +157,8 @@ that covers all four. **Ruled A and built in the runtime the same day**; what ea
 | **G4** | **Message size.** A page of rows, or a large IR, may be larger than elektro-Q sends in one message. | Find the limit in W1. If it is below a page, either the runtime fragments, or pages are sized to fit. The runtime is the better place. |
 | **G5** | **A runtime launched in the background, in process** (found in W2). `Headless` blocks its caller; `Runtimes`, which does not, is a test harness. | `KnowledgeClient.connect` waits for it. Until then the caller launches the client runtime and hands it to `ClientEngine.over`. Raised with the runtime after its refactor. |
 | **G6** | **The processor's peer check in a library** (found in W2). A daemon taking a `Peer`, compiled with no entry, is refused for want of an accept end. | A fault in Q23's own commit. `knowledge-shard-runtime` is compiled without the processor until the runtime is fixed, after its refactor. |
+| **G7** | **A lane for a session's long reads** (found in W3). A `@Job` takes only messages, deeply immutable, and only a daemon may answer a `Peer`, so a query cannot be handed to a lane with the open transaction it reads in. | Queries and scans run on the `Sessions` daemon's thread, and a long one holds up the other sessions. Raised with the runtime after its refactor, with G5 and G6. |
+| **G8** | **The address an accept end bound** (found in W3). Given `tcp:<host>:0`, the end listens at a port the system picks and logs it, but the runtime's parts cannot read it. | Tests choose a free port first. A server meant to be found is given its port. Raised with G7. |
 
 ---
 
@@ -475,6 +477,72 @@ As built in W2 (2026-12-07), which is done:
 - **Guards (§9):** guard 2 is guard 1 over `knowledge-client`, which may name the wire, the codecs and the API, and no
   server package. It is shown red on a class naming `ShardEngine`. `knowledge-client` joins the modules that know the
   runtime, and the modules above the wire may name it.
+
+As built in W3 (2026-12-07), which is done:
+
+- **The server listens.** The shard-replica runtime holds `Sessions` and the accept end `clients`, at the setting
+  `accept.clients.address`: `tcp:<host>:<port>`, `uds:<path>` or `local:<name>`. Given to the server, the setting
+  reaches the shard it spawns, as `knowledge.dir` does. Without it, the end listens on loopback TCP at a port the
+  system picks, and logs which.
+  - **Not as §2 drafted:** the setting is the runtime's own name for it, not `knowledge.listen`. The listening end
+    is on the shard's runtime, where the sessions are (C-2), not on the server's.
+  - `ServerClientsTest` shows it: the server spawns its shard as a child process, and a client runtime it did not
+    start connects, over TCP and over UDS, writes a row, and reads it back.
+- **A commit lost with its link is settled, not resent** (C-6). The transaction lived in the session the link was,
+  so there is nothing to commit again. The client instead sends `Settle(key)`, a new request (BACKWARD, appended to
+  `Wire.UP`), and the server calls `Shard.settle(key)`:
+  - `settle` submits an ordinary commit of nothing, under the key, at the snapshot `Timestamp.ZERO`.
+  - If the key was decided within the window, the sequencer answers with a `Duplicate` (the model's `resubmit`), and
+    the client gets the first outcome.
+  - If not, the sequencer refuses it as past its deadline and records the key with that outcome. A commit under the
+    key still on its way, sent before the cut, is then answered as a duplicate and applies nothing. The client is
+    told `not applied`, a new refusal kind.
+  - Whichever of the two the sequencer decides first is the only one that can apply, so a commit applies at most
+    once, and the client always learns which. **The commit protocol is unchanged**: a commit at any snapshot, past
+    its deadline, is already the model's.
+  - A key decided longer ago than the window is forgotten, so the client does not settle a commit sent more than
+    5 minutes before. That one fails as unknown, as C-6 says.
+- **Every commit has a key** (C-6). A caller's key is used as given. Otherwise the client makes one: a random 8-byte
+  prefix for the client, then a count. So every commit through the client writes an `$idempotency` row.
+- **The client after a cut** (`ClientLink`). The runtime's connect end reconnects with backoff, and holds what is
+  sent meanwhile. Each connection is a new session on the server, so:
+  - The client numbers its sessions. A transaction or cursor belongs to the one it began in. A request for an
+    older session fails at once with `link lost`, and closing it sends nothing.
+  - What was waiting when the link dropped fails with `link lost`, except commits, which are settled once the link is
+    back. A schema change says that whether it was applied is unknown.
+  - **A begin held across the cut** reaches the new session after the client has given it up, and would open a
+    transaction nobody closes. The client abandons it when its `Began` arrives. Found by the lost-link test, which
+    first left two transactions open on the server.
+  - A begin, or anything else not of a session, made while the link is down waits for it, up to the call's
+    deadline.
+- **Lost links lose nothing** (§1 item 4, interactive transactions; `LostLinkTest`).
+  - Eight threads run transactions of three rows each, through a TCP relay the test cuts ten times at random points.
+  - Each run: 1,000 to 2,600 transactions, 35 to 65 commits settled, and 0 to 4 settled as not applied.
+  - Every transaction's rows are all there or none: nothing is half-there, and nothing is there twice. Every
+    acknowledged commit is there. Every commit refused, settled as not applied, or lost before it was sent is absent.
+  - No transaction ends unknown. Eleven connections, one per session. Afterwards the server holds no transaction
+    open (`Shard.openTransactions`, new).
+  - It passed twelve runs in a row with different seeds; `-Dknowledge.cuts.seed` repeats a run's cut timings.
+- **The suites over TCP** (§1 item 2, §8): a fourth surefire execution, `suites-over-tcp`, runs `EngineTest` and
+  `QueryTest` on `ClientHost` with `-Dknowledge.client.over=tcp`. `ClientHost` takes `tcp`, `uds` or `local`. Both
+  pass: 15 tests, one skipped as needing the engine in process. The suites over in-VM: 105 pass, 8 skipped; the new
+  `EngineTest` case for `Shard.settle` is the eighth.
+- **The TCP latency** (§1 item 6, `ClientLatencyTest`, four runs, now with a third engine over loopback TCP):
+  - Point read: median 0.067 to 0.077 ms (p99 0.14 to 0.17 ms) over TCP, against 0.038 to 0.071 ms over in-VM and
+    0.001 ms in the engine's own runtime.
+  - Lone commit: median 1.63 to 1.73 ms over TCP, 1.61 to 1.74 ms over in-VM, and 1.86 to 1.91 ms in its own
+    runtime. A commit is the log's force, and the key's row costs nothing to see.
+  - So an ask costs about 0.07 ms over loopback TCP. C-16: measured, not yet bounded; the bounds are the author's.
+- **Not built:**
+  - **The `queries` lane.** A runtime job takes only immutable messages, and only a daemon may answer a peer, so a
+    lane cannot be handed the open transaction a query reads in (G7). A long query still holds up the other
+    sessions.
+  - **Pacing (W2's question).** `Sessions` stays back to back. The runtime parks a daemon only between batches, and
+    one that had a quiet frame hears a message at once. So back to back costs nothing idle, and under load each batch
+    is taken as soon as the last is done. A short frame would batch more under load, but it would add up to a frame
+    to every request. That is a choice to make from a load test, not from these numbers.
+- **G8, found:** an accept end given port 0 cannot tell its runtime's parts which port it bound. Tests choose a free
+  port first.
 
 ---
 

@@ -154,6 +154,7 @@ final class Samples {
                         new WriteSpec("member", Specs.id(ID2), null))),
                 new Reparent(1, 500, 2, id(), Specs.id(ID2)),
                 new Snapshot(1, 500, 2),
+                new Settle(1, 500, KEY),
                 new Done(1),
                 new Began(1, s),
                 new Got(1, rowBytes()),

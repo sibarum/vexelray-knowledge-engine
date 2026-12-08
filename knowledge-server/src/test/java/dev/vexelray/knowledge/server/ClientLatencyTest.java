@@ -22,9 +22,9 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Slice 5 plan §1 item 6, over in-VM (W2): a lone synchronous commit and a point read through the client, against the
- * same on the engine in its own runtime. Both hosts run the default settings on a real directory, so a commit forces
- * the log; both are open at once and measured in alternating rounds, as slice R's {@code CommitLatencyTest} is, so a
+ * Slice 5 plan §1 item 6, over in-VM (W2) and loopback TCP (W3): a lone synchronous commit and a point read through
+ * the client, against the same on the engine in its own runtime. Both hosts run the default settings on a real directory, so a commit forces
+ * the log; all are open at once and measured in alternating rounds, as slice R's {@code CommitLatencyTest} is, so a
  * stall of the disk lands on both.
  *
  * <p>C-16: measured before bounded. The numbers are printed for the plan, and the bounds are the author's, from
@@ -112,28 +112,37 @@ final class ClientLatencyTest {
     }
 
     @Test
-    void aLoneCommitAndAPointReadThroughTheClientOverInVm() throws Exception {
+    void aLoneCommitAndAPointReadThroughTheClientOverInVmAndTcp() throws Exception {
         Path daemons = Files.createDirectories(dir.resolve("daemons"));
         Path client = Files.createDirectories(dir.resolve("client"));
+        Path tcp = Files.createDirectories(dir.resolve("tcp"));
+        String at = ClientHost.address("tcp");
         List<long[]> dc = new ArrayList<>();
         List<long[]> dr = new ArrayList<>();
         List<long[]> cc = new ArrayList<>();
         List<long[]> cr = new ArrayList<>();
+        List<long[]> tc = new ArrayList<>();
+        List<long[]> tr = new ArrayList<>();
         try (Engine d = new DaemonHost().open(new DirectoryFileIO(daemons), ShardSettings.defaults());
-             Engine c = new ClientHost().open(new DirectoryFileIO(client), ShardSettings.defaults())) {
+             Engine c = new ClientHost().open(new DirectoryFileIO(client), ShardSettings.defaults());
+             Engine t = ClientHost.open(new DirectoryFileIO(tcp), ShardSettings.defaults(), at, at).engine()) {
             assertTrue(d.ddl(Ddl.createTable(ITEM)).committed());
             assertTrue(c.ddl(Ddl.createTable(ITEM)).committed());
+            assertTrue(t.ddl(Ddl.createTable(ITEM)).committed());
             List<Id> dIds = fill(d);
             List<Id> cIds = fill(c);
+            List<Id> tIds = fill(t);
             for (int round = 0; round < ROUNDS; round++) {
                 dc.add(commits(d));
                 cc.add(commits(c));
+                tc.add(commits(t));
                 dr.add(reads(d, dIds));
                 cr.add(reads(c, cIds));
+                tr.add(reads(t, tIds));
             }
         }
         String report = "in its own runtime: " + measure(dc, dr).show() + "; through the client over in-VM: "
-                + measure(cc, cr).show();
+                + measure(cc, cr).show() + "; through the client over loopback TCP: " + measure(tc, tr).show();
         System.out.println("[latency] " + report);
     }
 }

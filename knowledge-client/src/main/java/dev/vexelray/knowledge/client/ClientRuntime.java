@@ -29,6 +29,7 @@ import dev.vexelray.knowledge.wire.Reparent;
 import dev.vexelray.knowledge.wire.Scan;
 import dev.vexelray.knowledge.wire.ScanIndex;
 import dev.vexelray.knowledge.wire.ScanUnder;
+import dev.vexelray.knowledge.wire.Settle;
 import dev.vexelray.knowledge.wire.Snapshot;
 import dev.vexelray.knowledge.wire.SpaceAt;
 import dev.vexelray.knowledge.wire.Unembed;
@@ -48,7 +49,7 @@ import dev.vexelray.runtime.api.VexelRuntime;
         up = {Begin.class, Snapshot.class, Commit.class, Abandon.class, Get.class, Insert.class, Update.class,
                 Delete.class, Reparent.class, Embed.class, Unembed.class, Vector.class, SpaceAt.class, Scan.class,
                 ScanIndex.class, ScanUnder.class, Query.class, NextPage.class, CloseCursor.class, Explain.class,
-                Alter.class, Register.class, Describe.class, Ids.class},
+                Alter.class, Register.class, Describe.class, Ids.class, Settle.class},
         down = {Done.class, Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class,
                 Ended.class, Described.class, IdBlock.class, Refused.class})
 public final class ClientRuntime {
