@@ -10,7 +10,7 @@ built from it change in one atomic commit. Built as a network of portable daemon
 - [docs/plans/slice-3-graph.md](docs/plans/slice-3-graph.md): the third slice, the graph, done.
 - [docs/plans/slice-4-vectors.md](docs/plans/slice-4-vectors.md): the fourth slice, vectors, done.
 - [docs/plans/slice-R-runtime.md](docs/plans/slice-R-runtime.md): slice R, the shard on `vexelray-runtime` daemons, done.
-- [docs/plans/slice-5-server.md](docs/plans/slice-5-server.md): slice 5, the server and its client, in progress (W0 to W6 done).
+- [docs/plans/slice-5-server.md](docs/plans/slice-5-server.md): slice 5, the server and its client, built; its latency bounds wait for the author.
 - [proofs/](proofs/README.md): Lean proofs of the commit protocol and clock bounds, and an executable model of it.
 
 ## Status
@@ -54,6 +54,15 @@ polling test driver. A server runtime spawns the shard-replica runtime in its JV
 if it dies, and hears its status. The slice 1–4 suites pass again on daemons. The acceptance binary runs natively in
 both placements, and the kill test kills its child shard three times and finds every acknowledged row. See the
 [slice plan](docs/plans/slice-R-runtime.md).
+
+Slice 5, the server and its client, is built. An application calls `KnowledgeClient.connect(address)` for a server
+over TCP or UDS, or `KnowledgeEmbedded.start(dir)` for the engine in its own JVM, and gets the same `Engine` either
+way. Each session lives on the shard's runtime. A lost link loses nothing: a commit whose outcome it took is settled
+by its idempotency key. Streamed micro-commits run as fast as 16 threads in process, and changefeeds replay the log
+kept for a window, then go live, with no gap at the seam. Over the client, a read costs about 0.04 ms more in-VM and
+0.07 ms more over loopback TCP. The slice 1–4 suites pass a third time through the client. A client binary runs the
+workload natively against the server binary, and a client killed mid-commit leaves every acknowledged row. See the
+[slice plan](docs/plans/slice-5-server.md).
 
 ## Build
 

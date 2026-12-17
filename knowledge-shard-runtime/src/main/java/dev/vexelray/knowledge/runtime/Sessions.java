@@ -223,6 +223,14 @@ public final class Sessions {
             if (s.txns.containsKey(b.txn())) {
                 throw new EngineException("transaction " + b.txn() + " is already open in this session");
             }
+            // Every session is untrusted until M6 (slice 5, C-12): what its client claims is not a privilege.
+            if (b.trusted() || b.trustedSnapshot() != null) {
+                throw new EngineException("a session holds no TRUSTED_CLOCK: it reads and commits at the server's"
+                        + " timestamps");
+            }
+            if (b.priority()) {
+                throw new EngineException("a session holds no COMMIT_PRIORITY");
+            }
             Txn t = engine.begin(Specs.options(b));
             Timestamp floor = Specs.timestamp(b.floor());
             if (floor != null && t.snapshot().compareTo(floor) < 0) {

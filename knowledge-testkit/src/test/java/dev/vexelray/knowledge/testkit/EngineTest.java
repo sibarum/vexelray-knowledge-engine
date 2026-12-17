@@ -345,6 +345,15 @@ final class EngineTest {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             now = t.snapshot();
         }
+        if (!(e instanceof ShardEngine)) {
+            // Over a link, a session is untrusted until M6 (slice 5, C-12), whatever its client says.
+            EngineException refused = assertThrows(EngineException.class,
+                    () -> e.begin(TxnOptions.trustedAt(now.plusMicros(-1_000_000))));
+            assertTrue(refused.getMessage().contains("TRUSTED_CLOCK"), refused.getMessage());
+            assertThrows(EngineException.class, () -> e.begin(new TxnOptions(TxnOptions.snapshot().isolation(), null,
+                    false, true)), "nor COMMIT_PRIORITY");
+            return;
+        }
         try (Txn t = e.begin(TxnOptions.trustedAt(now.plusMicros(-1_000_000)))) {
             assertEquals(now.plusMicros(-1_000_000), t.snapshot());
         }

@@ -1,7 +1,7 @@
 # Slice 5: the server and its client
 
-Status: **in progress**: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
-W0 to W6 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+Status: **built** 2026-12-17: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
+W0 to W7 are done (§10). §1 holds, except that item 6's latency bounds wait for the author (C-16). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
 an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -726,6 +726,25 @@ As built in W6 (2026-12-17), which is done:
     files. Over TCP on the JVM, and over UDS and TCP natively.
   - `mvn -Pnative verify` passes: 650 tests, 10 of them skipped.
 - **Still open:** C-16's bounds (the author's), and G7, G8 and G9 in the runtime.
+
+As built in W7 (2026-12-17), which is done:
+
+- **architecture.md says what was built,** in an *As built in slice 5* part of each section that changed:
+  - §7.2, micro-commits, with the stream's throughput;
+  - §8, read-your-writes and the outcome a lost link leaves;
+  - §11.0, sessions, the client and embedded mode, with the latency of a read and a commit;
+  - §11.4, changefeeds;
+  - §13, the deployment modes and the protocol;
+  - §14's module list, §15's slice table, and §17 Q8 and Q18.
+- **Found while writing it: a session could claim trust.** `Sessions.begin` built the transaction's options from the
+  client's `Begin` as given, so a client that said it held `TRUSTED_CLOCK` or `COMMIT_PRIORITY` got it. Its snapshot
+  and commit stamps were honoured, and its commits ranked first. C-12 and §3 say every session is untrusted until M6.
+  `EngineTest`'s case for trusted snapshots passed over the client, which showed it.
+  - **Fixed:** a begin that claims either privilege is refused, naming it. A micro-commit carries no stamp, and the
+    client refuses one before sending.
+  - The trusted-snapshot case now checks the refusal on the client's hosts, and the window in process.
+- **The slice:** §1 holds, except that item 6's numbers are measured and not yet bounded (C-16). Those bounds are the
+  author's to set.
 
 
 ---

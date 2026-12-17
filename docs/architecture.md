@@ -506,6 +506,32 @@ A bidirectional stream on one session:
 - **Responsibility:** each commit is atomic; the batch as a whole is not. The application owns retries, partial
   progress and error handling, with each commit's outcome delivered on the stream.
 
+**As built in slice 5** (2026-12-07 and 2026-12-08; [slice-5-server.md](plans/slice-5-server.md) §10, W4 and W5):
+
+- **One interface, in process and over a link.** `Engine.stream()` answers a `CommitStream`.
+  `send(snapshot, writes, options)` carries a whole write set (`Write`: a row put under its ID, or a delete) and
+  answers the future of its outcome. Reads are not part of it: a commit that needs them is a transaction.
+- **Its snapshot** is normally the position of the client's feed. The server takes it as given if it is at or below
+  the applied watermark and no further back than X. Otherwise it is refused. It needs no trust, since any transaction
+  could read there.
+- **In flight:** at most `knowledge.stream.inflight` (1,000) micro-commits per session without an outcome (§17 Q8).
+  The client holds itself to the limit, and `send` waits for one to end.
+- **New IDs** come from the session's blocks (§17 Q18), so a stream needs no round trip to name a new row.
+- **A lost link** resends each micro-commit still without an outcome, whole and under its key. The server applies it
+  once, whichever copy the sequencer decides first, and a resend answered as a duplicate gives the caller the first
+  outcome.
+- **Throughput,** 10,000 one-row commits, default settings on a real directory, four runs on Windows:
+
+  | | Commits/s |
+  |---|---|
+  | 16 threads in process, a transaction of one insert each | 5,700 to 10,600 |
+  | One stream in process | 22,000 to 31,000 |
+  | One stream through the client over in-VM | 9,200 to 17,700 |
+  | One stream through the client over loopback TCP | 10,400 to 15,200 |
+
+  A client's stream runs at about half an in-process one. The difference is the one `Sessions` thread, which
+  decodes, checks and applies every micro-commit.
+
 ### 7.3 Priority transaction
 
 For work that must be atomic but cannot fit in X. Requires the `COMMIT_PRIORITY` privilege, granted by an admin.
@@ -539,6 +565,21 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
   distributed cluster.
 - **Durability levels (a default per database, overridable per placement unit, §11.1):** local log flush, quorum
   flush (default for sync). Durability is separate from how fresh copies' reads are (§11.1.1).
+
+**As built in slice 5,** on one node ([slice-5-server.md](plans/slice-5-server.md) §10, W2 to W5):
+
+- **Read-your-writes** is the client's floor: the highest commit timestamp it has seen, from its commits, its schema
+  changes and its feeds. It is sent with each `begin`, and the server refuses a snapshot below it. A transaction
+  begun at a trusted snapshot carries none. Proved in the model (`read_your_writes`, `Feed.lean`), so M8's copies
+  keep it.
+- **An outcome lost with its link** (slice 5, C-6). Every commit through the client carries an idempotency key: the
+  caller's, or one the client makes. An interactive transaction lived in the session the link was, so its commit
+  cannot be sent again. The client asks the server to settle its key instead: the sequencer answers with the first
+  outcome if the key was decided, and otherwise records the key as not applied, so a copy still on its way applies
+  nothing. Either way the commit applies at most once and the caller learns which. The commit protocol is unchanged.
+  A commit sent longer ago than the key window (5 min) fails as unknown.
+- A transaction or cursor open on a lost link fails with `link lost`. The server abandons the session's open
+  transactions once the link is down.
 
 ---
 
@@ -608,8 +649,9 @@ hooks, portability rules, spawning) is specified in `vexelray-runtime`'s `docs/p
 - **Multiplicity comes from runtimes, not instances.** A machine holding eight shard replicas runs eight shard-replica
   runtimes. A runtime spawns another runtime and connects to it over elektro-Q: the in-VM transport when they share a
   process, uds or tcp across processes and machines.
-- **Embedded mode** is a runtime spawned in the host application's JVM, which spawns the others there, all linked over
-  the in-VM transport. A cluster is the same runtimes spread out. No daemon's code differs between the two.
+- **Embedded mode** is the server runtime launched in the host application's JVM, which spawns the others there, all
+  linked over the in-VM transport. A cluster is the same runtimes spread out. No daemon's code differs between the
+  two.
 - **Portable means correct over the wire.** Every message is an intrabuf record (§13); every ask has a deadline;
   every state change carries an idempotency key; a daemon assumes its peer can vanish. What a daemon receives by
   injection is either portable or declared local to its runtime (the storage files, the clock), and the processor
@@ -643,6 +685,47 @@ hooks, portability rules, spawning) is specified in `vexelray-runtime`'s `docs/p
   no anomaly); the acceptance binary (`knowledge-workload`) natively with empty reachability config, in both
   placements; and the kill test, which kills the child shard three times mid-workload, sees the server restart it and
   hear its status each time, and finds every acknowledged row.
+
+**As built in slice 5** (2026-12-06 to 2026-12-17; [slice-5-server.md](plans/slice-5-server.md) §10 has the
+detail):
+
+- **Sessions live in the shard-replica runtime** (slice 5, C-2), where the `Engine` is. It declares an accept end,
+  `clients`, at the setting `accept.clients.address` (`tcp:<host>:<port>`, `uds:<path>` or `local:<name>`). Given
+  to the server, the setting reaches the shard it spawns. Each client that connects is a peer with a link of its own,
+  and each link is one session. The runtime's accepted links (its Q23) were built for this.
+  - The `Sessions` daemon hears every client's requests with the peer that sent them, holds each session's open
+    transactions, cursors and ID blocks, and answers that peer alone. A commit is sent without holding its thread,
+    and the outcome is sent when it is decided.
+  - A `Feeds` daemon serves the changefeeds (§11.4).
+  - Queries and scans run on the `Sessions` thread, so a long one holds up the other sessions. A lane for them waits
+    on the runtime (slice 5, G7).
+- **The client is a runtime of its own** (C-3), `knowledge-client`: one daemon holding a connect end to `clients`.
+  `KnowledgeClient.connect(address)` launches it in the application's process, in the background, and answers a
+  `ClientEngine`: the `Engine` and `Txn` interfaces, each call a request with a deadline and a wait for its reply.
+  It keeps the schema's codecs, so entities are encoded and decoded in the client, and the server registers from
+  definitions alone.
+- **Embedded mode** is `knowledge-embedded`. `KnowledgeEmbedded.start(dir)` runs the production server runtime in
+  the application's JVM with its shard in the same JVM (`spawn.shard.in=same`), listening at an in-VM address of its
+  own, and one client connected there. Moving between embedded and remote is a change of that one call. Closing the
+  engine closes the client, then the server, which closes the shard.
+- **What a call costs** (slice 5, C-16), on Windows, each median over three rounds of 1,000:
+
+  | | Point read | Lone commit |
+  |---|---|---|
+  | The engine in its own runtime | 0.001 ms | 1.79 to 1.91 ms |
+  | Through the client over in-VM | 0.038 to 0.071 ms | 1.61 to 1.74 ms |
+  | Through the client over loopback TCP | 0.067 to 0.077 ms | 1.63 to 1.73 ms |
+
+  So a request costs about 0.04 ms over in-VM and 0.07 ms over loopback TCP. A commit is the log's force, and is no
+  slower through the client. Streams are in §7.2. The bounds the tests hold these to are the author's to set.
+- **Shown by:**
+  - the slice 1–4 suites a third time, each engine a client over in-VM, and three of them over TCP;
+  - a link cut ten times at random points under interactive transactions and under streams, losing nothing;
+  - the acceptance workload through an embedded engine;
+  - natively, with empty reachability config, a client binary (`knowledge-client-workload`) running the workload
+    against the server binary over UDS and TCP, and embedded;
+  - the kill test with the writer in the client, killed three times against a server that stays up, which keeps every
+    acknowledged commit.
 
 ### 11.1 Shards, ownership and copies
 
@@ -819,6 +902,27 @@ remote indexes, read replicas, client streams (§7.2), and external consumers. W
 leads, the feed merges the units' orders by their closed timestamps, holding a change until every unit it is
 merged with has closed at or above it (§11.1.1).
 
+**As built in slice 5,** for one shard and its clients (slice 5, C-8 and C-9; [slice-5-server.md](plans/slice-5-server.md)
+§10, W5):
+
+- **The promise.** A feed from *T* gives every change committed after *T*, once each, in commit-timestamp order, a
+  commit's changes together, for any table filter. Each watermark *W* means no change at or below *W* is still to
+  come, and watermarks only rise. Proved in the model (`Feed.lean`: `feed_seam`, `feed_final` and the rest), and the
+  Java checked against it (`DifferentialTest`).
+- **From the log, kept for a window.** A flushed log segment is deleted only once it is older than
+  `knowledge.feed.window` (5 min by default), and no later than any feed still replaying it. A feed from inside the
+  window replays the log, then takes the sequencer's published batches, with no gap and no repeat at the seam. A feed
+  from before the window is refused (`feed too old`). A window of 0 keeps only what is not yet flushed. The disk this
+  costs is the window's worth of log.
+- **A watermark** is the applied watermark: a timestamp a read could be served at. It is sent as it rises, and every
+  `knowledge.feed.every` (100 ms) even when it has not.
+- **With a snapshot,** a feed first gives the rows at its start, then the changes after it.
+- **Never blocking the sequencer.** A feed holds at most `knowledge.feed.buffer` changes (10,000). Past that it is
+  lost, never waited for, and its reader opens it again from where it reached. Over a link the records are numbered,
+  and a client that finds a gap, or a feed lost, subscribes again from its last position, so its caller sees no gap
+  unless the window has passed.
+- **In process too:** `Engine.feed(options)` gives the same feed to code in the engine's own runtime.
+
 ### 11.5 Planning, hints and audit
 
 - Clients may give **hints** (prefer an index node, accept bounded staleness such as "up to 5 s old"). The planner may
@@ -852,7 +956,7 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
 | Mode | Shape |
 |---|---|
 | **Embedded** | Runtimes spawned inside the application's JVM, linked over the in-VM transport. No network. |
-| **Server** | One process running a gateway, a shard replica and its indexes; clients connect over the network. |
+| **Server** | A server runtime and the shard replica it spawns, with its indexes; clients connect over the network. A gateway in front of it comes with M9. |
 | **Cluster** | A server runtime on each machine spawns gateway, shard-replica and index-node runtimes, linked by elektro-Q. |
 
 - **Wire protocol:** typed, reflection-free messages over [elektro-Q](../../atchung/elektroq/README.md), the leading
@@ -866,6 +970,22 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
   version policy (which build pairs must interoperate) is set on top of this.
 - **Client API:** a native Java client (sessions, transactions, commit futures, changefeed streams) for both embedded
   and remote use.
+
+**As built in slice 5** ([slice-5-server.md](plans/slice-5-server.md) §10, W1 to W6):
+
+- **Embedded:** `KnowledgeEmbedded.start(dir)` (§11.0). **Server:** the server runtime spawns its shard replica, as a
+  child process by default, and the shard replica accepts clients. There is no gateway until M9 (slice 5, C-2).
+  **Client:** `KnowledgeClient.connect(address)`, which answers the same `Engine` an embedded engine does.
+- **The protocol** is `knowledge-wire`'s intrabuf records, named `knowledge.wire.<Record>`. Requests are `BACKWARD`
+  and replies and feed records `FULL` (slice 5, C-15), and an architecture guard holds every record to one of the two.
+  Rows, the plan IR and IDs travel in the engine's own versioned codecs, as bytes. Definitions travel as records, so
+  the server registers a schema from its definitions, and the codecs stay with the client.
+  - A golden payload of every record is read back by each build, so a record whose structure drifts is caught.
+  - The rules for which builds must interoperate wait for the first release.
+- **What a link carries in one message:** up to the runtime's frame of 64 MiB over TCP and UDS. A page of a scan or
+  a query holds 1,000 rows, and stops early once its rows pass 16 MiB, so the largest page, with a row of the largest
+  size a commit can hold, still fits.
+- **Not built:** the Postgres wire protocol and JDBC (§17 Q4).
 - **Compatibility:** JDBC driver and/or the Postgres wire protocol, for existing tools. Later; see §17.
 
 ---
@@ -896,12 +1016,14 @@ enforces it. Modules fall into three layers, and only the top two ever depend on
 
 **Daemons and wire** (depend on `vexelray-runtime`): `knowledge-shard-runtime` (the step and status daemons,
 `ShardStarter`, `Wake`, `ShardStatus`; slice R), `knowledge-shard-replica` (the shard-replica runtime's entry; slice
-R), `knowledge-acceptance` (the acceptance workloads as daemons, and their runtime's entry), `knowledge-gateway`,
-`knowledge-index-node`, `knowledge-wire` (intrabuf messages), `knowledge-client`. Each runtime entry is in a module of
-its own: the runtime's processor compiles one per compilation.
+R; with `Sessions` and `Feeds` from slice 5), `knowledge-acceptance` (the acceptance workloads as daemons, and their
+runtime's entry), `knowledge-wire` (the protocol's intrabuf records; slice 5), `knowledge-client` (the client runtime
+and `ClientEngine`, naming no server code; slice 5), and later `knowledge-gateway` and `knowledge-index-node`. Each
+runtime entry is in a module of its own: the runtime's processor compiles one per compilation.
 
-**Deployables and checks:** `knowledge-embedded`, `knowledge-server` (the server runtime and the one binary; slice
-R), `knowledge-workload` (the native acceptance binary; slice R), `knowledge-architecture` (guards, test scope).
+**Deployables and checks:** `knowledge-embedded` (a server and its client in the application's JVM; slice 5),
+`knowledge-server` (the server runtime and the one binary; slice R), `knowledge-workload` (the native acceptance
+binaries, and the server's; slices R and 5), `knowledge-architecture` (guards, test scope).
 
 ---
 
@@ -918,7 +1040,7 @@ with its own plan in `docs/plans/`:
 | **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md) |
 | **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
 | **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md) |
-| **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06. The gateway runtime moves to M9 (its C-2) |
+| **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06, built by 2026-12-17 (§7.2, §8, §11.0, §11.4 and §13, *As built in slice 5*). The latency bounds (its C-16) are still to be set. The gateway runtime moves to M9 (its C-2) |
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; with or after M6 (slice 5, C-1) | Not planned yet |
 
 | # | Milestone | Done when |
@@ -1040,7 +1162,8 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 8. **Untrusted clients and streaming.** May untrusted clients use streamed micro-commits, and with what limits?
    *Decided for slice 5 (2026-12-06, its C-12):* yes, with server timestamps only, and at most
    `knowledge.stream.inflight` (1,000) micro-commits per session without an outcome. Every session is untrusted
-   until M6, which turns the limit into one per role.
+   until M6, which turns the limit into one per role. *Built in slice 5:* a stamp or trusted snapshot from a session is
+   refused, and the client never sends past the limit.
 9. **Intrabuf on disk.** Use intrabuf for log and segment records (§9), or a hand-written format there and intrabuf
    only on the wire? Depends on how its compatibility modes hold up over many releases of stored data.
    *Provisional: hand-written formats in slice 1.*
@@ -1082,7 +1205,11 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     Later, gateways lease blocks of IDs to their clients.* *Decided for slice 5 (2026-12-06, its C-11):* a client's
     session leases blocks of IDs per classifier (256 by default), which the shard's generator allocates when asked,
     so an insert costs no round trip. A block not used up is a gap, like an abort's. With no gateway until M9, the
-    session holds the lease.
+    session holds the lease. *Built in slice 5:* the client asks for the next block once half of one is used. The
+    server keeps no lease: an allocated ID is unused until written, whoever writes it, and the server reads before
+    writing a new one, so a client cannot overwrite a row by passing its ID as new. So a block outlives a lost link.
+    An insert does not wait for its answer; the transaction's next call, or its commit, waits for every such answer
+    first.
 19. **Finding a hierarchical entity by ID alone (§3.3).** An ID index per hierarchical type, as provisional, or IDs
     that carry their root so the path can be found without one? *Provisional (slice 2): the ID index, unique,
     maintained in the writing transaction.*
