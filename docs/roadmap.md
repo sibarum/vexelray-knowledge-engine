@@ -17,14 +17,13 @@ Distribution (M8 on) is designed in throughout, and switched on afterwards.
 | [3](plans/slice-3-graph.md) | M4 | Edge entities, graph declarations, hops and bounded reach | ✅ Done |
 | [4](plans/slice-4-vectors.md) | M5 | Embedding versions, scoring modes, flat search and HNSW | ✅ Done |
 | [R](plans/slice-R-runtime.md) | — | The shard on `vexelray-runtime` daemons; the server runtime | ✅ Done |
-| [5](plans/slice-5-server.md) | M7, first half | The wire, sessions, the client, embedded mode, changefeeds, micro-commits | ✅ Built; latency bounds still to be set |
+| [5](plans/slice-5-server.md) | M7, first half | The wire, sessions, the client, embedded mode, changefeeds, micro-commits | ✅ Done |
 | 6 | M7, second half | Priority transactions, asynchronous embedding versions | Not planned yet |
 | — | M6 | Authentication and authorisation | Not planned yet |
 
 ## Next: finishing the MVP
 
 **Slice 5 wrap-up**
-- Set the latency bounds (slice 5's C-16) from the measured numbers.
 - Gaps G7–G9 in `vexelray-runtime`, found while building slice 5.
 
 **M6: authentication and authorisation** ([architecture.md §12](architecture.md#12-authentication-and-authorisation))

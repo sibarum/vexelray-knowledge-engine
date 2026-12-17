@@ -33,14 +33,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * default settings on a real directory, so a commit forces the log; all are open at once and measured in alternating
  * rounds, as {@link ClientLatencyTest} is.
  *
- * <p>C-16: measured before bounded. The numbers are printed for the plan; the bound, C-16's first guess being "at least
- * as fast as 16 threads in process", is the author's. Until then this test holds only that every commit commits.
+ * <p>C-16, ruled 2026-12-17: every round of a stream through the client at least half the slowest one measured (plan
+ * §10, W4): {@link #STREAM_VM} commits/s over in-VM and {@link #STREAM_TCP} over TCP. Each is a system property, for a
+ * slower machine.
  */
 final class StreamThroughputTest {
 
     static final int COMMITS = Integer.getInteger("knowledge.stream.commits", 10_000);
     static final int THREADS = 16;
     static final int ROUNDS = Integer.getInteger("knowledge.stream.rounds", 3);
+
+    /** C-16's bounds, in commits/s: half the slowest round measured, 9,200 and 10,400. */
+    static final int STREAM_VM = Integer.getInteger("knowledge.stream.vm", 4_600);
+    static final int STREAM_TCP = Integer.getInteger("knowledge.stream.tcp", 5_200);
 
     static final TableDef ITEM = TableDef.builder("item")
             .column("name", ColumnType.TEXT).notNull()
@@ -126,5 +131,11 @@ final class StreamThroughputTest {
         System.out.println("[stream] " + COMMITS + " commits of one row: " + THREADS + " threads in process "
                 + show(inThreads) + "; a stream in process " + show(inStream) + "; a stream through the client over"
                 + " in-VM " + show(overVm) + "; over loopback TCP " + show(overTcp));
+        double slowestVm = COMMITS / overVm.stream().mapToDouble(Double::doubleValue).max().orElseThrow();
+        double slowestTcp = COMMITS / overTcp.stream().mapToDouble(Double::doubleValue).max().orElseThrow();
+        assertTrue(slowestVm >= STREAM_VM, "a stream over in-VM at " + STREAM_VM + " commits/s or more: "
+                + show(overVm));
+        assertTrue(slowestTcp >= STREAM_TCP, "a stream over TCP at " + STREAM_TCP + " commits/s or more: "
+                + show(overTcp));
     }
 }

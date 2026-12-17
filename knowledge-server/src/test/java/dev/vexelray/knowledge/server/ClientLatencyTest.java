@@ -27,14 +27,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * the log; all are open at once and measured in alternating rounds, as slice R's {@code CommitLatencyTest} is, so a
  * stall of the disk lands on both.
  *
- * <p>C-16: measured before bounded. The numbers are printed for the plan, and the bounds are the author's, from
- * them; until then this test holds only that every commit commits and every read finds its row.
+ * <p>C-16, ruled 2026-12-17: each median through the client within twice the worst one measured (plan §10, W2 and
+ * W3). A point read: {@link #READ_VM} over in-VM and {@link #READ_TCP} over TCP. A lone commit: {@link #COMMIT_VM}
+ * and {@link #COMMIT_TCP}. The engine in its own runtime is slice R's to bound. Each bound is a system property, in
+ * nanoseconds, for a slower machine.
  */
 final class ClientLatencyTest {
 
     static final int EACH = Integer.getInteger("knowledge.latency.each", 1_000);         // per round
     static final int WARM = Integer.getInteger("knowledge.latency.warm", 200);
     static final int ROUNDS = Integer.getInteger("knowledge.latency.rounds", 3);
+
+    /** C-16's bounds on the medians, in nanoseconds: twice the worst measured, 0.071, 0.077, 1.74 and 1.73 ms. */
+    static final long READ_VM = Long.getLong("knowledge.latency.read.vm", 142_000);
+    static final long READ_TCP = Long.getLong("knowledge.latency.read.tcp", 154_000);
+    static final long COMMIT_VM = Long.getLong("knowledge.latency.commit.vm", 3_480_000);
+    static final long COMMIT_TCP = Long.getLong("knowledge.latency.commit.tcp", 3_460_000);
 
     static final TableDef ITEM = TableDef.builder("item")
             .column("name", ColumnType.TEXT).notNull()
@@ -96,6 +104,18 @@ final class ClientLatencyTest {
             return sorted[sorted.length * percent / 100];
         }
 
+        long commitMedian() {
+            long[] c = commits.clone();
+            java.util.Arrays.sort(c);
+            return at(c, 50);
+        }
+
+        long readMedian() {
+            long[] r = reads.clone();
+            java.util.Arrays.sort(r);
+            return at(r, 50);
+        }
+
         String show() {
             long[] c = commits.clone();
             long[] r = reads.clone();
@@ -141,8 +161,15 @@ final class ClientLatencyTest {
                 tr.add(reads(t, tIds));
             }
         }
+        Numbers vm = measure(cc, cr);
+        Numbers overTcp = measure(tc, tr);
         String report = "in its own runtime: " + measure(dc, dr).show() + "; through the client over in-VM: "
-                + measure(cc, cr).show() + "; through the client over loopback TCP: " + measure(tc, tr).show();
+                + vm.show() + "; through the client over loopback TCP: " + overTcp.show();
         System.out.println("[latency] " + report);
+        assertTrue(vm.readMedian() <= READ_VM, "a read over in-VM within " + READ_VM / 1e6 + " ms: " + report);
+        assertTrue(overTcp.readMedian() <= READ_TCP, "a read over TCP within " + READ_TCP / 1e6 + " ms: " + report);
+        assertTrue(vm.commitMedian() <= COMMIT_VM, "a commit over in-VM within " + COMMIT_VM / 1e6 + " ms: " + report);
+        assertTrue(overTcp.commitMedian() <= COMMIT_TCP,
+                "a commit over TCP within " + COMMIT_TCP / 1e6 + " ms: " + report);
     }
 }

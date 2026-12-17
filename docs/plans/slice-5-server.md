@@ -1,7 +1,7 @@
 # Slice 5: the server and its client
 
-Status: **built** 2026-12-17: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
-W0 to W7 are done (§10). §1 holds, except that item 6's latency bounds wait for the author (C-16). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+Status: **done** 2026-12-17: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
+W0 to W7 are done (§10), and §1 holds; C-16's bounds were set by the author on 2026-12-17. This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
 an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -121,7 +121,7 @@ modules know the runtime. In addition:
 
 **Ruled as recommended** (the author, 2026-12-06): each row's right-hand column is now the decision. Those that change
 architecture.md are carried into it: C-1 into §15, C-2 into §11.0 and §15, C-11 into §17 Q18, and C-12 into §17 Q8.
-C-16's bounds are still to be set, by the author, from the numbers W2 and W3 measure.
+C-16's bounds were set by the author on 2026-12-17, at twice the measured numbers (its row).
 
 | | Question | Decision |
 |---|---|---|
@@ -140,7 +140,7 @@ C-16's bounds are still to be set, by the author, from the numbers W2 and W3 mea
 | **C-13** | How registration crosses a link. A `Schema` holds codecs, which are code. | **As data.** The client sends the schema's `TableDef`s, `GraphDef`s and `EmbeddingDef`s, and the server registers from them. `Shard.register` is split so its checks take definitions only, which they nearly do already. The codecs stay in the client, which encodes entities to rows and decodes them back. `Result<T>` is decoded client-side from the rows a query returns. |
 | **C-14** | Large results: a scan or query may not fit one message. | **Pages.** A `RowCursor` and a query result arrive in pages of `knowledge.client.page` rows (1,000), each fetched by an ask as the cursor reaches it, at the transaction's snapshot. Closing the cursor releases the server's state. A query's `maxRows` bound still applies on the server. |
 | **C-15** | The wire's compatibility (architecture.md §13). | **`BACKWARD` for requests and `FULL` for replies and feed records**, names under `knowledge.wire.`. A client and server one build apart understand each other, and two further apart are refused at connect, by intrabuf's fingerprint, before anything is decoded. The rules for which builds must interoperate wait for the first release. |
-| **C-16** | The latency bounds of §1 item 6. | **Measured before bounded**, as R-6's frame was. W2 measures over in-VM and W3 over loopback TCP. The bounds written into the tests are then the author's, from those numbers. A first guess, for scale: in-VM within 0.2 ms of in-process per ask, and a micro-commit stream at least as fast as 16 threads in process. |
+| **C-16** | The latency bounds of §1 item 6. | **Measured before bounded**, as R-6's frame was. W2 measures over in-VM and W3 over loopback TCP. The bounds written into the tests are then the author's, from those numbers. A first guess, for scale: in-VM within 0.2 ms of in-process per ask, and a micro-commit stream at least as fast as 16 threads in process. **Ruled 2026-12-17, at twice the measured numbers:** through the client, each median within twice the worst measured (a point read 0.142 ms over in-VM and 0.154 ms over TCP; a lone commit 3.48 ms and 3.46 ms), and every round of a stream at least half the slowest measured (4,600 commits/s over in-VM, 5,200 over TCP). `ClientLatencyTest` and `StreamThroughputTest` assert them; each is a system property for a slower machine. |
 
 ---
 
@@ -745,6 +745,12 @@ As built in W7 (2026-12-17), which is done:
   - The trusted-snapshot case now checks the refusal on the client's hosts, and the window in process.
 - **The slice:** §1 holds, except that item 6's numbers are measured and not yet bounded (C-16). Those bounds are the
   author's to set.
+- **C-16 ruled** (the author, 2026-12-17): at twice the measured numbers. The tests now hold each median through the
+  client within twice the worst median measured: a point read 0.142 ms over in-VM and 0.154 ms over TCP, a lone
+  commit 3.48 ms and 3.46 ms; and every round of a stream at least half the slowest measured, 4,600 commits/s over
+  in-VM and 5,200 over TCP. Each bound is a system property (`knowledge.latency.read.vm` and the like), for a slower machine.
+  Four runs after: read medians 0.039 to 0.073 ms, commit medians 1.38 to 1.77 ms, and the slowest stream round
+  6,572 commits/s over in-VM and 7,587 over TCP. So §1 holds whole.
 
 
 ---

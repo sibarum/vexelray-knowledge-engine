@@ -529,7 +529,8 @@ A bidirectional stream on one session:
   | One stream through the client over in-VM | 9,200 to 17,700 |
   | One stream through the client over loopback TCP | 10,400 to 15,200 |
 
-  A client's stream runs at about half an in-process one. The difference is the one `Sessions` thread, which
+  Bounded (slice 5, C-16, at twice the measured numbers): every round through the client at least 4,600 commits/s
+  over in-VM and 5,200 over TCP. A client's stream runs at about half an in-process one. The difference is the one `Sessions` thread, which
   decodes, checks and applies every micro-commit.
 
 ### 7.3 Priority transaction
@@ -717,7 +718,9 @@ detail):
   | Through the client over loopback TCP | 0.067 to 0.077 ms | 1.63 to 1.73 ms |
 
   So a request costs about 0.04 ms over in-VM and 0.07 ms over loopback TCP. A commit is the log's force, and is no
-  slower through the client. Streams are in §7.2. The bounds the tests hold these to are the author's to set.
+  slower through the client. Streams are in §7.2. **Bounded** (C-16, ruled 2026-12-17, at twice the measured
+  numbers): the tests hold each median through the client to twice the worst measured, a read to 0.142 ms over
+  in-VM and 0.154 ms over TCP and a commit to 3.48 ms and 3.46 ms.
 - **Shown by:**
   - the slice 1–4 suites a third time, each engine a client over in-VM, and three of them over TCP;
   - a link cut ten times at random points under interactive transactions and under streams, losing nothing;
@@ -1040,7 +1043,7 @@ with its own plan in `docs/plans/`:
 | **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md) |
 | **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
 | **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md) |
-| **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06, built by 2026-12-17 (§7.2, §8, §11.0, §11.4 and §13, *As built in slice 5*). The latency bounds (its C-16) are still to be set. The gateway runtime moves to M9 (its C-2) |
+| **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06, built by 2026-12-17 (§7.2, §8, §11.0, §11.4 and §13, *As built in slice 5*). Its latency bounds (C-16) were set 2026-12-17, at twice the measured numbers. The gateway runtime moves to M9 (its C-2) |
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; with or after M6 (slice 5, C-1) | Not planned yet |
 
 | # | Milestone | Done when |
