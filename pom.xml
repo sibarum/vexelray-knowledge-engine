@@ -67,6 +67,8 @@
         <module>knowledge-server</module>
         <!-- The workload's daemons and its shard runtime's entry, which lists ShardStarter and the workload. -->
         <module>knowledge-acceptance</module>
+        <!-- A server and its client in an application's own JVM (slice 5 plan §6.6). -->
+        <module>knowledge-embedded</module>
         <!-- The acceptance binary: a server that spawns the workload's shard runtime. In a module of its own, as the
              runtime compiles one entry per compilation (G7); -Pnative builds it with empty reachability config. -->
         <module>knowledge-workload</module>
@@ -191,6 +193,11 @@
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-server</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-embedded</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

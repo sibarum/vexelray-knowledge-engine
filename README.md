@@ -10,7 +10,7 @@ built from it change in one atomic commit. Built as a network of portable daemon
 - [docs/plans/slice-3-graph.md](docs/plans/slice-3-graph.md): the third slice, the graph, done.
 - [docs/plans/slice-4-vectors.md](docs/plans/slice-4-vectors.md): the fourth slice, vectors, done.
 - [docs/plans/slice-R-runtime.md](docs/plans/slice-R-runtime.md): slice R, the shard on `vexelray-runtime` daemons, done.
-- [docs/plans/slice-5-server.md](docs/plans/slice-5-server.md): slice 5, the server and its client, planned.
+- [docs/plans/slice-5-server.md](docs/plans/slice-5-server.md): slice 5, the server and its client, in progress (W0 to W6 done).
 - [proofs/](proofs/README.md): Lean proofs of the commit protocol and clock bounds, and an executable model of it.
 
 ## Status
@@ -63,6 +63,6 @@ repository first, each with `mvn install`: `vexelray-build` (the `identify` and 
 
 ```
 mvn verify              # every module's tests and the architecture guards
-mvn -Pnative verify     # also builds knowledge-workload, the acceptance binary, natively and runs it
+mvn -Pnative verify     # also builds the acceptance binaries and the server natively, and runs them
 mvn verify -pl knowledge-txn -Dtest=DifferentialTest "-Dknowledge.lean=<absolute path to proofs/>"   # against the Lean model
 ```

@@ -52,12 +52,14 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
                 <configuration>
-                    <!-- The intrabuf processor writes Wake's codec, which a runtime's wiring names. The runtime's
-                         processor is not run here (slice 5, G6): it refuses a daemon that hears with a Peer in a module
-                         with no entry, as if it were a runtime with no accept end, so Sessions could not be compiled.
-                         Each runtime that lists these parts checks them all as it compiles its entry. Put back once
-                         the runtime checks a library of parts as the incomplete program it is. -->
+                    <!-- The intrabuf processor writes Wake's codec, which a runtime's wiring names. The runtime's checks
+                         these parts as a library, with no entry; each runtime that lists them checks them again. -->
                     <annotationProcessorPaths>
+                        <path>
+                            <groupId>dev.vexelray.runtime</groupId>
+                            <artifactId>vexelray-runtime-processor</artifactId>
+                            <version>${vexelray.runtime.version}</version>
+                        </path>
                         <path>
                             <groupId>sibarum.intrabuf</groupId>
                             <artifactId>intrabuf-processor</artifactId>

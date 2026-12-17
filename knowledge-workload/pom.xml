@@ -21,6 +21,8 @@
 
     <properties>
         <native.image>knowledge-workload</native.image>
+        <native.server>knowledge-server</native.server>
+        <native.client>knowledge-client-workload</native.client>
     </properties>
 
     <dependencies>
@@ -32,6 +34,15 @@
             <!-- The server's Supervisor, which prints the shard's status and the link's state. -->
             <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-server</artifactId>
+        </dependency>
+        <dependency>
+            <!-- The client acceptance binary's engines (slice 5 plan W6). -->
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-client</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-embedded</artifactId>
         </dependency>
         <dependency>
             <groupId>dev.vexelray.runtime</groupId>
@@ -90,6 +101,30 @@
                                     <goal>compile-no-fork</goal>
                                 </goals>
                             </execution>
+                            <!-- The server's binary and the client's (slice 5 plan §1 item 8), built here, where
+                                 they are run against each other. -->
+                            <execution>
+                                <id>build-native-server</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>compile-no-fork</goal>
+                                </goals>
+                                <configuration>
+                                    <imageName>${native.server}</imageName>
+                                    <mainClass>dev.vexelray.knowledge.server.Server</mainClass>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>build-native-client</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>compile-no-fork</goal>
+                                </goals>
+                                <configuration>
+                                    <imageName>${native.client}</imageName>
+                                    <mainClass>dev.vexelray.knowledge.workload.ClientWorkload</mainClass>
+                                </configuration>
+                            </execution>
                         </executions>
                         <configuration>
                             <imageName>${native.image}</imageName>
@@ -119,6 +154,8 @@
                                     </includes>
                                     <systemPropertyVariables>
                                         <native.binary>${project.build.directory}/${native.image}</native.binary>
+                                        <native.server>${project.build.directory}/${native.server}</native.server>
+                                        <native.client>${project.build.directory}/${native.client}</native.client>
                                     </systemPropertyVariables>
                                 </configuration>
                             </execution>

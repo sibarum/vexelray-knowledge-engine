@@ -1,0 +1,150 @@
+package dev.vexelray.knowledge.workload;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The client acceptance binary against the server binary (slice 5 plan §1 item 8), each given as its command: the
+ * workload over UDS and TCP and embedded, and the kill test with the writer in the client's process.
+ */
+final class Clients {
+
+    private Clients() {
+    }
+
+    /** The server binary, running with its shard as a child process, and what it has printed. */
+    record Server(Process process, Kill.Output output, String at) implements AutoCloseable {
+
+        /** Starts it on {@code dir}, listening at {@code at}, and waits for its shard to open. */
+        static Server start(List<String> program, Path dir, String at) throws Exception {
+            List<String> command = new ArrayList<>(program);
+            // A small memtable, so a run flushes and compacts, as the workload's own settings have it do.
+            command.addAll(List.of("--knowledge.dir=" + dir, "--accept.clients.address=" + at,
+                    "--knowledge.store.memtableBytes=32768", "--knowledge.store.blockBytes=2048"));
+            Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
+            Server s = new Server(p, new Kill.Output(p), at);
+            try {
+                while (!s.output.next().startsWith("shard shard OPEN")) {
+                    // its log, and the link's states
+                }
+            } catch (Throwable t) {
+                s.close();
+                throw t;
+            }
+            return s;
+        }
+
+        /** Kills the server and its shard: the next server on the directory recovers. */
+        @Override
+        public void close() throws Exception {
+            List<ProcessHandle> tree = new ArrayList<>(process.descendants().toList());
+            tree.add(process.toHandle());
+            tree.forEach(ProcessHandle::destroyForcibly);
+            for (ProcessHandle p : tree) {
+                p.onExit().get(1, TimeUnit.MINUTES);
+            }
+        }
+    }
+
+    /** A new address over {@code over}, nobody's yet. A socket's path is kept short: some systems allow 100 bytes. */
+    static String address(String over) throws IOException {
+        if (over.equals("uds")) {
+            return "uds:" + Path.of(System.getProperty("java.io.tmpdir"), "kcw-" + ProcessHandle.current().pid() + "-"
+                    + Long.toString(System.nanoTime(), 36) + ".sock");
+        }
+        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            return "tcp:127.0.0.1:" + s.getLocalPort();
+        }
+    }
+
+    /** Runs one phase, which must print its result and exit 0 within two minutes. Answers what it found. */
+    static String run(List<String> client, String engine, String part, String phase) throws Exception {
+        List<String> command = new ArrayList<>(client);
+        command.addAll(List.of(engine, part, phase));
+        Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(p.waitFor(2, TimeUnit.MINUTES), "the client did not finish");
+        assertEquals(0, p.exitValue(), part + " " + phase + " on " + engine + ":\n" + out);
+        String prefix = "ok " + part + " " + phase + " ";
+        return out.lines().filter(l -> l.startsWith(prefix)).findFirst()
+                .orElseThrow(() -> new AssertionError("no result line for " + part + " " + phase + ":\n" + out))
+                .substring(prefix.length());
+    }
+
+    /** Every part's three phases, each part on its own shard, each phase on a server started since the last. */
+    static void runsTheWorkload(List<String> server, List<String> client, Path dir, String over) throws Exception {
+        for (var part : WorkloadTest.FOUND.entrySet()) {
+            for (int phase = 1; phase <= 3; phase++) {
+                try (Server s = Server.start(server, dir.resolve(part.getKey()), address(over))) {
+                    assertEquals(part.getValue().get(phase - 1),
+                            run(client, s.at(), part.getKey(), Integer.toString(phase)));
+                }
+            }
+        }
+    }
+
+    /** The same with no server: each phase an embedded engine in the client's process. */
+    static void runsTheWorkloadEmbedded(List<String> client, Path dir) throws Exception {
+        for (var part : WorkloadTest.FOUND.entrySet()) {
+            for (int phase = 1; phase <= 3; phase++) {
+                assertEquals(part.getValue().get(phase - 1), run(client, "embedded:" + dir.resolve(part.getKey()),
+                        part.getKey(), Integer.toString(phase)));
+            }
+        }
+    }
+
+    /**
+     * Slice R's kill test with the writer in the client's process, killed instead of the shard. Each round a client
+     * commits as fast as it can and is killed; the server stays up, and the next client numbers on from what survived.
+     * Then the check, through a client, finds every acknowledged row in whole commits, on that server and on one
+     * started again on its files.
+     */
+    static void killAndVerify(List<String> server, List<String> client, Path dir, String over, int kills, int acks)
+            throws Exception {
+        long lastAcked = -1;
+        try (Server s = Server.start(server, dir, address(over))) {
+            for (int round = 0; round < kills; round++) {
+                List<String> write = new ArrayList<>(client);
+                write.addAll(List.of(s.at(), "kill", "write"));
+                Process p = new ProcessBuilder(write).redirectErrorStream(true).start();
+                Kill.Output out = new Kill.Output(p);
+                try {
+                    for (int seen = 0; seen < acks; ) {
+                        String line = out.next();
+                        assertTrue(!line.startsWith("failed"), out::printed);
+                        if (line.startsWith("acked ")) {
+                            long n = Long.parseLong(line.substring("acked ".length()));
+                            assertTrue(n > lastAcked, n + " acknowledged after " + lastAcked);
+                            lastAcked = n;
+                            seen++;
+                        }
+                    }
+                } finally {
+                    p.destroyForcibly();                    // mid-workload: it is committing as fast as it can
+                    assertTrue(p.waitFor(1, TimeUnit.MINUTES), "the client did not die");
+                }
+                assertTrue(s.process().isAlive(), () -> "the server went with its client:\n" + s.output().printed());
+            }
+            verify(client, s.at(), lastAcked);
+            assertEquals(1, s.output().printed().lines().filter(l -> l.startsWith("shard shard OPEN")).count(),
+                    "the shard never restarted");
+        }
+        try (Server s = Server.start(server, dir, address(over))) {
+            verify(client, s.at(), lastAcked);
+        }
+    }
+
+    private static void verify(List<String> client, String at, long lastAcked) throws Exception {
+        long rows = Long.parseLong(run(client, at, "kill", "verify"));
+        assertTrue(rows >= lastAcked + 1, rows + " rows, but " + (lastAcked + 1) + " were acknowledged");
+    }
+}

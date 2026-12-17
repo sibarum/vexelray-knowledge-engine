@@ -23,7 +23,8 @@ import java.util.TreeSet;
 
 /**
  * The acceptance workload (slice 1 plan §8.4, slice 2 plan §1.2, slice 3 plan §1.2, slice R plan §6.5), grown with each
- * slice, run by {@link WorkloadDaemon} on the engine of a shard-replica runtime. Each part is a shard of its own and
+ * slice, run by {@link WorkloadDaemon} on the engine of a shard-replica runtime, and by a
+ * client on an engine over a link or embedded (slice 5 plan §1 items 3 and 8). Each part is a shard of its own and
  * runs in phases, each phase on a shard restarted since the last, as an operator restarts it:
  *
  * <ul>
@@ -60,7 +61,7 @@ public final class Workload {
     }
 
     /** One phase of {@code part}, answering what it found, for the result line. */
-    static String phase(Engine e, String part, int phase) {
+    public static String phase(Engine e, String part, int phase) {
         return switch (part) {
             case "things" -> things(e, phase);
             case "entities" -> EntityWorkload.phase(e, phase);
@@ -150,13 +151,13 @@ public final class Workload {
      * durable. Killing it at any moment must leave every acknowledged row, and no part of a commit. A writer restarted
      * on the same shard numbers on from what survived.
      */
-    static final class Writer {
+    public static final class Writer {
         private final Engine engine;
         private final Ref<Customer> customer;
         private final Ref<Product> product;
         private long next;
 
-        Writer(Engine engine) {
+        public Writer(Engine engine) {
             this.engine = engine;
             if (engine.table("seq").isEmpty()) {
                 check(engine.ddl(Ddl.createTable(SEQ)));
@@ -167,7 +168,7 @@ public final class Workload {
             this.product = p[0];
         }
 
-        long batch() {
+        public long batch() {
             try (Txn t = engine.begin(TxnOptions.snapshot())) {
                 for (int k = 0; k < BATCH; k++) {
                     t.insert("seq", Row.of(next + k));

@@ -1,7 +1,7 @@
 # Slice 5: the server and its client
 
 Status: **in progress**: drafted 2026-12-06, its decisions ruled as recommended by the author the same day (§4).
-W0 to W5 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
+W0 to W6 are done (§10). This is the first half of M7 in [architecture.md](../architecture.md) §15 (C-1 below):
 an application talks to the engine over a link, in its own JVM or across a network. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -155,8 +155,8 @@ that covers all four. **Ruled A and built in the runtime the same day**; what ea
 | **G2** | **Replies to a caller outside parts.** The application's threads call `Txn.get` and wait. Those threads are not daemons, and the runtime's asks are made by parts. | Probably nothing to build. The client daemon sends on behalf of an outside caller and completes a `CompletableFuture` keyed by request id when the reply arrives. A `Sender` is already safe from any thread. Shown in W2. If it needs a runtime API (an "ask from outside" end), that goes to the runtime as G1 does. |
 | **G3** | **A bounded outbox per peer.** A feed must not let one slow client fill the server's memory. `Outbox` bounds a spawn link. | Check that an accepted link gets the same bound, and that overflowing it is reported to the sender (C-9) rather than blocking it. |
 | **G4** | **Message size.** A page of rows, or a large IR, may be larger than elektro-Q sends in one message. | Find the limit in W1. If it is below a page, either the runtime fragments, or pages are sized to fit. The runtime is the better place. |
-| **G5** | **A runtime launched in the background, in process** (found in W2). `Headless` blocks its caller; `Runtimes`, which does not, is a test harness. | `KnowledgeClient.connect` waits for it. Until then the caller launches the client runtime and hands it to `ClientEngine.over`. Raised with the runtime after its refactor. |
-| **G6** | **The processor's peer check in a library** (found in W2). A daemon taking a `Peer`, compiled with no entry, is refused for want of an accept end. | A fault in Q23's own commit. `knowledge-shard-runtime` is compiled without the processor until the runtime is fixed, after its refactor. |
+| **G5** | **A runtime launched in the background, in process** (found in W2). `Headless` blocks its caller; `Runtimes`, which does not, is a test harness. | **Built in W6:** the runtime's `Background`, which `KnowledgeClient.connect` uses. Until then the caller launched the client runtime and handed it to `ClientEngine.over`. |
+| **G6** | **The processor's peer check in a library** (found in W2). A daemon taking a `Peer`, compiled with no entry, is refused for want of an accept end. | A fault in Q23's own commit. **Fixed in W6**, in the runtime: `knowledge-shard-runtime` is compiled with its processor again. |
 | **G7** | **A lane for a session's long reads** (found in W3). A `@Job` takes only messages, deeply immutable, and only a daemon may answer a `Peer`, so a query cannot be handed to a lane with the open transaction it reads in. | Queries and scans run on the `Sessions` daemon's thread, and a long one holds up the other sessions. Raised with the runtime after its refactor, with G5 and G6. |
 | **G8** | **The address an accept end bound** (found in W3). Given `tcp:<host>:0`, the end listens at a port the system picks and logs it, but the runtime's parts cannot read it. | Tests choose a free port first. A server meant to be found is given its port. Raised with G7. |
 | **G9** | **An overflow a daemon can hear** (found in W5). A record a peer's link cannot take is refused and reported as an `Overflow`, which is not an intrabuf record, so a daemon cannot subscribe to it. | Feeds number their records, and the client finds a refused one by the gap. Raised with G7. |
@@ -688,6 +688,45 @@ As built in W5 (2026-12-08), which is done:
     `feed_seam` composes it, the log at the subscribe then what it gained, and the watermark as the highest timestamp
     `canRead` allows. The Java opens taps on a `FeedLog` fed by the sequencer. 2,000 histories, the same line for line,
     feeds read between a batch's decision and its force included.
+As built in W6 (2026-12-17), which is done:
+
+- **G5 and G6, built in the runtime** (`vexelray-runtime` `0fa87b8`, on its `develop`):
+  - `Background.launch(wiring, within, args...)`, in its `-host`, runs a runtime on a thread of its own and returns
+    once it runs. The process stays the application's: no fault policy, no signal hook, and no exit when the runtime
+    ends. A start that fails says its status or its cause, and one that takes too long is stopped.
+  - The peer checks let a library of parts hear with a `Peer`. `knowledge-shard-runtime` is compiled with the
+    runtime's processor again.
+- **`KnowledgeClient.connect(address)`** (§6.3) launches the client runtime in the background and answers a
+  `ClientEngine`. Closing the engine closes the runtime. A second form takes the client runtime's settings. A server
+  that does not answer, or refuses the client, is an `EngineException`.
+- **`knowledge-embedded`** (§6.6): `KnowledgeEmbedded.start(dir)`, or `start(settings)` with the server's settings as
+  its command line gives them.
+  - It launches the production server runtime with `spawn.shard.in=same`, listening at an in-VM address of its own, so
+    one JVM may hold several engines.
+  - Closing the engine closes the client, then the server, which closes the shard.
+  - **Not as drafted:** the listening setting is the runtime's `accept.clients.address`, not `knowledge.listen`.
+  - **What an application should know:** the runtimes' threads keep its JVM running until the engine is closed. A JVM
+    that exits with it open is a killed one to the shard, which recovers. The runtime's watchdog halts the process on a
+    stall, the application with it. The server's `Supervisor` prints the shard's status and the link's state to the
+    application's standard output.
+- **The client acceptance binary**, `knowledge-client-workload` (`ClientWorkload`, in `knowledge-workload`): the
+  acceptance workload on an engine at a server's address, or `embedded:<dir>`. `Workload`'s phases and the kill test's
+  writer are public for it. `-Pnative` builds it and the server's binary, `knowledge-server`, beside
+  `knowledge-workload`, all with empty reachability config.
+- **Guards:** `knowledge-embedded` joins the modules that know the runtime. It may name the server, the client and the
+  API, and nothing beneath them.
+- **Tests:**
+  - `KnowledgeEmbeddedTest` (§1 item 3): the acceptance workload, each phase on an engine started since the last; no
+    thread left after closing; two engines in one JVM; a shard that cannot open fails the start.
+  - `ClientWorkloadTest` on the JVM, and `ClientWorkloadNativeTest` on the native binaries (§1 item 8): the workload
+    against the server binary over UDS and over TCP, each phase on a server killed and started again since the last, and
+    embedded.
+  - The client kill test: three clients in turn, each killed while committing as fast as it can, against one server,
+    which stays up. Every acknowledged row is there, in whole commits, on that server and on one started again on its
+    files. Over TCP on the JVM, and over UDS and TCP natively.
+  - `mvn -Pnative verify` passes: 650 tests, 10 of them skipped.
+- **Still open:** C-16's bounds (the author's), and G7, G8 and G9 in the runtime.
+
 
 ---
 

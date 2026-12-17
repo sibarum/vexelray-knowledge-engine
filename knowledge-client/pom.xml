@@ -33,6 +33,11 @@
             <artifactId>vexelray-runtime-core</artifactId>
         </dependency>
         <dependency>
+            <!-- Background, which launches the client runtime in the application's process. -->
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-host</artifactId>
+        </dependency>
+        <dependency>
             <groupId>dev.vexelray.runtime</groupId>
             <artifactId>vexelray-runtime-link</artifactId>
         </dependency>

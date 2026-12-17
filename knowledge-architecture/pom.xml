@@ -107,6 +107,11 @@
             <artifactId>knowledge-client</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-embedded</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

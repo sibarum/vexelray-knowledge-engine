@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.acceptance.Workload;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.client.ClientEngine;
 import dev.vexelray.knowledge.client.ClientLink;
+import dev.vexelray.knowledge.embedded.KnowledgeEmbedded;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.exec.Executor;
@@ -69,7 +70,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * otherwise; guard 10, generated space metamodels obey guard 6, found by the space type they declare.
  *
  * And slice 5's (plan §9): guard 1, {@code knowledge-wire} joins the modules that know the runtime, for its
- * annotations, and so does {@code knowledge-client}, a runtime of its own; guard 2, the client names no server code, is
+ * annotations, and so do {@code knowledge-client}, a runtime of its own, and
+ * {@code knowledge-embedded}, which launches one; guard 2, the client names no server code, is
  * guard 1 over {@code knowledge-client}, which may name the protocol and the API alone; guard 3, every intrabuf record
  * in it declares BACKWARD or FULL (C-15).
  *
@@ -125,12 +127,14 @@ final class GuardsTest {
             new Module("knowledge-server", Server.class,
                     Set.of("server", "replica", "runtime", "wire", "shard", "exec", "query", "txn", "vector", "index",
                             "expr", "storage", "encoding", "time", "api")),
+            // A server and its client in one JVM (slice 5 plan §6.6): those two and the API, nothing beneath them.
+            new Module("knowledge-embedded", KnowledgeEmbedded.class, Set.of("embedded", "server", "client", "api")),
             new Module("knowledge-acceptance", Workload.class,
                     Set.of("acceptance", "runtime", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
                             "encoding", "time", "api")),
             new Module("knowledge-workload", WorkloadServer.class,
-                    Set.of("workload", "acceptance", "server", "replica", "runtime", "wire", "shard", "exec", "query",
-                            "txn", "vector", "index", "expr", "storage", "encoding", "time", "api")));
+                    Set.of("workload", "acceptance", "embedded", "client", "server", "replica", "runtime", "wire",
+                            "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time", "api")));
 
     static final String ENGINE = "dev/vexelray/knowledge/";
 
@@ -196,7 +200,8 @@ final class GuardsTest {
 
     /** The modules that know the runtime: its daemons, and the deployables built on them (slice R plan §3). */
     static final Set<String> KNOW_THE_RUNTIME = Set.of("knowledge-shard-runtime", "knowledge-shard-replica",
-            "knowledge-server", "knowledge-acceptance", "knowledge-workload", "knowledge-wire", "knowledge-client");
+            "knowledge-server", "knowledge-acceptance", "knowledge-workload", "knowledge-wire", "knowledge-client",
+            "knowledge-embedded");
 
     /** Whether a constant-pool entry names {@code pkg}: a whole package, with slashes or dots, not a prefix of one. */
     static boolean names(String entry, String pkg) {

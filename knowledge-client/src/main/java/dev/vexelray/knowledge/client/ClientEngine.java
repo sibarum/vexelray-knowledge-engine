@@ -102,8 +102,8 @@ public final class ClientEngine implements Engine {
     }
 
     /**
-     * The engine over a client runtime launched from {@code wiring}, which {@code stop} stops. Launching it is the
-     * caller's for now (slice 5 plan G5): no production API yet launches a runtime in the background in process.
+     * The engine over a client runtime launched from {@code wiring}, which {@code stop} stops: what
+     * {@link KnowledgeClient#connect(String)} answers, and what a test that launches the runtime itself uses.
      *
      * @throws IllegalStateException if the runtime has not built its link
      */

@@ -20,7 +20,12 @@ final class WorkloadNativeTest {
     Path dir;
 
     static List<String> binary() {
-        String binary = System.getProperty("native.binary");
+        return binary("native.binary");
+    }
+
+    /** The native binary whose path, without Windows' extension, is the system property {@code property}. */
+    static List<String> binary(String property) {
+        String binary = System.getProperty(property);
         Path path = Path.of(binary);
         if (!Files.exists(path)) {
             path = Path.of(binary + ".exe");
