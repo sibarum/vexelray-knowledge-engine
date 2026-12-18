@@ -13,7 +13,6 @@ import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.Ref;
-import dev.vexelray.knowledge.api.query.QueryResult;
 import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.wire.Abandon;
 import dev.vexelray.knowledge.wire.Alter;
@@ -63,13 +62,16 @@ import dev.vexelray.runtime.api.Subscribe;
 import dev.vexelray.runtime.link.LinkState;
 import dev.vexelray.runtime.link.Peer;
 import dev.vexelray.runtime.link.PeerSender;
+import sibarum.atchung.Sender;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -91,8 +93,11 @@ import java.util.function.Supplier;
  * <p>A micro-commit may carry a snapshot, a timestamp the shard has applied such as a changefeed's watermark, and is
  * then validated there ({@link Shard#beginApplied}). Changefeeds are not this daemon's but {@link Feeds}'.
  *
- * <p>Not yet as §6.2 drafts: queries and scans run on this thread, not on a query lane of their own, so a long one holds
- * up the other sessions (slice 5 plan G7: a lane cannot be handed the session's open transaction).
+ * <p><b>Queries run on the job pool</b> (slice 5 plan G7, ruled 2026-12-17), not on this thread, so a long one holds
+ * up no other session. The query and its transaction go to {@link QueryJob} in a {@link RunQuery}, on a {@code @Local}
+ * topic, and the transaction is busy until the {@link QueryRan} comes back: any other request for it is refused, as a
+ * client never sends one while it waits. One abandoned meanwhile, or whose session ends, is closed when the reply
+ * comes. Scans stay on this thread, a page at a time.
  *
  * <p>Paced back to back: a client waits for each answer, so a frame between batches would be paid on every request
  * (30 Hz, about 33 ms, by the runtime's headless pacing).
@@ -107,6 +112,8 @@ public final class Sessions {
     private static final class Session {
         final Map<Long, Txn> txns = new HashMap<>();
         final Map<Long, Cursor> cursors = new HashMap<>();
+        /** Transactions a query is running in, on the job pool: not this thread's until its reply. */
+        final Set<Long> busy = new HashSet<>();
         /** Micro-commits sent and not ended: counted down from the threads that end them. */
         final AtomicInteger streaming = new AtomicInteger();
     }
@@ -135,12 +142,14 @@ public final class Sessions {
     private final PeerSender<Streamed> streamed;
     private final SessionLimits limits;
     private final Map<Peer, Session> sessions = new HashMap<>();
+    private final Sender<RunQuery> queries;
 
     public Sessions(@Local Engine engine, @Local Shard shard, PeerSender<Done> done, PeerSender<Began> began,
                     PeerSender<Got> got, PeerSender<Inserted> inserted, PeerSender<Page> pages,
                     PeerSender<Planned> planned, PeerSender<VectorFound> vectors, PeerSender<Ended> ended,
                     PeerSender<Described> described, PeerSender<IdBlock> blocks, PeerSender<Refused> refused,
-                    PeerSender<Streamed> streamed, @Local SessionLimits limits) {
+                    PeerSender<Streamed> streamed, @Local SessionLimits limits, Sender<RunQuery> queries) {
+        this.queries = queries;
         this.engine = engine;
         this.shard = shard;
         this.done = done;
@@ -165,9 +174,13 @@ public final class Sessions {
     }
 
     private Txn txn(Peer peer, long txn) {
-        Txn t = session(peer).txns.get(txn);
+        Session s = session(peer);
+        Txn t = s.txns.get(txn);
         if (t == null) {
             throw new EngineException("no open transaction " + txn + " in this session");
+        }
+        if (s.busy.contains(txn)) {
+            throw new EngineException("transaction " + txn + " is running a query: one request at a time");
         }
         return t;
     }
@@ -191,6 +204,7 @@ public final class Sessions {
 
     private static void end(Session s) {
         s.cursors.values().forEach(Cursor::close);
+        s.busy.forEach(s.txns::remove);             // closed when their query's reply comes
         s.txns.values().forEach(t -> {
             try {
                 t.close();
@@ -352,9 +366,10 @@ public final class Sessions {
     @Subscribe(capacity = MAILBOX)
     public void abandon(Abandon a, Peer from) {
         answer(from, a.id(), done, () -> {
-            Txn t = session(from).txns.remove(a.txn());
-            if (t != null) {
-                t.close();
+            Session s = session(from);
+            Txn t = s.txns.remove(a.txn());
+            if (t != null && !s.busy.contains(a.txn())) {
+                t.close();                          // a busy one is closed when its query's reply comes
             }
             return new Done(a.id());
         });
@@ -567,12 +582,46 @@ public final class Sessions {
                         types(sc.table()))));
     }
 
+    /** Hands the query to the job pool, with its transaction, which is busy until the reply ({@link #ran}). */
     @Subscribe(capacity = MAILBOX)
     public void query(Query q, Peer from) {
-        answer(from, q.id(), pages, () -> open(from, q.id(), q.cursor(), q.page(), () -> {
-            QueryResult r = txn(from, q.txn()).query(Specs.ir(q.ir()));
-            return new ResultCursor(Specs.pages(q.id(), q.cursor(), r, q.page(), this::typesOf));
-        }));
+        RunQuery run;
+        try {
+            Session s = session(from);
+            if (s.cursors.containsKey(q.cursor())) {
+                throw new EngineException("cursor " + q.cursor() + " is already open in this session");
+            }
+            run = new RunQuery(from, q.id(), q.txn(), q.cursor(), q.page(), txn(from, q.txn()), Specs.ir(q.ir()));
+            s.busy.add(q.txn());
+        } catch (RuntimeException e) {
+            refused.send(from, Specs.refused(q.id(), e));
+            return;
+        }
+        queries.send(run);
+    }
+
+    /**
+     * A query's reply from the job pool: its transaction is the session's again, and the client is answered with the
+     * first page. One whose session ended, or whose transaction was abandoned, meanwhile is closed, and nobody told.
+     */
+    @Subscribe(capacity = MAILBOX)
+    public void ran(QueryRan r) {
+        Session s = sessions.get(r.peer());
+        boolean kept = s != null && s.busy.remove(r.txn()) && s.txns.get(r.txn()) == r.handle();
+        if (!kept) {
+            try {
+                r.handle().close();
+            } catch (RuntimeException ignored) {
+                // abandoned: nothing to tell
+            }
+            return;
+        }
+        if (r.refused() != null) {
+            refused.send(r.peer(), r.refused());
+            return;
+        }
+        answer(r.peer(), r.id(), pages, () -> open(r.peer(), r.id(), r.cursor(), r.page(),
+                () -> new ResultCursor(Specs.pages(r.id(), r.cursor(), r.result(), r.page(), this::typesOf))));
     }
 
     @Subscribe(capacity = MAILBOX)

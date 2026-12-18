@@ -48,6 +48,11 @@
                             <artifactId>vexelray-runtime-processor</artifactId>
                             <version>${vexelray.runtime.version}</version>
                         </path>
+                        <path>
+                            <groupId>dev.vexelray.knowledge</groupId>
+                            <artifactId>knowledge-vouch</artifactId>
+                            <version>${project.version}</version>
+                        </path>
                     </annotationProcessorPaths>
                 </configuration>
             </plugin>

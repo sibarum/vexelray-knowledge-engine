@@ -698,8 +698,9 @@ detail):
     transactions, cursors and ID blocks, and answers that peer alone. A commit is sent without holding its thread,
     and the outcome is sent when it is decided.
   - A `Feeds` daemon serves the changefeeds (§11.4).
-  - Queries and scans run on the `Sessions` thread, so a long one holds up the other sessions. A lane for them waits
-    on the runtime (slice 5, G7).
+  - Queries run on the runtime's job pool (`QueryJob`), handed the session's transaction on a `@Local` topic, so a
+    long one holds up no other session (slice 5, G7, after the slice). Scans run on the `Sessions` thread a page at
+    a time.
 - **The client is a runtime of its own** (C-3), `knowledge-client`: one daemon holding a connect end to `clients`.
   `KnowledgeClient.connect(address)` launches it in the application's process, in the background, and answers a
   `ClientEngine`: the `Engine` and `Txn` interfaces, each call a request with a deadline and a wait for its reply.

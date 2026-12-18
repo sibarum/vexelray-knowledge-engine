@@ -28,6 +28,7 @@ import dev.vexelray.runtime.api.Stopping;
 import dev.vexelray.runtime.api.Subscribe;
 import dev.vexelray.runtime.core.Timer;
 import dev.vexelray.runtime.link.LinkState;
+import dev.vexelray.runtime.link.Overflow;
 import dev.vexelray.runtime.link.Peer;
 import dev.vexelray.runtime.link.PeerSender;
 import sibarum.atchung.Sender;
@@ -52,10 +53,13 @@ import java.util.Set;
  * not risen.
  *
  * <p><b>Never waiting for a client</b> (C-9). The engine's feed holds a bounded buffer and is taken up again from the
- * log when it overflows. A record the client's link cannot take is refused by the runtime, not waited for: the client
- * sees the gap in the numbers, at the latest at the next watermark, and resubscribes from where it reached. The runtime
- * reports such a refusal as an {@code Overflow}, which a daemon cannot hear yet (G9), so the numbers are what tells.
- * A feed that cannot go on, its start passed out of the window say, is ended with {@link FeedLost}.
+ * log when it overflows. A record the client's link cannot take is refused by the runtime, not waited for, and
+ * reported as an {@link Overflow}, which this daemon hears (G9). Every feed of that client is then ended: what it would
+ * send next is of no use past the gap, and ending it frees what it holds, the engine's buffer and the log it replays.
+ * The client is told with {@link FeedLost}, sent again with backoff ({@link #LOST_AGAIN}) since the first may be
+ * refused too, until the client unsubscribes it, which it does on hearing one, or its link ends. A client that sees a
+ * gap in the numbers first resubscribes all the same. A feed that cannot go on, its start passed out of the window say,
+ * is ended with {@link FeedLost} too.
  *
  * <p>Its own daemon, not {@link Sessions}': it wakes itself, and that needs a frame to pace it, where {@code Sessions}
  * runs back to back. A frame of a millisecond costs a feed at most that.
@@ -68,6 +72,22 @@ public final class Feeds {
 
     /** The most records sent of one feed in one round. */
     static final int BURST = 256;
+
+    /** The longest wait between two {@link FeedLost} for a feed ended by an overflow, until its client unsubscribes. */
+    static final Duration LOST_AGAIN = Duration.ofSeconds(10);
+
+    /** A feed ended for an overflow, until its client says it heard: what to tell it again, and when. */
+    private static final class Ended {
+        final FeedLost lost;
+        long gapNanos;
+        long nextNanos;
+
+        Ended(FeedLost lost, long gapNanos, long now) {
+            this.lost = lost;
+            this.gapNanos = gapNanos;
+            this.nextNanos = now;
+        }
+    }
 
     /** One client's feed: the engine's, the number of its next record, and its last watermark sent. */
     private static final class Feed {
@@ -94,6 +114,7 @@ public final class Feeds {
     private final Duration every;
     private Timer.Scheduled tick;
     private final Map<Peer, Map<Long, Feed>> feeds = new HashMap<>();
+    private final Map<Peer, Map<Long, Ended>> ended = new HashMap<>();
     /** Each table's column types this round, read once a round. */
     private final Map<String, List<ColumnType>> types = new HashMap<>();
 
@@ -128,6 +149,7 @@ public final class Feeds {
         }
         feeds.values().forEach(m -> m.values().forEach(f -> f.source.close()));
         feeds.clear();
+        ended.clear();
     }
 
     /** A client's feeds end with its link. */
@@ -141,7 +163,38 @@ public final class Feeds {
                 e.getValue().values().forEach(f -> f.source.close());
                 return true;
             });
+            ended.keySet().removeIf(p -> p.name().equals(state.runtime()));
         }
+    }
+
+    /**
+     * A record for a client was refused (G9): every feed of that client is ended, and the client told, from the next
+     * round on. A refusal of anything else is not a feed's.
+     */
+    @Subscribe(capacity = Sessions.MAILBOX)
+    public void overflow(Overflow o) {
+        String topic = o.topic();
+        if (!topic.equals(Changes.TOPIC.name()) && !topic.equals(Watermark.TOPIC.name())
+                && !topic.equals(FeedLost.TOPIC.name())) {
+            return;
+        }
+        Peer peer = null;
+        for (Peer p : feeds.keySet()) {
+            if (p.name().equals(o.peer().name())) {          // by its link's name, as {@link #link} is
+                peer = p;
+            }
+        }
+        if (peer == null) {
+            return;
+        }
+        Map<Long, Feed> mine = feeds.remove(peer);
+        long now = System.nanoTime();
+        Map<Long, Ended> theirs = ended.computeIfAbsent(peer, p -> new HashMap<>());
+        mine.forEach((no, f) -> {
+            theirs.put(no, new Ended(new FeedLost(f.seq++, no, Specs.stamp(f.source.position())), every.toNanos(),
+                    now + every.toNanos()));
+            f.source.close();
+        });
     }
 
     /** Opens feed {@code feed} of the client, answered with its start (C-8). */
@@ -170,6 +223,10 @@ public final class Feeds {
         if (f != null) {
             f.source.close();
         }
+        Map<Long, Ended> theirs = ended.get(from);
+        if (theirs != null && theirs.remove(u.feed()) != null && theirs.isEmpty()) {
+            ended.remove(from);
+        }
         done.send(from, new Done(u.id()));
     }
 
@@ -193,6 +250,15 @@ public final class Feeds {
                 }
                 if (f.watermark != null && now - f.sentNanos >= every.toNanos()) {
                     send(client.getKey(), e.getKey(), f, new FeedEvent.Watermark(f.watermark));
+                }
+            }
+        }
+        for (Map.Entry<Peer, Map<Long, Ended>> client : ended.entrySet()) {
+            for (Ended e : client.getValue().values()) {
+                if (now - e.nextNanos >= 0) {
+                    lost.send(client.getKey(), e.lost);
+                    e.gapNanos = Math.min(e.gapNanos * 2, LOST_AGAIN.toNanos());
+                    e.nextNanos = now + e.gapNanos;
                 }
             }
         }

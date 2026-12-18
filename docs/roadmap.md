@@ -23,9 +23,6 @@ Distribution (M8 on) is designed in throughout, and switched on afterwards.
 
 ## Next: finishing the MVP
 
-**Slice 5 wrap-up**
-- Gaps G7–G9 in `vexelray-runtime`, found while building slice 5.
-
 **M6: authentication and authorisation** ([architecture.md §12](architecture.md#12-authentication-and-authorisation))
 - An authenticator SPI, with built-in users (salted password hashes) and API tokens.
 - Roles and grants on databases, tables, columns, graphs and indexes.

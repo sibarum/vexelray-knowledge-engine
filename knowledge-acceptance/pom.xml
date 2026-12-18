@@ -55,6 +55,11 @@
                             <version>${vexelray.runtime.version}</version>
                         </path>
                         <path>
+                            <groupId>dev.vexelray.knowledge</groupId>
+                            <artifactId>knowledge-vouch</artifactId>
+                            <version>${project.version}</version>
+                        </path>
+                        <path>
                             <groupId>sibarum.intrabuf</groupId>
                             <artifactId>intrabuf-processor</artifactId>
                             <version>${intrabuf.version}</version>

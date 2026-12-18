@@ -149,7 +149,7 @@ final class ClientChangefeed implements Changefeed {
     void lost(FeedLost l) {
         synchronized (lock) {
             if (l.feed() == feed) {
-                drop(false);
+                drop(true);                     // unsubscribing says it heard, so the server stops retelling it
             }
         }
     }

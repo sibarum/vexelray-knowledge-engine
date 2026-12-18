@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>dev.vexelray.knowledge</groupId>
+        <artifactId>vexelray-knowledge-engine</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>knowledge-vouch</artifactId>
+
+    <description>
+        What the engine vouches for to the runtime's processor (the runtime's G7): its handles that a daemon may hand a
+        job on a @Local topic, an open transaction and what a query gives. Compile time only: on the processor path of
+        the modules that run the runtime's processor, and in no binary.
+    </description>
+
+    <dependencies>
+        <dependency>
+            <groupId>dev.vexelray.runtime</groupId>
+            <artifactId>vexelray-runtime-spi</artifactId>
+            <version>${vexelray.runtime.version}</version>
+        </dependency>
+    </dependencies>
+</project>

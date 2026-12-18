@@ -53,6 +53,9 @@
         <!-- The engine over a link: the client runtime, ClientEngine and ClientTxn (slice 5 plan §6.3). Depends on no
              server code. -->
         <module>knowledge-client</module>
+        <!-- What the engine vouches for to the runtime's processor: compile time only, on the processor path of the
+             modules that know the runtime. -->
+        <module>knowledge-vouch</module>
         <!-- LocalDriver, FaultyFileIO, ManualClock, history checkers. The one module allowed to own threads. -->
         <module>knowledge-testkit</module>
         <!-- The daemons that host the shard's steps, its starter, settings and status. A library of parts with no

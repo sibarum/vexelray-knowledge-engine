@@ -157,9 +157,9 @@ that covers all four. **Ruled A and built in the runtime the same day**; what ea
 | **G4** | **Message size.** A page of rows, or a large IR, may be larger than elektro-Q sends in one message. | Find the limit in W1. If it is below a page, either the runtime fragments, or pages are sized to fit. The runtime is the better place. |
 | **G5** | **A runtime launched in the background, in process** (found in W2). `Headless` blocks its caller; `Runtimes`, which does not, is a test harness. | **Built in W6:** the runtime's `Background`, which `KnowledgeClient.connect` uses. Until then the caller launched the client runtime and handed it to `ClientEngine.over`. |
 | **G6** | **The processor's peer check in a library** (found in W2). A daemon taking a `Peer`, compiled with no entry, is refused for want of an accept end. | A fault in Q23's own commit. **Fixed in W6**, in the runtime: `knowledge-shard-runtime` is compiled with its processor again. |
-| **G7** | **A lane for a session's long reads** (found in W3). A `@Job` takes only messages, deeply immutable, and only a daemon may answer a `Peer`, so a query cannot be handed to a lane with the open transaction it reads in. | Queries and scans run on the `Sessions` daemon's thread, and a long one holds up the other sessions. Raised with the runtime after its refactor, with G5 and G6. |
-| **G8** | **The address an accept end bound** (found in W3). Given `tcp:<host>:0`, the end listens at a port the system picks and logs it, but the runtime's parts cannot read it. | Tests choose a free port first. A server meant to be found is given its port. Raised with G7. |
-| **G9** | **An overflow a daemon can hear** (found in W5). A record a peer's link cannot take is refused and reported as an `Overflow`, which is not an intrabuf record, so a daemon cannot subscribe to it. | Feeds number their records, and the client finds a refused one by the gap. Raised with G7. |
+| **G7** | **A lane for a session's long reads** (found in W3). A `@Job` takes only messages, deeply immutable, and only a daemon may answer a `Peer`, so a query cannot be handed to a lane with the open transaction it reads in. | Queries and scans run on the `Sessions` daemon's thread, and a long one holds up the other sessions. Raised with the runtime after its refactor, with G5 and G6. **Fixed 2026-12-17**, ruled by the author: local job requests with a trusted handle. In the runtime, a daemon's payload on a `@Local` topic, which never crosses a link, is held to the lane rule (T2.4) instead of being an intrabuf record, and a library may vouch for its own handles (`Vouch`, on the processor path). The engine vouches for `Txn`, `Rel` and `QueryResult` (`knowledge-vouch`), and `Sessions` hands each query to `QueryJob` on the job pool, its transaction busy until the reply. |
+| **G8** | **The address an accept end bound** (found in W3). Given `tcp:<host>:0`, the end listens at a port the system picks and logs it, but the runtime's parts cannot read it. | Tests choose a free port first. A server meant to be found is given its port. Raised with G7. **Fixed 2026-12-17**, in the runtime: an accept end publishes `Listening(end, address)`, a keyed state, once it binds, so its runtime's parts hear the port. The client tests give the server port 0 and connect where it says. |
+| **G9** | **An overflow a daemon can hear** (found in W5). A record a peer's link cannot take is refused and reported as an `Overflow`, which is not an intrabuf record, so a daemon cannot subscribe to it. | Feeds number their records, and the client finds a refused one by the gap. Raised with G7. **Fixed 2026-12-17**, in the runtime: `Overflow` and `Peer` are intrabuf records, and `Overflow` is a keyed state, one per peer and topic, its count rising, so a daemon may hear it. `Feeds` now ends a client's feeds when one of their records is refused, freeing what they hold, and tells the client with `FeedLost`, again with backoff up to 10 s until the client unsubscribes, which it now does on hearing one. The gap in the numbers still tells the client too. |
 
 ---
 
@@ -752,6 +752,21 @@ As built in W7 (2026-12-17), which is done:
   Four runs after: read medians 0.039 to 0.073 ms, commit medians 1.38 to 1.77 ms, and the slowest stream round
   6,572 commits/s over in-VM and 7,587 over TCP. So §1 holds whole.
 
+
+After the slice, 2026-12-17: **G7, G8 and G9 fixed** in the runtime (their rows in §5 say how), and used here.
+
+- **G7, local job requests with a trusted handle** (ruled by the author). A query goes from `Sessions` to `QueryJob`
+  in a `RunQuery`, on a `@Local` topic, with the session's transaction and the decoded plan. The transaction is busy
+  until the `QueryRan` comes back: another request for it is refused, as a client never sends one while it waits.
+  One abandoned meanwhile, or whose session ends, is closed when the reply comes. Scans stay on the `Sessions`
+  thread, a page at a time.
+  - `QueryLaneTest`: a join of 4,000 rows with itself, every pair filtered to none, took about 2.3 s. Meanwhile
+    another session read about 17,500 rows one at a time, the slowest in 3.5 to 3.8 ms. A session lost while its
+    query runs keeps its transaction open until the query ends, and no longer.
+  - `knowledge-vouch` is compile time only: on the processor path of the six modules that run the runtime's
+    processor, and in no binary.
+- **G9:** `FeedOverflowTest` reports an overflow as the accept end would, and the client takes its feed up again with
+  no gap. **G8:** the client tests give the server port 0, and connect where its accept end says.
 
 ---
 

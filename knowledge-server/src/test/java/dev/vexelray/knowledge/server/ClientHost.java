@@ -7,6 +7,8 @@ import dev.vexelray.knowledge.runtime.StepDaemon;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.testkit.Hosts;
 import dev.vexelray.knowledge.txn.ShardSettings;
+import dev.vexelray.runtime.link.LinkState;
+import dev.vexelray.runtime.link.Listening;
 import dev.vexelray.runtime.link.Runtimes;
 
 import java.io.IOException;
@@ -40,7 +42,8 @@ public final class ClientHost implements Hosts.Host {
     }
 
     /** A server and the client linked to it, and the client's engine, which closes both. */
-    record Linked(ClientEngine engine, SuiteShardWiring server, ClientRuntimeWiring client) {
+    record Linked(ClientEngine engine, SuiteShardWiring server, ClientRuntimeWiring client,
+                  Runtimes.Running serverRuntime) {
     }
 
     @Override
@@ -54,15 +57,15 @@ public final class ClientHost implements Hosts.Host {
         String name = "knowledge-suite-" + ProcessHandle.current().pid() + "-" + NEXT.incrementAndGet();
         return switch (over) {
             case "local" -> "local:" + name;
-            case "tcp" -> "tcp:127.0.0.1:" + freePort();
+            case "tcp" -> "tcp:127.0.0.1:0";                // the port the system picks, heard as Listening (G8)
             case "uds" -> "uds:" + Path.of(System.getProperty("java.io.tmpdir"), name + ".sock");
             default -> throw new IllegalArgumentException("knowledge.client.over is local, tcp or uds, not " + over);
         };
     }
 
     /**
-     * A loopback port free a moment ago. A runtime's accept end does not tell its parts the port the system picked for
-     * {@code tcp:...:0}, so a test chooses one.
+     * A loopback port free a moment ago, for a test that must know it before the server listens: a relay in front of
+     * it. Otherwise the server is given port 0 and its accept end says which it bound ({@link Listening}, G8).
      */
     static int freePort() {
         try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
@@ -74,19 +77,24 @@ public final class ClientHost implements Hosts.Host {
 
     /**
      * A server accepting clients at {@code accept}, and a client runtime connecting to {@code connect}: the same
-     * address, or one that leads there, as a relay's does.
+     * address, or one that leads there, as a relay's does. Given the same address, the client connects where the
+     * server's accept end says it listens, so {@code tcp:<host>:0} is the port the system picked.
      */
     static Linked open(FileIO io, ShardSettings settings, String accept, String connect) throws IOException {
         SuiteShardWiring server = new SuiteShardWiring();
         String key = SuiteStarter.hand(io, settings);
         Runtimes.Running s;
         try {
-            s = Runtimes.of(server).launch("--suite.shard=" + key, "--accept.clients.address=" + accept);
+            s = Runtimes.of(server).hearing(Listening.TOPIC, LinkState.TOPIC).launch("--suite.shard=" + key,
+                    "--accept.clients.address=" + accept);
         } finally {
             SuiteStarter.forget(key);
         }
         if (!s.started()) {
             throw new IOException("the suite's shard runtime did not start: status " + s.status(Runtimes.CLOSE));
+        }
+        if (connect.equals(accept)) {
+            connect = s.await(Listening.TOPIC, 1, java.time.Duration.ofSeconds(30)).getLast().address();
         }
         ClientRuntimeWiring client = new ClientRuntimeWiring();
         Runtimes.Running c = Runtimes.of(client).launch("--connect.server.address=" + connect);
@@ -112,6 +120,6 @@ public final class ClientHost implements Hosts.Host {
                 throw new AssertionError("the suite's shard runtime closed with status " + serverStatus);
             }
         });
-        return new Linked(engine, server, client);
+        return new Linked(engine, server, client, s);
     }
 }
