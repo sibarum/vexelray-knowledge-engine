@@ -1,7 +1,7 @@
 # Slice M6: authentication and authorisation
 
 Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 to
-W2 are done (§10); next is W3. A-22 (who may create a table) is provisional, for ruling. This is M6 in
+W2 are done (§10); next is W3. A-22, found in W2, is ruled as built. This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -154,7 +154,7 @@ Q8, and G1 into §17 as Q28. What each became once built is carried in W7.
 | **A-19** | Guessing passwords. | **Failed logins are delayed:** doubling per role, from 100 ms up to 10 s, and per peer address too if the runtime exposes one (G2). Every refusal says only "authentication failed". An unknown role gets a SCRAM challenge with a salt derived from a server secret, as Postgres does, so the reply does not reveal whether the role exists. |
 | **A-20** | What a role can see of the catalog. | **Only the objects it has a privilege on.** `Describe` and `SpaceAt` answer others as absent, as a query would. `ADMIN` sees everything. |
 | **A-21** | Latency bounds for §1 item 8. | **Measured before bounded**, as slice 5's C-16 was. W6 measures, and the bounds written into the tests are then the author's. A first guess, for scale: a point read under a one-comparison policy within 10% of one without, and a login over loopback TCP under 50 ms (the client's PBKDF2 dominates it). |
-| **A-22** | Who may create a table. A-4 makes the creator its owner, but no rule said who may create. *Found in W2.* | **Provisional, for ruling: any role may create a table, graph or space, and owns the tables it creates.** A new table's references must name tables the role sees. Ownership has meaning only if roles without `ADMIN` can hold it, and membership of an admin role would give `ADMIN`. So creation limited to `ADMIN` would leave every table owned by an admin. With no schemas there is nothing to grant `CREATE` on. Postgres before 15 let every role create in `public`. *Alternative:* a new engine privilege, `CREATE`, held by default by no one. A name taken by a table the role may not see is refused as "exists", which reveals the name, as in Postgres. |
+| **A-22** | Who may create a table. A-4 makes the creator its owner, but no rule said who may create. *Found in W2.* | **Any role may create a table, graph or space, and owns the tables it creates** (ruled by the author 2026-12-20, as built in W2). A new table's references must name tables the role sees. Ownership has meaning only if roles without `ADMIN` can hold it, and membership of an admin role would give `ADMIN`. So creation limited to `ADMIN` would leave every table owned by an admin. With no schemas there is nothing to grant `CREATE` on. Postgres before 15 let every role create in `public`. *Alternative:* a new engine privilege, `CREATE`, held by default by no one. A name taken by a table the role may not see is refused as "exists", which reveals the name, as in Postgres. |
 
 ---
 
@@ -414,7 +414,7 @@ As built in W2 (2026-12-20), which is done:
   expression names a column checks `SELECT` on that column. A similarity needs `SELECT` on the whole entity table, as
   does a nearest. A follow, fetch or hop needs `SELECT` on each reference or edge column it goes by. A fetched row, and
   each entity source the query returns unprojected, needs every column.
-- **Schema changes** (`Ownership`): A-22, provisional (§4).
+- **Schema changes** (`Ownership`): A-22 (§4), ruled as built.
   - A role owns the tables it creates, which `$table`'s owner records.
   - Changing or dropping a table, or adding an index or check to it, needs ownership.
   - Creating, dropping or changing the state of a graph or a space needs ownership of each table it names, except the

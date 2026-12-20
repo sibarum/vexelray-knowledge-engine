@@ -1317,9 +1317,9 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 29. **Who may create a table (§12.2).** M6's A-4 makes a table's creator its owner, but nothing says who may create
     one. The engine has no schemas to grant `CREATE` on, and a member of an admin role holds `ADMIN`. So if only
     `ADMIN` could create, every table would be an admin's, and ownership would mean nothing apart from `ADMIN`.
-    *Provisional (2026-12-20, M6 W2, its A-22):* any role may create a table, graph or space, and owns the tables it
-    creates. A new table's references name only tables the role sees. *Open, for the author:* that, or a `CREATE`
-    engine privilege held by no role by default.
+    *Decided (2026-12-20, M6 W2, its A-22):* any role may create a table, graph or space, and owns the tables it
+    creates. A new table's references name only tables the role sees. *Rejected:* a `CREATE` engine privilege held by
+    no role by default.
 
 ---
 
