@@ -86,6 +86,7 @@ The full table is [architecture.md §14](architecture.md#14-module-layout).
 | `knowledge-wire` | The protocol's intrabuf records |
 | `knowledge-client` | The client runtime and `ClientEngine`; it names no server code |
 | `knowledge-acceptance` | The acceptance workloads as daemons |
+| `knowledge-vouch` | Vouches to the runtime's processor for `Txn`, `Rel` and `QueryResult` on `@Local` topics. Compile time only, on the processor path; in no binary |
 
 **Deployables and checks:**
 

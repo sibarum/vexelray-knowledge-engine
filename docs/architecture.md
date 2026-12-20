@@ -1022,8 +1022,11 @@ enforces it. Modules fall into three layers, and only the top two ever depend on
 `ShardStarter`, `Wake`, `ShardStatus`; slice R), `knowledge-shard-replica` (the shard-replica runtime's entry; slice
 R; with `Sessions` and `Feeds` from slice 5), `knowledge-acceptance` (the acceptance workloads as daemons, and their
 runtime's entry), `knowledge-wire` (the protocol's intrabuf records; slice 5), `knowledge-client` (the client runtime
-and `ClientEngine`, naming no server code; slice 5), and later `knowledge-gateway` and `knowledge-index-node`. Each
-runtime entry is in a module of its own: the runtime's processor compiles one per compilation.
+and `ClientEngine`, naming no server code; slice 5), `knowledge-vouch` (vouches to the runtime's processor for the
+engine's handles `Txn`, `Rel` and `QueryResult`, so they may cross a `@Local` topic; on the processor path of the
+modules that run that processor, compile time only and in no binary; slice 5, G7), and later `knowledge-gateway` and
+`knowledge-index-node`. Each runtime entry is in a module of its own: the runtime's processor compiles one per
+compilation.
 
 **Deployables and checks:** `knowledge-embedded` (a server and its client in the application's JVM; slice 5),
 `knowledge-server` (the server runtime and the one binary; slice R), `knowledge-workload` (the native acceptance
