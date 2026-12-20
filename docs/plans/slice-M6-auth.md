@@ -1,7 +1,7 @@
 # Slice M6: authentication and authorisation
 
-Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). Next is
-W0 (§10). This is M6 in
+Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 is
+done (§10); next is W1. This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -163,8 +163,8 @@ Found while drafting.
 
 | | Gap | For M6 |
 |---|---|---|
-| **G1** | **Encryption of TCP links.** elektro-Q's TCP transport is plain. Its netcode-design plans AEAD for its own UDP transport (phase 5), not TLS for TCP. The runtime's clean-slate.md (Q23, "What it leaves open") leaves TLS to elektro-Q. | **Raise with elektro-Q.** Until it is built, A-8 keeps secrets off the link, but rows cross in clear. So the server listens on UDS and loopback TCP by default, and refuses any other TCP address unless `knowledge.listen.plaintext=true` is set. It says why when it refuses. |
-| **G2** | **A peer's address.** A-19 throttles per address, and the audit records it. Whether an accepted link exposes its remote address to the runtime's parts is not checked. | Check in W0. If it does not, raise it with the runtime as slice 5's G8 was. Until then, throttle per role only, and record no address. |
+| **G1** | **Encryption of TCP links.** elektro-Q's TCP transport is plain. Its netcode-design plans AEAD for its own UDP transport (phase 5), not TLS for TCP. The runtime's clean-slate.md (Q23, "What it leaves open") leaves TLS to elektro-Q. | **Raise with elektro-Q.** Until it is built, A-8 keeps secrets off the link, but rows cross in clear. So the server listens on UDS and loopback TCP by default, and refuses any other TCP address unless `knowledge.listen.plaintext=true` is set. It says why when it refuses. **Raised 2026-12-20** as elektro-Q's open question 6 (its netcode-design.md §10). |
+| **G2** | **A peer's address.** A-19 throttles per address, and the audit records it. Whether an accepted link exposes its remote address to the runtime's parts is not checked. | Check in W0. If it does not, raise it with the runtime as slice 5's G8 was. Until then, throttle per role only, and record no address. **Checked in W0: it does not.** The runtime's `Peer` is its end, its number and the runtime name it gave. elektro-Q's `TcpTransport` accepts a `Socket` that knows the address, but nothing above it learns it. **Raised 2026-12-20** as elektro-Q's open question 7, which comes first, since the runtime can only add the address to `Peer` once elektro-Q exposes it. Until then, throttle per role only, as above. |
 | **G3** | **The session's role in two daemons.** `Sessions` and `Feeds` are both keyed by `Peer`. The handshake is done in `Sessions`, and `Feeds` must know its result. | Probably nothing for the runtime: `Sessions` publishes a keyed state `Authenticated(peer, role)` on a `@Local` topic, and `Feeds` refuses a subscription from a peer without one. Shown in W4. |
 
 ---
@@ -320,6 +320,27 @@ Each step ends with `mvn verify` green and a commit on `develop`.
 | **W5** | Privileges honoured; per-role limits; idempotency keys by role; feeds' rules (A-16); the audit, its pruning and `AUDIT_READ` | §1 item 7 |
 | **W6** | The suites as a granted role; the leak scan; latency; native | §1 items 2, 6, 8 and 9 |
 | **W7** | architecture.md says what was built (§1, §4.4, §5.3, §12, §13, §15, §17 Q8, and new questions for row security on feeds and transport encryption); `lake build` | The docs say what was built |
+
+As built in W0 (2026-12-20), which is done:
+
+- **The rulings:** §4, all as recommended.
+- **The JDK's crypto works under native-image with empty config (A-10), so A-10's fallback is not needed.**
+  - `knowledge-auth` is started early. `Crypto` wraps the JDK's SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256 and
+    `SecureRandom`, each asked for by a constant name. `Scram` is SCRAM-SHA-256's arithmetic at both ends: the
+    salted password, the client and server keys, the proof, its check in constant time, and the server's signature.
+  - `KnownAnswers` checks them against FIPS 180-2 (SHA-256), RFC 4231 cases 1 and 2 (HMAC) and RFC 7914 §11
+    (PBKDF2). It also replays RFC 7677 §3's whole exchange: the proof and signature match, and a proof with one bit
+    flipped is refused. `KnownAnswersTest` runs it in the JVM, with a proof replayed under another server nonce
+    and a wrong password, both refused.
+  - `-Pnative` builds `knowledge-auth-check` (11 MB, 23 s) with no metadata repository, and nothing under
+    `META-INF/native-image`. It passes every check, and `KnownAnswersNativeTest` runs it. Native-image registers
+    the JDK's security providers itself, which is the JDK's reflection, not ours.
+  - **Not yet:** `SecretEntropy`, and moving `ClientEngine`'s `SecureRandom` behind it. §9's guard 1 waits for that,
+    in W4. A password's normalisation (SASLprep, RFC 4013) is not decided. The RFC vectors are ASCII, so it is W4's
+    question.
+- **G1 and G2 raised** with elektro-Q, as its netcode-design.md §10 questions 6 and 7 (atchung `7e2d270`). G2 was
+  checked, and the address is not exposed (§5).
+- **The guards:** `knowledge-auth` is in `GuardsTest.MODULES`, and may name `time` and `api` only.
 
 ---
 

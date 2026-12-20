@@ -2,6 +2,7 @@ package dev.vexelray.knowledge.architecture;
 
 import dev.vexelray.knowledge.acceptance.Workload;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.auth.Scram;
 import dev.vexelray.knowledge.client.ClientEngine;
 import dev.vexelray.knowledge.client.ClientLink;
 import dev.vexelray.knowledge.embedded.KnowledgeEmbedded;
@@ -98,6 +99,8 @@ final class GuardsTest {
             // Compile time only: no other module may name it (guard 7 of slice 2 §9 at the class level).
             new Module("knowledge-processor", EntityProcessor.class, Set.of("processor", "expr", "encoding", "api")),
             new Module("knowledge-time", Hlc.class, Set.of("time", "api")),
+            // Authentication's mechanisms (M6 plan §6.2): no server code, so the client may name it.
+            new Module("knowledge-auth", Scram.class, Set.of("auth", "time", "api")),
             new Module("knowledge-storage", FileIO.class, Set.of("storage", "encoding", "time", "api")),
             new Module("knowledge-index", BTreeIndex.class,
                     Set.of("index", "storage", "encoding", "time", "api")),

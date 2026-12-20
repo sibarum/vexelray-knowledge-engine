@@ -20,7 +20,8 @@ mvn -Pnative verify     # also builds the server, acceptance and client binaries
 ```
 
 The native binaries land in `knowledge-workload/target/`: `knowledge-server`, `knowledge-workload` (the acceptance
-workload) and `knowledge-client-workload`.
+workload) and `knowledge-client-workload`. `knowledge-auth/target/knowledge-auth-check` runs the crypto's known-answer
+checks (M6, W0).
 
 ## Running
 
@@ -66,6 +67,7 @@ The full table is [architecture.md §14](architecture.md#14-module-layout).
 | `knowledge-api` | Value and column types, definitions, `Engine` and `Txn`, the plan IR, the typed `Query` API, entity annotations, SPIs |
 | `knowledge-encoding` | Order-preserving keys, the row codec, varints, checksummed framing |
 | `knowledge-time` | The hybrid logical clock, timestamps, the timestamp cache |
+| `knowledge-auth` | Authentication's mechanisms at both ends: SCRAM-SHA-256 over the JDK's SHA-256, HMAC and PBKDF2, checked against published vectors. From M6's W4, the one module that names `java.security` |
 | `knowledge-storage` | `FileIO`, the log, memtable, segments, manifest, flush, merge and GC, recovery |
 | `knowledge-index` | The index SPI and the B-tree secondary index |
 | `knowledge-index-vector` | Scoring kernels, flat search, HNSW, the vector-index plugin interface, index files |
@@ -109,7 +111,7 @@ The full table is [architecture.md §14](architecture.md#14-module-layout).
 | Recall | Every approximate vector index against flat search |
 | Feed checker | Changefeeds against the log: every change once, in order, watermarks final |
 | Lost links | Links cut at random under streams and transactions: every commit applied exactly once |
-| Native | The acceptance workload, the server and the client binaries, with empty reachability config |
+| Native | The acceptance workload, the server and the client binaries, with empty reachability config; the crypto's known answers |
 
 The shared suites run three ways: on stepped objects, on daemons, and through a client over a link (in-VM, and one
 over loopback TCP).

@@ -33,6 +33,9 @@
         <module>knowledge-processor</module>
         <!-- Hlc, Timestamp, PhysicalClock, TimestampCache. -->
         <module>knowledge-time</module>
+        <!-- Authentication's mechanisms at both ends: SCRAM-SHA-256 and tokens over the JDK's crypto (M6 plan §6.2).
+             No server code, so the client may use it. -->
+        <module>knowledge-auth</module>
         <!-- FileIO, the log, memtable, segments, manifest, merge, flusher and compactor (step-driven), recovery. -->
         <module>knowledge-storage</module>
         <!-- The index SPI and the B-tree secondary index over the version store. -->
@@ -131,6 +134,11 @@
             <dependency>
                 <groupId>dev.vexelray.knowledge</groupId>
                 <artifactId>knowledge-time</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.vexelray.knowledge</groupId>
+                <artifactId>knowledge-auth</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
