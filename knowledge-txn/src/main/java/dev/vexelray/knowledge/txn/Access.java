@@ -314,6 +314,85 @@ public final class Access {
         };
     }
 
+    /**
+     * Which rows of {@code table} its {@code action} may reach (A-6): the {@code USING} predicates of the policies that
+     * apply to it, OR'd, on the row before; for {@code INSERT}, which has none, its {@code CHECK}s. {@code null} if
+     * every row passes: row security is off, or it bypasses it. With row security on and no policy, no row passes.
+     */
+    public java.util.function.Predicate<dev.vexelray.knowledge.api.Row> using(String table, Action action) {
+        return test(table, action, false);
+    }
+
+    /**
+     * Which rows {@code action} may leave in {@code table} (A-6): the {@code CHECK} predicates on the row after, OR'd;
+     * an update's {@code USING} where it gives no {@code CHECK}. {@code null} if every row passes. Only
+     * {@code INSERT} and {@code UPDATE} write a row after.
+     */
+    public java.util.function.Predicate<dev.vexelray.knowledge.api.Row> checking(String table, Action action) {
+        return test(table, action, true);
+    }
+
+    /** The compiled tests, by table, action and side: one object per version, so compiling twice in a race is harmless. */
+    private final Map<String, java.util.function.Predicate<dev.vexelray.knowledge.api.Row>> tests =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final java.util.function.Predicate<dev.vexelray.knowledge.api.Row> NONE = row -> false;
+
+    private java.util.function.Predicate<dev.vexelray.knowledge.api.Row> test(String table, Action action,
+                                                                             boolean after) {
+        if (!rowSecured(table)) {
+            return null;
+        }
+        String key = table + '\0' + action + '\0' + after;
+        java.util.function.Predicate<dev.vexelray.knowledge.api.Row> t = tests.get(key);
+        if (t == null) {
+            t = compile(table, action, after);
+            tests.put(key, t);
+        }
+        return t;
+    }
+
+    private java.util.function.Predicate<dev.vexelray.knowledge.api.Row> compile(String table, Action action,
+                                                                                boolean after) {
+        dev.vexelray.knowledge.api.TableDef def = schema.byName().get(table).def();
+        dev.vexelray.knowledge.expr.Scope scope = SecurityChanges.policyScope(def, state);
+        List<dev.vexelray.knowledge.expr.Compiled> compiled = new ArrayList<>();
+        for (Policy p : policies(table, action)) {
+            String predicate = after || action == Action.INSERT ? p.after() : p.using();
+            if (predicate == null) {
+                continue;
+            }
+            String what = "policy " + table + "." + p.name();
+            try {
+                compiled.add(dev.vexelray.knowledge.expr.Compiler.predicate(SecurityCatalog.parse(predicate, what),
+                        scope));
+            } catch (dev.vexelray.knowledge.expr.ExprException | IllegalArgumentException e) {
+                // Checked when the policy was made, against the same table; a role it names cannot be dropped.
+                throw new EngineException(what + " no longer compiles: " + e.getMessage(), e);
+            }
+        }
+        if (compiled.isEmpty()) {
+            return NONE;
+        }
+        String session = SecurityChanges.SESSION;
+        String member = SecurityChanges.ROLE;
+        return row -> {
+            dev.vexelray.knowledge.expr.Bindings b = (source, column) -> source.equals(session) ? role
+                    : source.equals(member) ? (Object) roles.contains(column)
+                    : row.get(def.columnIndex(column));
+            for (dev.vexelray.knowledge.expr.Compiled c : compiled) {
+                try {
+                    if (c.holds(b)) {
+                        return true;
+                    }
+                } catch (dev.vexelray.knowledge.expr.EvalException e) {
+                    // A policy that fails on a row (an overflow, a division by zero) does not let it through.
+                }
+            }
+            return false;
+        };
+    }
+
     /** Whether it bypasses {@code table}'s row security: it holds {@code ADMIN} or owns the table. */
     public boolean bypasses(String table) {
         return owns(table);

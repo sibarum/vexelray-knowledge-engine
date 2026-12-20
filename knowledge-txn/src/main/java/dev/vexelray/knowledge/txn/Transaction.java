@@ -197,6 +197,7 @@ final class Transaction implements Txn {
         Row before = key == null ? null : rowAt(t, key, at);
         if (before == null) {
             a.require(Action.INSERT, t.def().name(), List.of());
+            checked(a, t, Action.INSERT, after);
             return;
         }
         List<String> changed = new ArrayList<>();
@@ -210,6 +211,77 @@ final class Transaction implements Txn {
             throw a.denied("update " + a.authority(t.def().name()));
         }
         a.require(Action.UPDATE, t.def().name(), changed);
+        if (!passes(t, id, before, Action.UPDATE, at)) {
+            // Absent to the update, and not inserted over (A-7): an upsert of a missing row would write over it.
+            throw new EngineException(t.def().name() + " " + id + " does not exist");
+        }
+        checked(a, t, Action.UPDATE, after);
+    }
+
+    // ---- row security (M6 plan §6.5) ----
+
+    /**
+     * Whether row {@code id} of {@code t}, {@code row}, passes its role's {@code USING} policies for {@code action}
+     * at {@code at} (A-6). A row of a space's vector table passes as its entity's row does. Always, for a role that
+     * bypasses row security, or a table without it.
+     */
+    private boolean passes(Catalog.Table t, Id id, Row row, Action action, Timestamp at) {
+        Access a = access(at);
+        if (a == null) {
+            return true;
+        }
+        String name = t.def().name();
+        String authority = a.authority(name);
+        if (!authority.equals(name)) {
+            Catalog.Table entity = table(authority, at);
+            Row of = current(entity, id, at);
+            return of != null && passes(entity, id, of, action, at);
+        }
+        java.util.function.Predicate<Row> test = a.using(name, action);
+        return test == null || test.test(row);
+    }
+
+    /** {@code row} if its role may see it ({@code SELECT}'s policies), else {@code null}. */
+    private Row seenRow(Catalog.Table t, Id id, Row row, Timestamp at) {
+        return row == null || passes(t, id, row, Action.SELECT, at) ? row : null;
+    }
+
+    /** The rows of {@code rows} its role may see: the others are absent (A-7). */
+    private List<Map.Entry<Id, Row>> seenRows(Catalog.Table t, List<Map.Entry<Id, Row>> rows, Timestamp at) {
+        Access a = access(at);
+        if (a == null || a.using(a.authority(t.def().name()), Action.SELECT) == null) {
+            return rows;
+        }
+        List<Map.Entry<Id, Row>> out = new ArrayList<>(rows.size());
+        for (Map.Entry<Id, Row> e : rows) {
+            if (passes(t, e.getKey(), e.getValue(), Action.SELECT, at)) {
+                out.add(e);
+            }
+        }
+        return out;
+    }
+
+    /** Refuses {@code after}, the row an insert or update leaves, if it fails the action's {@code CHECK}s (A-6). */
+    private static void checked(Access a, Catalog.Table t, Action action, Row after) {
+        java.util.function.Predicate<Row> test = a.checking(t.def().name(), action);
+        if (test != null && !test.test(after)) {
+            throw a.denied(verb(action) + " this row " + (action == Action.INSERT ? "into " : "of ") + t.def().name()
+                    + ": it fails the table's row policies");
+        }
+    }
+
+    private static String verb(Action action) {
+        return action == Action.INSERT ? "insert" : "leave";
+    }
+
+    /** Whether its role's {@code DELETE} reaches row {@code id} of {@code t}: one it may not reach is not there. */
+    private boolean deletable(Catalog.Table t, Id id, Timestamp at) {
+        Access a = access(at);
+        if (a == null || a.using(t.def().name(), Action.DELETE) == null) {
+            return true;
+        }
+        Row before = current(t, id, at);
+        return before == null || passes(t, id, before, Action.DELETE, at);
     }
 
     private static List<String> columns(Catalog.Table t) {
@@ -331,6 +403,9 @@ final class Transaction implements Txn {
         Catalog.Table t = writable(table, at);
         requires(Action.INSERT, t, at);
         check(t, row, at);
+        if (access(at) != null) {
+            checked(access(at), t, Action.INSERT, row);
+        }
         if (t.def().extensionOf() != null) {
             throw new EngineException(table + " is an extension: promote its base, or update it by the base's ID");
         }
@@ -370,7 +445,9 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         Catalog.Table t = writable(table, at);
         requires(Action.DELETE, t, at);
-        deleteRow(t, id, at);
+        if (deletable(t, id, at)) {
+            deleteRow(t, id, at);
+        }
     }
 
     /** Checks a row's types, {@code NOT NULL} and its references' classifiers. */
@@ -518,7 +595,7 @@ final class Transaction implements Txn {
         }
         byte[] oldKey = rowKey(t, ref.id(), at);
         Row before = oldKey == null ? null : rowAt(t, oldKey, at);
-        if (before == null) {
+        if (before == null || !passes(t, ref.id(), before, Action.UPDATE, at)) {
             throw new EngineException(t.def().name() + " " + ref.id() + " does not exist");
         }
         byte[] parentKey = rowKey(parentTable, newParent.id(), at);
@@ -530,6 +607,9 @@ final class Transaction implements Txn {
             values.add(before.get(i));
         }
         values.set(t.def().columnIndex(p.column()), newParent.id());
+        if (access(at) != null) {
+            checked(access(at), t, Action.UPDATE, Row.of(values));
+        }
         move(t, ref.id(), oldKey, concat(parentKey, idKey(ref.id())), before, Row.of(values), at);
     }
 
@@ -566,7 +646,7 @@ final class Transaction implements Txn {
         ancestry(t, ancestor.id(), at);
         Registry.Mapping mapping = shard.registry.mapping(t, type);
         List<T> out = new ArrayList<>();
-        for (Map.Entry<Id, Row> e : subtree(t, ancestor.id(), at)) {
+        for (Map.Entry<Id, Row> e : seenRows(t, subtree(t, ancestor.id(), at), at)) {
             out.add(type.fromRow(e.getKey(), mapping.fromStored(e.getValue())));
         }
         return out;
@@ -578,7 +658,7 @@ final class Transaction implements Txn {
         Catalog.Table t = seen(table, at);
         reads(t, at);
         ancestry(t, ancestor, at);
-        return cursor(subtree(t, ancestor, at).iterator());
+        return cursor(seenRows(t, subtree(t, ancestor, at), at).iterator());
     }
 
     /** The rows of {@code t} whose storage keys begin with the entity {@code ancestor}'s, in key order. */
@@ -637,7 +717,7 @@ final class Transaction implements Txn {
         Catalog.Table x = seen(type.table().name(), at);
         reads(x, at);
         byte[] key = rowKey(x, base.id(), at);
-        Row row = key == null ? null : rowAt(x, key, at);
+        Row row = key == null ? null : seenRow(x, base.id(), rowAt(x, key, at), at);
         return row == null ? Optional.empty() : Optional.of(type.fromRow(
                 shard.registry.mapping(x, type.table(), type.javaType().getSimpleName()).fromStored(row)));
     }
@@ -648,7 +728,9 @@ final class Transaction implements Txn {
         shard.registry.require(type.javaType(), type);
         Catalog.Table x = seen(type.table().name(), at);
         requires(Action.DELETE, x, at);
-        deleteRow(x, base.id(), at);
+        if (deletable(x, base.id(), at)) {
+            deleteRow(x, base.id(), at);
+        }
     }
 
     // ---- vectors (slice 4 plan §7.3) ----
@@ -685,7 +767,7 @@ final class Transaction implements Txn {
             throw new EngineException(id + " is not a " + table);
         }
         Row row = current(on.entity(), id, at);
-        if (row == null) {
+        if (row == null || !passes(on.entity(), id, row, Action.UPDATE, at)) {
             throw new EngineException(table + " " + id + " does not exist; write it before its vector");
         }
         Row vector = Vectors.row(space, on.entity().def(), row, vec, instruction);
@@ -698,7 +780,10 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         SpaceOn on = spaceOn(table, key, at);
         requires(Action.UPDATE, on.entity(), at);
-        deleteRow(on.vectors(), id, at);
+        Row of = current(on.entity(), id, at);
+        if (of == null || passes(on.entity(), id, of, Action.UPDATE, at)) {
+            deleteRow(on.vectors(), id, at);
+        }
     }
 
     @Override
@@ -706,7 +791,7 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         SpaceOn on = spaceOn(table, key, at);
         reads(on.entity(), at);
-        Row row = current(on.entity(), id, at);
+        Row row = seenRow(on.entity(), id, current(on.entity(), id, at), at);
         Row vector = row == null ? null : current(on.vectors(), id, at);
         return vector == null ? Optional.empty()
                 : Optional.of(Vectors.read(on.space(), on.entity().def(), row, vector));
@@ -767,7 +852,7 @@ final class Transaction implements Txn {
         Catalog.Table t = seenOf(ref.id(), at);
         reads(t, at);
         EntityType<T> type = shard.registry.typeOf(t);
-        Row row = current(t, ref.id(), at);
+        Row row = seenRow(t, ref.id(), current(t, ref.id(), at), at);
         return row == null ? Optional.empty()
                 : Optional.of(type.fromRow(ref.id(), shard.registry.mapping(t, type).fromStored(row)));
     }
@@ -777,7 +862,9 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         Catalog.Table t = seenOf(ref.id(), at);
         requires(Action.DELETE, t, at);
-        deleteRow(t, ref.id(), at);
+        if (deletable(t, ref.id(), at)) {
+            deleteRow(t, ref.id(), at);
+        }
     }
 
     // ---- reads ----
@@ -793,7 +880,7 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         Catalog.Table t = seen(table, at);
         reads(t, at);
-        return Optional.ofNullable(current(t, id, at));
+        return Optional.ofNullable(seenRow(t, id, current(t, id, at), at));
     }
 
     @Override
@@ -801,7 +888,7 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         Catalog.Table t = seen(table, at);
         reads(t, at);
-        return cursor(scanRows(t, at).iterator());
+        return cursor(seenRows(t, scanRows(t, at), at).iterator());
     }
 
     private List<Map.Entry<Id, Row>> scanRows(Catalog.Table t, Timestamp at) {
@@ -820,7 +907,7 @@ final class Transaction implements Txn {
                 .filter(w -> access(at) == null || access(at).sees(w.getKey().def().name()))
                 .orElseThrow(() -> new EngineException("no index " + index));
         reads(where.getKey(), at);
-        return cursor(indexRows(where.getKey(), index, range, at).iterator());
+        return cursor(seenRows(where.getKey(), indexRows(where.getKey(), index, range, at), at).iterator());
     }
 
     private List<Map.Entry<Id, Row>> indexRows(Catalog.Table t, String index, KeyRange range, Timestamp at) {
@@ -869,22 +956,22 @@ final class Transaction implements Txn {
 
             @Override
             public List<Map.Entry<Id, Row>> scan(Catalog.Table t) {
-                return scanRows(t, at);
+                return seenRows(t, scanRows(t, at), at);
             }
 
             @Override
             public List<Map.Entry<Id, Row>> scanIndex(Catalog.Table t, String index, KeyRange range) {
-                return indexRows(t, index, range, at);
+                return seenRows(t, indexRows(t, index, range, at), at);
             }
 
             @Override
             public Row get(Catalog.Table t, Id id) {
-                return current(t, id, at);
+                return seenRow(t, id, current(t, id, at), at);
             }
 
             @Override
             public List<Map.Entry<Id, Row>> under(Catalog.Table t, Id ancestor) {
-                return subtree(t, ancestor, at);
+                return seenRows(t, subtree(t, ancestor, at), at);
             }
 
             @Override
@@ -902,7 +989,18 @@ final class Transaction implements Txn {
                         own.add(w.id());
                     }
                 }
-                return shard.vectors.search(vectors, metric, query, beam, at, accept, own);
+                // Row security is a filter like any other: the index takes only entities the role may see, so a
+                // filtered search still finds k where k are visible (A-7).
+                Access a = Transaction.this.access(at);
+                java.util.function.Predicate<Id> seen = accept;
+                if (a != null && a.using(a.authority(vectors.def().name()), Action.SELECT) != null) {
+                    Catalog.Table entity = table(a.authority(vectors.def().name()), at);
+                    seen = accept.and(id -> {
+                        Row of = current(entity, id, at);
+                        return of != null && passes(entity, id, of, Action.SELECT, at);
+                    });
+                }
+                return shard.vectors.search(vectors, metric, query, beam, at, seen, own);
             }
 
             @Override

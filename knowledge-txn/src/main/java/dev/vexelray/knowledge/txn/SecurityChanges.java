@@ -220,8 +220,26 @@ final class SecurityChanges {
      * ({@code $session.role}, text) and its roles ({@code $role.<name>}, bool, for a role that exists).
      */
     static void typed(Policy p, TableDef def, SecurityCatalog.State state) {
+        Scope scope = policyScope(def, state);
+        String what = "policy " + p.table() + "." + p.name();
+        for (String predicate : new String[] {p.using(), p.check()}) {
+            if (predicate != null) {
+                try {
+                    Compiler.predicate(SecurityCatalog.parse(predicate, what), scope);
+                } catch (ExprException | IllegalArgumentException e) {
+                    throw new EngineException(what + ": " + e.getMessage(), e);
+                }
+            }
+        }
+    }
+
+    /**
+     * What a policy on a table of {@code def} may name: the row's columns, bare; {@code $session.role}, text; and
+     * {@code $role.<name>} for a role that exists, bool.
+     */
+    static Scope policyScope(TableDef def, SecurityCatalog.State state) {
         Scope row = Registration.scope(def);
-        Scope scope = (source, column) -> {
+        return (source, column) -> {
             if (source.equals(SESSION)) {
                 if (column.equals("role")) {
                     return ColumnType.TEXT;
@@ -236,16 +254,6 @@ final class SecurityChanges {
             }
             return row.typeOf(source, column);
         };
-        String what = "policy " + p.table() + "." + p.name();
-        for (String predicate : new String[] {p.using(), p.check()}) {
-            if (predicate != null) {
-                try {
-                    Compiler.predicate(SecurityCatalog.parse(predicate, what), scope);
-                } catch (ExprException | IllegalArgumentException e) {
-                    throw new EngineException(what + ": " + e.getMessage(), e);
-                }
-            }
-        }
     }
 
     /** The source a policy reads the session from. */

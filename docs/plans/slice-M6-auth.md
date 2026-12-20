@@ -1,7 +1,7 @@
 # Slice M6: authentication and authorisation
 
 Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 to
-W2 are done (§10); next is W3. A-22, found in W2, is ruled as built. This is M6 in
+W3 are done (§10); next is W4. A-22, found in W2, is ruled as built. This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -433,6 +433,51 @@ As built in W2 (2026-12-20), which is done:
   - Ownership of DDL and registration, a revoke applying at the snapshot, and feeds.
 - **Not done here:** the wire's requests still run as `$owner`. Taking `as(role)` per session and the
   request-privilege table are W4's, with the handshake.
+
+As built in W3 (2026-12-20), which is done:
+
+- **Policies are compiled once per `Access`.** `Access.using(table, action)` gives the `USING` predicates on the row
+  before, and `checking` the `CHECK`s on the row after. Each has the predicates of the policies that apply to the
+  role, OR'd. An update's `CHECK` is its `USING` where it gives none, as in Postgres. The result is `null`, one branch
+  at each read, where row security is off or the role bypasses it (`ADMIN`, the owner). A table with row security on
+  and no policy for the action passes no row.
+  - A policy reads `$session.role` as the role's name, and `$role.<name>` as whether the role is `<name>`.
+  - A predicate passes a row only if it is true: false, null, and a failure such as an overflow each hide it.
+- **Reads (A-7).** `Transaction` filters each row its role may not see:
+  - in `get`, `scan`, `scanIndex`, `scanUnder`, `under`, an entity's `get`, `extension` and `vector`;
+  - in `QueryReads`' `get`, `scan`, `scanIndex` and `under`, which are all the executor reads by. So queries, follows,
+    hops, fetches and reaches see the same rows, with no path of their own.
+
+  A space's vector row is seen exactly when its entity's row is. The engine's own reads are not filtered: reference
+  checks, cascades and the row before an update.
+- **Vector search.** Visibility is added to the filter that `vectorSearch` gives the index, so a filtered HNSW search
+  collects only entities the role sees, and returns *k* where *k* are visible. The flat paths read entities through
+  the filtered `get`. The planner's costs do not count a policy's selectivity (§6.5 said they would): the filter at
+  the index already keeps *k*.
+- **Writes:**
+  - An insert, `promote` of a new row, or `put` of a new entity is refused (`AccessDenied`) if the row after fails
+    `INSERT`'s `CHECK`s.
+  - An update, `put`, `promote` of an existing row, or `reparent` of a row its `UPDATE` `USING` hides is refused as
+    "does not exist". Treating it as an absent row would make it an insert written over the row. A row after that
+    fails `UPDATE`'s `CHECK`s is refused.
+  - A delete, entity delete or `demote` of a row its `DELETE` `USING` hides deletes nothing, as for a row that does
+    not exist. That is how A-7's "refused as not found" is built: an absent row's delete is no refusal either.
+  - `embed` needs the entity's row to pass `UPDATE`'s `USING`, and otherwise says the row does not exist. `unembed`
+    of a hidden row changes nothing.
+  - Rules the engine applies itself (`CASCADE`, `SET NULL`) are not filtered. A-7's known leaks stand: a key
+    conflict, a reference check, a cascade and a commit conflict.
+- **`RowSecurityTest`, the checker of §1 item 3:**
+  - **Reads:** 25 seeds of random rows and policies over two tables, with a graph between them, for three roles, two of
+    them members of a group. Policies are by owner, by membership, by value, by null, and conjunctions, each to every
+    role or to one. Every `scan`, `get`, `scanIndex`, query, hop and follow equals what a Java oracle lets the role
+    see. The oracle evaluates the same policies apart from the engine. `$owner` sees every row.
+  - **Writes:** 300 random inserts, updates and deletes by random roles, under `INSERT`, `UPDATE` and `DELETE` policies,
+    each compared with the oracle: refused, hidden or applied. After each one, the store and what each role sees are
+    checked.
+  - **Vectors:** a nearest under a policy that leaves 8 of 200 chunks visible gives the exact top 5 of the visible
+    ones by the flat-space, flat-input and HNSW paths alike.
+  - **Not covered here:** `under` (it filters through the same `seenRows` as `scan`), and HNSW's recall against flat at
+    scale under a policy (§1 item 3's bar). Both go to W6's runs with the suites.
 
 ---
 
