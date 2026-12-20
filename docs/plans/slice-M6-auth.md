@@ -1,7 +1,7 @@
 # Slice M6: authentication and authorisation
 
-Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 and
-W1 are done (§10); next is W2. This is M6 in
+Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 to
+W2 are done (§10); next is W3. A-22 (who may create a table) is provisional, for ruling. This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -154,6 +154,7 @@ Q8, and G1 into §17 as Q28. What each became once built is carried in W7.
 | **A-19** | Guessing passwords. | **Failed logins are delayed:** doubling per role, from 100 ms up to 10 s, and per peer address too if the runtime exposes one (G2). Every refusal says only "authentication failed". An unknown role gets a SCRAM challenge with a salt derived from a server secret, as Postgres does, so the reply does not reveal whether the role exists. |
 | **A-20** | What a role can see of the catalog. | **Only the objects it has a privilege on.** `Describe` and `SpaceAt` answer others as absent, as a query would. `ADMIN` sees everything. |
 | **A-21** | Latency bounds for §1 item 8. | **Measured before bounded**, as slice 5's C-16 was. W6 measures, and the bounds written into the tests are then the author's. A first guess, for scale: a point read under a one-comparison policy within 10% of one without, and a login over loopback TCP under 50 ms (the client's PBKDF2 dominates it). |
+| **A-22** | Who may create a table. A-4 makes the creator its owner, but no rule said who may create. *Found in W2.* | **Provisional, for ruling: any role may create a table, graph or space, and owns the tables it creates.** A new table's references must name tables the role sees. Ownership has meaning only if roles without `ADMIN` can hold it, and membership of an admin role would give `ADMIN`. So creation limited to `ADMIN` would leave every table owned by an admin. With no schemas there is nothing to grant `CREATE` on. Postgres before 15 let every role create in `public`. *Alternative:* a new engine privilege, `CREATE`, held by default by no one. A name taken by a table the role may not see is refused as "exists", which reveals the name, as in Postgres. |
 
 ---
 
@@ -385,6 +386,53 @@ As built in W1 (2026-12-20), which is done:
   - The refusals above.
   - A dropped table's grants and policies go with it.
   - Row security is only a flag until W3.
+
+As built in W2 (2026-12-20), which is done:
+
+- **A role acts through `ShardEngine.as(role)`:** the same shard, with each transaction, query, schema change, feed,
+  micro-commit and security change made as the role, and `table`, `graph` and `embedding` answering only what it sees.
+  `Shard.begin(options, role)` gives the `Transaction` its role. It reads its `Access` at each statement's snapshot, so
+  a transaction keeps the access it began with (A-15). `$owner` has no `Access` and costs nothing. A session will act
+  through this view once it has logged in (W4).
+- **What a role sees (A-20):** a table it holds a grant on, or owns. A graph or space, if it sees every table the graph
+  or space names. A space's vector table answers as its entity table, for grants and ownership alike (A-4).
+  `Access.visible()` is the schema as the role sees it, made once per `Access`. Anything else is absent: "no table",
+  "no index", "no graph", "no embedding".
+- **The `Txn` reads and writes:**
+  - Whole-row reads need `SELECT` on every column, by a table grant or a grant on each column (A-5). These are `get`,
+    `scan`, `scanIndex`, `under`, `scanUnder`, an entity's `get`, `extension` and `vector`.
+  - `insert` and `promote` of a new row need `INSERT`.
+  - An `update`, or a `put` of an existing row, needs `UPDATE` on each column whose value changes, or on some column if
+    none does. Of a missing row it is an insert, and needs `INSERT`.
+  - `delete`, an entity's `delete`, and `demote` need `DELETE`. `reparent` needs `UPDATE` on the parent column.
+  - `embed` and `unembed` need `UPDATE` on the entity's table.
+  - The engine's own work needs no grant: reference checks, `CASCADE`, `SET NULL`, and the extensions a delete takes.
+    Postgres runs these as the table's owner.
+  - A subtree needs the role to see the ancestor's table and each table between it and the scanned one: the path the
+    subtree is found by, as the planner reads it.
+- **Queries:** `Planner.plan` takes the `Access` and plans against `visible()`. The scope through which every
+  expression names a column checks `SELECT` on that column. A similarity needs `SELECT` on the whole entity table, as
+  does a nearest. A follow, fetch or hop needs `SELECT` on each reference or edge column it goes by. A fetched row, and
+  each entity source the query returns unprojected, needs every column.
+- **Schema changes** (`Ownership`): A-22, provisional (§4).
+  - A role owns the tables it creates, which `$table`'s owner records.
+  - Changing or dropping a table, or adding an index or check to it, needs ownership.
+  - Creating, dropping or changing the state of a graph or a space needs ownership of each table it names, except the
+    tables the same registration creates.
+  - `register` as a role refuses an existing table the role does not see as "exists". It checks this before comparing
+    definitions, so the comparison reveals nothing of it.
+- **Feeds** need `SELECT` on every column of each table (A-16's grant). The refusal under row security is W5's.
+- **`Security` as a role** shows grants, policies, row security and owners only of tables it sees.
+- **`AccessDenied`** (`knowledge-api`) is the refusal of an object the role sees. One it does not see gets the plain
+  "no such" `EngineException`.
+- `GrantTest` and `VectorGrantTest` run in process:
+  - **The grant matrix:** 24 reads, writes and queries of a `Txn`, including follow, hop and fetch, and 6 vector
+    operations. Each runs as roles holding exactly the grants it needs (allowed); none; each need but one; and every
+    other grant on every table (refused as `AccessDenied`).
+  - The column rule (A-5), and absence (A-20).
+  - Ownership of DDL and registration, a revoke applying at the snapshot, and feeds.
+- **Not done here:** the wire's requests still run as `$owner`. Taking `as(role)` per session and the
+  request-privilege table are W4's, with the handshake.
 
 ---
 

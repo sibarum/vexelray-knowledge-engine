@@ -12,6 +12,8 @@ import dev.vexelray.knowledge.api.entity.Schema;
 import dev.vexelray.knowledge.query.Planner;
 import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
 import dev.vexelray.knowledge.storage.io.FileIO;
+import dev.vexelray.knowledge.api.security.Role;
+import dev.vexelray.knowledge.txn.Access;
 import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.txn.ShardSettings;
 
@@ -34,8 +36,15 @@ public final class ShardEngine implements Engine {
     private final AutoCloseable owner;
     private final dev.vexelray.knowledge.api.query.AuditSink audit;
     private final long maxRows;
+    /** The role it acts as (M6): {@code $owner}, unless made by {@link #as(String)}. */
+    private final String role;
 
     private ShardEngine(Shard shard, Driver driver, AutoCloseable owner) {
+        this(shard, driver, owner, Role.OWNER);
+    }
+
+    private ShardEngine(Shard shard, Driver driver, AutoCloseable owner, String role) {
+        this.role = role;
         this.shard = shard;
         this.driver = driver;
         this.owner = owner;
@@ -75,19 +84,44 @@ public final class ShardEngine implements Engine {
         return new ShardEngine(shard, driver, null);
     }
 
+    /**
+     * This engine as {@code role} (M6 plan §6.4): the same shard, with every transaction, query, schema change, feed and
+     * change to roles and grants checked against what the role may do, and the catalog showing only what it may see
+     * (A-20). What a session acts through once it has logged in, and how an application tests its own grants in
+     * process. Closing it closes nothing.
+     *
+     * @throws EngineException if there is no such role now
+     */
+    public ShardEngine as(String role) {
+        if (!role.equals(Role.OWNER)) {
+            shard.access(role);
+        }
+        return new ShardEngine(shard, null, null, role);
+    }
+
+    /** The role it acts as. */
+    public String role() {
+        return role;
+    }
+
+    /** What its role may do now; {@code null} for {@code $owner}. */
+    private Access access() {
+        return role.equals(Role.OWNER) ? null : shard.access(role);
+    }
+
     @Override
     public Outcome ddl(Ddl ddl) {
-        return shard.ddl(ddl);
+        return shard.ddl(ddl, role);
     }
 
     @Override
     public Outcome register(Schema schema) {
-        return shard.register(schema);
+        return shard.register(schema, role);
     }
 
     @Override
     public Outcome register(dev.vexelray.knowledge.api.Definitions definitions) {
-        return shard.register(definitions);
+        return shard.register(definitions, role);
     }
 
     @Override
@@ -100,7 +134,12 @@ public final class ShardEngine implements Engine {
      * for tests that check every path gives the same rows (slice 2 plan §8.4).
      */
     public Txn begin(TxnOptions options, Planner.Chooser chooser) {
-        return new QueryTxn(shard.begin(options), chooser, audit, maxRows);
+        return new QueryTxn(shard.begin(options, role), chooser, audit, maxRows);
+    }
+
+    /** A transaction at {@code snapshot}, which the shard has applied, as this engine's role: a micro-commit's. */
+    Txn beginApplied(dev.vexelray.knowledge.api.Timestamp snapshot) {
+        return shard.beginApplied(snapshot, role);
     }
 
     @Override
@@ -110,28 +149,34 @@ public final class ShardEngine implements Engine {
 
     @Override
     public dev.vexelray.knowledge.api.Changefeed feed(dev.vexelray.knowledge.api.FeedOptions options) {
-        return shard.feed(options);
+        return shard.feed(options, role);
     }
 
-    /** Roles, grants and policies, changed as {@code $owner}: the code holding this engine owns the store (M6, A-12). */
+    /**
+     * Roles, grants and policies, changed as this engine's role: {@code $owner} unless made by {@link #as(String)},
+     * since the code holding the engine owns the store (M6, A-12).
+     */
     @Override
     public dev.vexelray.knowledge.api.security.Security security() {
-        return new ShardSecurity(shard, dev.vexelray.knowledge.api.security.Role.OWNER);
+        return new ShardSecurity(shard, role);
     }
 
     @Override
     public Optional<TableDef> table(String name) {
-        return shard.table(name);
+        Access a = access();
+        return a == null ? shard.table(name) : a.visible().table(name).map(dev.vexelray.knowledge.txn.Catalog.Table::def);
     }
 
     @Override
     public Optional<GraphDef> graph(String name) {
-        return shard.graph(name);
+        Access a = access();
+        return a == null ? shard.graph(name) : a.visible().graph(name);
     }
 
     @Override
     public Optional<dev.vexelray.knowledge.api.EmbeddingDef> embedding(String key) {
-        return shard.embedding(key);
+        Access a = access();
+        return a == null ? shard.embedding(key) : a.visible().embedding(key);
     }
 
     /** The shard beneath, for tests and diagnostics. */

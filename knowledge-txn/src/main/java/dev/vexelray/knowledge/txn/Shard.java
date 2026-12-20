@@ -18,6 +18,7 @@ import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.api.security.Role;
 import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Schema;
@@ -229,6 +230,25 @@ public final class Shard implements AutoCloseable {
         return new ShardFeed(this, options);
     }
 
+    /**
+     * {@link #feed(FeedOptions)} as {@code role}: it needs {@code SELECT} on every column of each table (M6 plan
+     * A-16), and a table it may not see is absent. Row security on feeds is W5's.
+     *
+     * @throws EngineException if a table does not exist or the role may not see it
+     * @throws dev.vexelray.knowledge.api.security.AccessDenied if it may not read one whole
+     */
+    public Changefeed feed(FeedOptions options, String role) {
+        if (!role.equals(Role.OWNER)) {
+            Access a = access(role, hlc.now());
+            for (String name : new java.util.TreeSet<>(options.tables())) {
+                Catalog.Table t = a.visible().table(name).orElseThrow(() -> new EngineException("no table " + name));
+                a.require(dev.vexelray.knowledge.api.security.Action.SELECT, name,
+                        t.def().columns().stream().map(dev.vexelray.knowledge.api.ColumnDef::name).toList());
+            }
+        }
+        return feed(options);
+    }
+
     /** The GC horizon: min(oldest open snapshot, now − R). Nothing at or above it is collected. */
     public Timestamp horizon() {
         Timestamp retained = hlc.current().plusMicros(-settings.retentionMicros());
@@ -248,8 +268,18 @@ public final class Shard implements AutoCloseable {
         return n;
     }
 
-    /** Begins a transaction (slice 1 plan §7.5). */
+    /** Begins a transaction (slice 1 plan §7.5), as {@code $owner}, which may do everything (M6, A-12). */
     public Txn begin(TxnOptions options) {
+        return begin(options, Role.OWNER);
+    }
+
+    /**
+     * Begins a transaction acting as {@code role} (M6 plan §6.4): its reads, writes and queries are checked against
+     * the role's grants at its snapshot.
+     *
+     * @throws EngineException if there is no such role
+     */
+    public Txn begin(TxnOptions options, String role) {
         Timestamp snapshot;
         if (options.trustedSnapshot() != null) {
             Timestamp now = hlc.now();
@@ -263,7 +293,7 @@ public final class Shard implements AutoCloseable {
         } else {
             snapshot = hlc.now();
         }
-        return new Transaction(this, options, snapshot);
+        return new Transaction(this, options, snapshot, role);
     }
 
     /**
@@ -274,6 +304,11 @@ public final class Shard implements AutoCloseable {
      * @throws EngineException if {@code snapshot} is above the applied watermark, or further back than the deadline X
      */
     public Txn beginApplied(Timestamp snapshot) {
+        return beginApplied(snapshot, Role.OWNER);
+    }
+
+    /** {@link #beginApplied(Timestamp)}, acting as {@code role}, as a micro-commit of a role's stream is. */
+    public Txn beginApplied(Timestamp snapshot, String role) {
         Timestamp applied = sequencer.appliedWatermark();
         if (snapshot.isAfter(applied)) {
             throw new EngineException("a snapshot of " + snapshot + " is above what the shard has applied, " + applied);
@@ -283,7 +318,7 @@ public final class Shard implements AutoCloseable {
             throw new EngineException("a snapshot of " + snapshot + " is further back than the deadline allows, "
                     + earliest);
         }
-        return new Transaction(this, TxnOptions.snapshot(), snapshot);
+        return new Transaction(this, TxnOptions.snapshot(), snapshot, role);
     }
 
     /**
@@ -299,10 +334,21 @@ public final class Shard implements AutoCloseable {
         return t.reads();
     }
 
-    /** Applies a schema change in a transaction of its own. */
+    /** Applies a schema change in a transaction of its own, as {@code $owner}. */
     public Outcome ddl(Ddl ddl) {
+        return ddl(ddl, Role.OWNER);
+    }
+
+    /**
+     * Applies a schema change in a transaction of its own, as {@code role}: refused if the role may not make it
+     * ({@link Ownership}). A table it creates is its own.
+     *
+     * @throws EngineException if the role may not make it, or it is invalid
+     */
+    public Outcome ddl(Ddl ddl, String role) {
         Timestamp at = hlc.now();
         Catalog.Schema schema = schema(at);
+        Ownership.check(ddl, role.equals(Role.OWNER) ? null : access(role, at), schema);
         List<CommitRecord.Write> writes = new ArrayList<>();
         List<CompletableFuture<String>> builds = new ArrayList<>();
         // A graph and the tables it names must not change under each other: a drop guards $graph, a graph its tables.
@@ -326,7 +372,7 @@ public final class Shard implements AutoCloseable {
                     throw new EngineException(String.join("; ", problems));
                 }
                 int id = nextId(at);
-                Catalog.Table t = created(id, def);
+                Catalog.Table t = created(id, def, role);
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, Catalog.tableKey(id), Catalog.encode(t)));
                 writes.add(new CommitRecord.Write(SystemObjects.SEQUENCE, Catalog.SEQUENCE_ROW,
                         Catalog.sequenceValue(id + objects(def))));
@@ -447,7 +493,7 @@ public final class Shard implements AutoCloseable {
                         throw new EngineException("table " + space.storage(table) + " exists");
                     }
                     TableDef def = space.storageTable(table);
-                    Catalog.Table t = created(next, def);
+                    Catalog.Table t = created(next, def, role);
                     next += objects(def);
                     writes.add(new CommitRecord.Write(SystemObjects.TABLE, Catalog.tableKey(t.id()), Catalog.encode(t)));
                 }
@@ -656,12 +702,13 @@ public final class Shard implements AutoCloseable {
      * A new table with catalog id {@code id}. Its indexes take the ids after it: a table's id is its rows'
      * classifier, an index's is only its object id in the store.
      */
-    private static Catalog.Table created(int id, TableDef def) {
+    private static Catalog.Table created(int id, TableDef def, String owner) {
         List<Integer> indexIds = new ArrayList<>();
         for (int k = 1; k <= def.allIndexes().size(); k++) {
             indexIds.add(id + k);
         }
-        return new Catalog.Table(id, def, indexIds, def.hierarchical() ? id + 1 + indexIds.size() : 0);
+        return new Catalog.Table(id, def, indexIds, def.hierarchical() ? id + 1 + indexIds.size() : 0, List.of(), owner,
+                false);
     }
 
     /** How many catalog ids a new table takes: its own, one per index, and its ID index if it is hierarchical. */
@@ -677,9 +724,14 @@ public final class Shard implements AutoCloseable {
      * {@code ConstraintViolated}, with the types not registered.
      */
     public Outcome register(Schema schema) {
+        return register(schema, Role.OWNER);
+    }
+
+    /** {@link #register(Schema)} as {@code role}, which {@link Ownership} says what it may change. */
+    public Outcome register(Schema schema, String role) {
         List<EntityType<?>> types = List.copyOf(schema.types());
         List<ExtensionType<?, ?>> extensions = List.copyOf(schema.extensions());
-        Outcome outcome = register(Definitions.of(schema));
+        Outcome outcome = register(Definitions.of(schema), role);
         if (outcome.committed()) {
             registry.add(types, extensions);
         }
@@ -692,6 +744,15 @@ public final class Shard implements AutoCloseable {
      * runs for a client.
      */
     public Outcome register(Definitions definitions) {
+        return register(definitions, Role.OWNER);
+    }
+
+    /**
+     * {@link #register(Definitions)} as {@code role} ({@link Ownership}): it may not register a table that exists and it
+     * may not see, change a table it does not own, or change a graph or space over tables it does not own, except
+     * those it creates now. What it creates is its own.
+     */
+    public Outcome register(Definitions definitions, String role) {
         List<GraphDef> graphs = definitions.graphs();
         List<EmbeddingDef> spaces = definitions.embeddings();
         List<TableDef> defs = definitions.tables();
@@ -703,6 +764,8 @@ public final class Shard implements AutoCloseable {
         }
         Timestamp at = hlc.now();
         Catalog.Schema s = schema(at);
+        Access access = role.equals(Role.OWNER) ? null : access(role, at);
+        Ownership.registering(defs, access, s);
         List<String> problems = new ArrayList<>();
         Map<String, TableDef> changed = new LinkedHashMap<>();
         java.util.Set<String> tables = new java.util.HashSet<>();
@@ -777,6 +840,7 @@ public final class Shard implements AutoCloseable {
         if (!problems.isEmpty()) {
             throw new EngineException("cannot register: " + String.join("; ", problems));
         }
+        Ownership.registered(changed.values(), changedGraphs, changedSpaces, access, s);
         List<CommitRecord.Write> writes = new ArrayList<>();
         List<CommitRequest.ReadItem> guards = new ArrayList<>();
         for (GraphDef g : changedGraphs) {
@@ -803,7 +867,7 @@ public final class Shard implements AutoCloseable {
             Optional<Catalog.Table> existing = s.table(def.name());
             Catalog.Table t;
             if (existing.isEmpty()) {
-                t = created(next, def);
+                t = created(next, def, role);
                 next += objects(def);
             } else {
                 Catalog.Table old = existing.get();
@@ -1043,6 +1107,11 @@ public final class Shard implements AutoCloseable {
      *
      * @throws EngineException if there is no such role at {@code at}
      */
+    /** What {@code role} may do now. */
+    public Access access(String role) {
+        return access(role, hlc.now());
+    }
+
     public Access access(String role, Timestamp at) {
         Catalog.Schema schema = schema(at);
         SecurityCatalog.State state = security(at);

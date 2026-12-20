@@ -17,6 +17,7 @@ import dev.vexelray.knowledge.expr.ExprException;
 import dev.vexelray.knowledge.expr.IrText;
 import dev.vexelray.knowledge.expr.Scope;
 import dev.vexelray.knowledge.index.SecondaryIndex;
+import dev.vexelray.knowledge.txn.Access;
 import dev.vexelray.knowledge.txn.Catalog;
 
 import java.util.ArrayList;
@@ -74,10 +75,13 @@ public final class Planner {
     private final Function<Catalog.Table, List<SecondaryIndex>> indexes;
     private final Chooser chooser;
     private final dev.vexelray.knowledge.vector.VectorIndexPlugins plugins;
+    /** What the query's role may do; {@code null} for one that may do everything. */
+    private final Access access;
 
     private Planner(Catalog.Schema schema, Function<Catalog.Table, List<SecondaryIndex>> indexes, Chooser chooser,
-                    dev.vexelray.knowledge.vector.VectorIndexPlugins plugins) {
-        this.schema = schema;
+                    dev.vexelray.knowledge.vector.VectorIndexPlugins plugins, Access access) {
+        this.access = access;
+        this.schema = access == null ? schema : access.visible();
         this.indexes = indexes;
         this.chooser = chooser;
         this.plugins = plugins;
@@ -100,10 +104,44 @@ public final class Planner {
      */
     public static Physical plan(Rel query, Catalog.Schema schema, Function<Catalog.Table, List<SecondaryIndex>> indexes,
                                 Chooser chooser, dev.vexelray.knowledge.vector.VectorIndexPlugins plugins) {
-        Planner p = new Planner(schema, indexes, chooser, plugins);
+        return plan(query, schema, indexes, chooser, plugins, null);
+    }
+
+    /**
+     * The physical plan for {@code query} as a role that may do what {@code access} says (M6 plan §6.4): it is planned
+     * against the schema the role sees, so a table, graph or space it may not see is absent (A-20); and every column it
+     * names needs {@code SELECT}, as does every column of a row it returns or fetches whole (A-5).
+     *
+     * @param access what the role may do, or {@code null} for a role that may do everything
+     * @throws dev.vexelray.knowledge.api.security.AccessDenied if it names a column, or reads a row, it may not read
+     */
+    public static Physical plan(Rel query, Catalog.Schema schema, Function<Catalog.Table, List<SecondaryIndex>> indexes,
+                                Chooser chooser, dev.vexelray.knowledge.vector.VectorIndexPlugins plugins,
+                                Access access) {
+        Planner p = new Planner(schema, indexes, chooser, plugins, access);
         Physical plan = p.build(query);
         p.checkFetches(plan, plan.scope());
+        for (Shape s : plan.scope().values()) {
+            if (s.entity()) {
+                p.whole(s.table());
+            }
+        }
         return plan;
+    }
+
+    /** Refuses reading {@code column} of {@code t} without {@code SELECT} on it. */
+    private void reads(Catalog.Table t, String column) {
+        if (access != null && column != null) {
+            access.require(dev.vexelray.knowledge.api.security.Action.SELECT, t.def().name(), List.of(column));
+        }
+    }
+
+    /** Refuses reading {@code t}'s rows whole without {@code SELECT} on every column (A-5). */
+    private void whole(Catalog.Table t) {
+        if (access != null) {
+            access.require(dev.vexelray.knowledge.api.security.Action.SELECT, t.def().name(),
+                    t.def().columns().stream().map(dev.vexelray.knowledge.api.ColumnDef::name).toList());
+        }
     }
 
     // ---- analysis and planning ----
@@ -279,6 +317,12 @@ public final class Planner {
             GraphDef.Label l = g.label(name).orElseThrow(() -> new EngineException("graph " + g.name()
                     + " has no label " + name));
             Catalog.Table t = schema.table(l.table()).orElseThrow(() -> new EngineException("no table " + l.table()));
+            if (l.isReference()) {
+                reads(t, l.column());
+            } else if (t.def().isEdge()) {
+                reads(t, t.def().edge().source());
+                reads(t, t.def().edge().target());
+            }
             String nearOut;
             String farOut;
             Catalog.Table from;
@@ -400,6 +444,7 @@ public final class Planner {
         if (s == null || !s.entity()) {
             throw new EngineException("a nearest of " + x.source() + ", which is not an entity source here");
         }
+        whole(s.table());
         String table = s.table().def().name();
         dev.vexelray.knowledge.api.EmbeddingDef space = Spaces.resolve(schema, x.space(), table, x.query());
         Catalog.Table vectors = schema.table(space.storage(table))
@@ -450,6 +495,7 @@ public final class Planner {
         }
         RefDef r = s.table().def().references().stream().filter(x -> x.column().equals(column)).findFirst()
                 .orElseThrow(() -> new EngineException(s.table().def().name() + "." + column + " is not a reference"));
+        reads(s.table(), column);
         Catalog.Table target = schema.table(r.target()).orElseThrow(() -> new EngineException("no table " + r.target()));
         return new Physical.Follow(input, source, column, target, as, kind,
                 merge(input.scope(), Map.of(as, Shape.of(target))));
@@ -700,8 +746,10 @@ public final class Planner {
                 Catalog.Table from = t;
                 RefDef r = from.def().references().stream().filter(x -> x.column().equals(column)).findFirst()
                         .orElseThrow(() -> new EngineException(from.def().name() + "." + column + " is not a reference"));
+                reads(from, column);
                 t = schema.table(r.target()).orElseThrow(() -> new EngineException("no table " + r.target()));
                 tables.add(t);
+                whole(t);
             }
             out.add(new Physical.FetchPath(p.source(), p.references(), tables));
         }
@@ -942,6 +990,9 @@ public final class Planner {
                     throw new ExprException("no column " + (source.isEmpty() ? "" : source + ".") + column
                             + (source.isEmpty() && sources.size() > 1 ? ": name its source" : ""));
                 }
+                if (s.entity() && s.index(column) >= 0) {
+                    reads(s.table(), column);
+                }
                 return t;
             }
 
@@ -951,6 +1002,7 @@ public final class Planner {
                 if (s == null || !s.entity()) {
                     throw new ExprException("a similarity of " + x.source() + ", which is not an entity source here");
                 }
+                whole(s.table());
                 Spaces.resolve(schema, x.space(), s.table().def().name(), x.query());
             }
         };

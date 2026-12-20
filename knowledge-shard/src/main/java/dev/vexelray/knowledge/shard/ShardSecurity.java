@@ -28,6 +28,11 @@ final class ShardSecurity implements Security {
         this.role = role;
     }
 
+    /** Whether its role sees {@code table} now (A-20): {@code $owner} sees every table. */
+    private boolean sees(String table) {
+        return role.equals(Role.OWNER) || shard.access(role).sees(table);
+    }
+
     @Override
     public Outcome change(SecurityChange change) {
         return shard.secure(change, role);
@@ -55,22 +60,25 @@ final class ShardSecurity implements Security {
     @Override
     public List<Grant> grants(String role) {
         SecurityCatalog.State s = shard.security();
-        return s.grants().stream().filter(g -> g.role().equals(role)).sorted(Comparator.comparing(Grant::table)
+        return s.grants().stream().filter(g -> g.role().equals(role) && sees(g.table())).sorted(Comparator.comparing(Grant::table)
                 .thenComparing(g -> g.column() == null ? "" : g.column()).thenComparing(Grant::action)).toList();
     }
 
     @Override
     public List<Policy> policies(String table) {
+        if (!sees(table)) {
+            return List.of();
+        }
         return shard.security().policies(table).stream().sorted(Comparator.comparing(Policy::name)).toList();
     }
 
     @Override
     public boolean rowSecurity(String table) {
-        return shard.catalogTable(table).map(Catalog.Table::rowSecurity).orElse(false);
+        return sees(table) && shard.catalogTable(table).map(Catalog.Table::rowSecurity).orElse(false);
     }
 
     @Override
     public Optional<String> owner(String table) {
-        return shard.catalogTable(table).map(Catalog.Table::owner);
+        return sees(table) ? shard.catalogTable(table).map(Catalog.Table::owner) : Optional.empty();
     }
 }

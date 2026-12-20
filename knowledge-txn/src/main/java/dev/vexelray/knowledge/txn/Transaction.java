@@ -19,6 +19,8 @@ import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.Extension;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
 import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.api.security.Action;
+import dev.vexelray.knowledge.api.security.Role;
 import dev.vexelray.knowledge.api.vector.Embedded;
 import dev.vexelray.knowledge.api.vector.EmbeddingState;
 import dev.vexelray.knowledge.api.vector.Vec;
@@ -93,13 +95,125 @@ final class Transaction implements Txn {
     private final List<CommitRequest.ReadItem> reads = new ArrayList<>();
     private boolean finished;
     private boolean firstStatement = true;
+    /** The role it acts as (M6), and what that role may do at the statement's snapshot; none for {@code $owner}. */
+    private final String role;
+    private Access access;
+    private Timestamp accessAt;
 
     Transaction(Shard shard, TxnOptions options, Timestamp snapshot) {
+        this(shard, options, snapshot, Role.OWNER);
+    }
+
+    /**
+     * A transaction acting as {@code role} (M6 plan §6.4): its reads and writes are checked against the role's grants at
+     * each statement's snapshot, which is the transaction's own under {@code SNAPSHOT} (A-15).
+     */
+    Transaction(Shard shard, TxnOptions options, Timestamp snapshot, String role) {
         this.shard = shard;
         this.options = options;
         this.begun = snapshot;
         this.statement = snapshot;
+        this.role = role;
+        if (!role.equals(Role.OWNER)) {
+            access(snapshot);                   // refuses a role that does not exist, before anything is opened
+        }
         shard.opened(snapshot);
+    }
+
+    /** What its role may do at {@code at}; {@code null} for {@code $owner}, which may do everything (A-12). */
+    private Access access(Timestamp at) {
+        if (role.equals(Role.OWNER)) {
+            return null;
+        }
+        if (access == null || !at.equals(accessAt)) {
+            access = shard.access(role, at);
+            accessAt = at;
+        }
+        return access;
+    }
+
+    /** Table {@code name} as its role sees it at {@code at}: absent if the role may not see it (A-20). */
+    private Catalog.Table seen(String name, Timestamp at) {
+        Catalog.Table t = table(name, at);
+        Access a = access(at);
+        if (a != null && !a.sees(name)) {
+            throw new EngineException("no table " + name);
+        }
+        return t;
+    }
+
+    /** {@link #tableOf}, absent if its role may not see it. */
+    private Catalog.Table seenOf(Id id, Timestamp at) {
+        Catalog.Table t = tableOf(id, at);
+        Access a = access(at);
+        if (a != null && !a.sees(t.def().name())) {
+            throw new EngineException("no table has classifier " + id.classifier() + ", as " + id + " does");
+        }
+        return t;
+    }
+
+    /**
+     * Refuses a subtree of {@code t} under {@code ancestor} unless its role sees the ancestor's table and every
+     * table between it and {@code t}: the path the subtree is found by, as the planner reads it (A-20).
+     */
+    private void ancestry(Catalog.Table t, Id ancestor, Timestamp at) {
+        Access a = access(at);
+        if (a == null) {
+            return;
+        }
+        Catalog.Table above = a.visible().byId().get(ancestor.classifier());
+        if (above == null || !a.visible().descends(t.def().name(), above.def().name())) {
+            throw new EngineException(t.def().name() + " is not below " + (above == null ? ancestor
+                    : above.def().name()) + " in a hierarchy");
+        }
+    }
+
+    /** Refuses a whole-row read of {@code t} without {@code SELECT} on every column (A-5). */
+    private void reads(Catalog.Table t, Timestamp at) {
+        Access a = access(at);
+        if (a != null) {
+            a.require(Action.SELECT, t.def().name(), columns(t));
+        }
+    }
+
+    /** Refuses {@code action} on the whole of {@code t} without a grant on it, or ownership. */
+    private void requires(Action action, Catalog.Table t, Timestamp at) {
+        Access a = access(at);
+        if (a != null) {
+            a.require(action, t.def().name(), List.of());
+        }
+    }
+
+    /**
+     * Refuses writing row {@code id} of {@code t} as {@code after} without the grant it needs: {@code INSERT} if the row
+     * does not exist, and otherwise {@code UPDATE} on each column whose value changes, or on some column if none does.
+     */
+    private void writes(Catalog.Table t, Id id, Row after, Timestamp at) {
+        Access a = access(at);
+        if (a == null) {
+            return;
+        }
+        byte[] key = rowKey(t, id, at);
+        Row before = key == null ? null : rowAt(t, key, at);
+        if (before == null) {
+            a.require(Action.INSERT, t.def().name(), List.of());
+            return;
+        }
+        List<String> changed = new ArrayList<>();
+        List<String> all = columns(t);
+        for (int i = 0; i < all.size(); i++) {
+            if (!java.util.Objects.equals(before.get(i), after.get(i))) {
+                changed.add(all.get(i));
+            }
+        }
+        if (changed.isEmpty() && all.stream().noneMatch(c -> a.may(Action.UPDATE, t.def().name(), c))) {
+            throw a.denied("update " + a.authority(t.def().name()));
+        }
+        a.require(Action.UPDATE, t.def().name(), changed);
+    }
+
+    private static List<String> columns(Catalog.Table t) {
+        return t.def().columns().stream().map(dev.vexelray.knowledge.api.ColumnDef::name).toList();
     }
 
     @Override
@@ -131,7 +245,7 @@ final class Transaction implements Txn {
 
     /** A table a client writes directly: not a system table, whose rows only the engine writes (a space's by embed). */
     private Catalog.Table writable(String name, Timestamp at) {
-        Catalog.Table t = table(name, at);
+        Catalog.Table t = seen(name, at);
         if (t.def().isSystem()) {
             throw new EngineException("table " + name + " is the engine's; write vectors with embed and unembed");
         }
@@ -215,6 +329,7 @@ final class Transaction implements Txn {
     public Id insert(String table, Row row) {
         Timestamp at = statement();
         Catalog.Table t = writable(table, at);
+        requires(Action.INSERT, t, at);
         check(t, row, at);
         if (t.def().extensionOf() != null) {
             throw new EngineException(table + " is an extension: promote its base, or update it by the base's ID");
@@ -229,6 +344,7 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         Catalog.Table t = writable(table, at);
         check(t, row, at);
+        writes(t, id, row, at);
         upsert(t, id, row, at);
     }
 
@@ -252,7 +368,9 @@ final class Transaction implements Txn {
     @Override
     public void delete(String table, Id id) {
         Timestamp at = statement();
-        deleteRow(writable(table, at), id, at);
+        Catalog.Table t = writable(table, at);
+        requires(Action.DELETE, t, at);
+        deleteRow(t, id, at);
     }
 
     /** Checks a row's types, {@code NOT NULL} and its references' classifiers. */
@@ -386,11 +504,14 @@ final class Transaction implements Txn {
     @Override
     public void reparent(Ref<?> ref, Ref<?> newParent) {
         Timestamp at = statement();
-        Catalog.Table t = tableOf(ref.id(), at);
+        Catalog.Table t = seenOf(ref.id(), at);
         if (!t.def().hierarchical()) {
             throw new EngineException(t.def().name() + " has no parent");
         }
         RefDef p = t.def().parentRef();
+        if (access(at) != null) {
+            access(at).require(Action.UPDATE, t.def().name(), List.of(p.column()));
+        }
         Catalog.Table parentTable = table(p.target(), at);
         if (newParent.id().classifier() != parentTable.id()) {
             throw new EngineException(newParent.id() + " is not a " + p.target() + ", the parent of " + t.def().name());
@@ -440,7 +561,9 @@ final class Transaction implements Txn {
     public <T> List<T> under(Ref<?> ancestor, EntityType<T> type) {
         Timestamp at = statement();
         shard.registry.require(type.javaType(), type);
-        Catalog.Table t = table(type.table().name(), at);
+        Catalog.Table t = seen(type.table().name(), at);
+        reads(t, at);
+        ancestry(t, ancestor.id(), at);
         Registry.Mapping mapping = shard.registry.mapping(t, type);
         List<T> out = new ArrayList<>();
         for (Map.Entry<Id, Row> e : subtree(t, ancestor.id(), at)) {
@@ -452,7 +575,10 @@ final class Transaction implements Txn {
     @Override
     public RowCursor scanUnder(String table, Id ancestor) {
         Timestamp at = statement();
-        return cursor(subtree(table(table, at), ancestor, at).iterator());
+        Catalog.Table t = seen(table, at);
+        reads(t, at);
+        ancestry(t, ancestor, at);
+        return cursor(subtree(t, ancestor, at).iterator());
     }
 
     /** The rows of {@code t} whose storage keys begin with the entity {@code ancestor}'s, in key order. */
@@ -481,7 +607,7 @@ final class Transaction implements Txn {
         }
         Timestamp at = statement();
         ExtensionType<?, ?> type = shard.registry.extensionTypeOf(extension);
-        Catalog.Table x = table(type.table().name(), at);
+        Catalog.Table x = seen(type.table().name(), at);
         Catalog.Table b = table(x.def().extensionOf(), at);
         if (base.id().classifier() != b.id()) {
             throw new EngineException(base.id() + " is not a " + b.def().name() + ", which " + x.def().name()
@@ -495,6 +621,7 @@ final class Transaction implements Txn {
             throw new EngineException(type.javaType().getSimpleName() + ": " + e.getMessage(), e);
         }
         check(x, row, at);
+        writes(x, base.id(), row, at);
         upsert(x, base.id(), row, at);
     }
 
@@ -507,7 +634,8 @@ final class Transaction implements Txn {
     public <B, X extends Extension<B>> Optional<X> extension(Ref<B> base, ExtensionType<X, B> type) {
         Timestamp at = statement();
         shard.registry.require(type.javaType(), type);
-        Catalog.Table x = table(type.table().name(), at);
+        Catalog.Table x = seen(type.table().name(), at);
+        reads(x, at);
         byte[] key = rowKey(x, base.id(), at);
         Row row = key == null ? null : rowAt(x, key, at);
         return row == null ? Optional.empty() : Optional.of(type.fromRow(
@@ -518,7 +646,9 @@ final class Transaction implements Txn {
     public <B, X extends Extension<B>> void demote(Ref<B> base, ExtensionType<X, B> type) {
         Timestamp at = statement();
         shard.registry.require(type.javaType(), type);
-        deleteRow(table(type.table().name(), at), base.id(), at);
+        Catalog.Table x = seen(type.table().name(), at);
+        requires(Action.DELETE, x, at);
+        deleteRow(x, base.id(), at);
     }
 
     // ---- vectors (slice 4 plan §7.3) ----
@@ -529,12 +659,13 @@ final class Transaction implements Txn {
 
     private SpaceOn spaceOn(String table, String key, Timestamp at) {
         Catalog.Schema s = schema(at);
-        EmbeddingDef space = s.embedding(key).orElseThrow(() -> new EngineException("no embedding " + key));
+        EmbeddingDef space = s.embedding(key).filter(e -> access(at) == null || access(at).sees(e))
+                .orElseThrow(() -> new EngineException("no embedding " + key));
         if (!space.tables().contains(table)) {
             throw new EngineException("embedding " + key + " does not apply to " + table + ", but to "
                     + space.tables());
         }
-        return new SpaceOn(space, table(table, at), table(space.storage(table), at));
+        return new SpaceOn(space, seen(table, at), table(space.storage(table), at));
     }
 
     @Override
@@ -542,6 +673,7 @@ final class Transaction implements Txn {
         Timestamp at = statement();
         SpaceOn on = spaceOn(table, key, at);
         EmbeddingDef space = on.space();
+        requires(Action.UPDATE, on.entity(), at);
         if (space.state() == EmbeddingState.RETIRED) {
             throw new EngineException("embedding " + key + " is retired");
         }
@@ -564,13 +696,16 @@ final class Transaction implements Txn {
     @Override
     public void unembed(String table, Id id, String key) {
         Timestamp at = statement();
-        deleteRow(spaceOn(table, key, at).vectors(), id, at);
+        SpaceOn on = spaceOn(table, key, at);
+        requires(Action.UPDATE, on.entity(), at);
+        deleteRow(on.vectors(), id, at);
     }
 
     @Override
     public Optional<Embedded> vector(String table, Id id, String key) {
         Timestamp at = statement();
         SpaceOn on = spaceOn(table, key, at);
+        reads(on.entity(), at);
         Row row = current(on.entity(), id, at);
         Row vector = row == null ? null : current(on.vectors(), id, at);
         return vector == null ? Optional.empty()
@@ -579,7 +714,9 @@ final class Transaction implements Txn {
 
     @Override
     public Optional<EmbeddingDef> embedding(String name) {
-        Catalog.Schema s = schema(statement());
+        Timestamp at = statement();
+        Access a = access(at);
+        Catalog.Schema s = a == null ? schema(at) : a.visible();
         if (name.indexOf('@') >= 0) {
             return s.embedding(name);
         }
@@ -593,7 +730,7 @@ final class Transaction implements Txn {
     public <T> Ref<T> newRef(EntityType<T> type) {
         Timestamp at = statement();
         shard.registry.require(type.javaType(), type);
-        return Ref.of(shard.generator.next(table(type.table().name(), at).id()));
+        return Ref.of(shard.generator.next(seen(type.table().name(), at).id()));
     }
 
     @Override
@@ -603,7 +740,7 @@ final class Transaction implements Txn {
         }
         Timestamp at = statement();
         EntityType<T> type = shard.registry.typeOf(entity);
-        Catalog.Table t = table(type.table().name(), at);
+        Catalog.Table t = seen(type.table().name(), at);
         Ref<T> ref = type.id(entity);
         if (ref == null) {
             throw new EngineException(type.javaType().getSimpleName() + " has a null @Id");
@@ -620,13 +757,15 @@ final class Transaction implements Txn {
             throw new EngineException(type.javaType().getSimpleName() + ": " + e.getMessage(), e);
         }
         check(t, row, at);
+        writes(t, id, row, at);
         upsert(t, id, row, at);
     }
 
     @Override
     public <T> Optional<T> get(Ref<T> ref) {
         Timestamp at = statement();
-        Catalog.Table t = tableOf(ref.id(), at);
+        Catalog.Table t = seenOf(ref.id(), at);
+        reads(t, at);
         EntityType<T> type = shard.registry.typeOf(t);
         Row row = current(t, ref.id(), at);
         return row == null ? Optional.empty()
@@ -636,7 +775,9 @@ final class Transaction implements Txn {
     @Override
     public void delete(Ref<?> ref) {
         Timestamp at = statement();
-        deleteRow(tableOf(ref.id(), at), ref.id(), at);
+        Catalog.Table t = seenOf(ref.id(), at);
+        requires(Action.DELETE, t, at);
+        deleteRow(t, ref.id(), at);
     }
 
     // ---- reads ----
@@ -650,13 +791,17 @@ final class Transaction implements Txn {
     @Override
     public Optional<Row> get(String table, Id id) {
         Timestamp at = statement();
-        return Optional.ofNullable(current(table(table, at), id, at));
+        Catalog.Table t = seen(table, at);
+        reads(t, at);
+        return Optional.ofNullable(current(t, id, at));
     }
 
     @Override
     public RowCursor scan(String table) {
         Timestamp at = statement();
-        return cursor(scanRows(table(table, at), at).iterator());
+        Catalog.Table t = seen(table, at);
+        reads(t, at);
+        return cursor(scanRows(t, at).iterator());
     }
 
     private List<Map.Entry<Id, Row>> scanRows(Catalog.Table t, Timestamp at) {
@@ -672,7 +817,9 @@ final class Transaction implements Txn {
     public RowCursor scanIndex(String index, KeyRange range) {
         Timestamp at = statement();
         Map.Entry<Catalog.Table, Integer> where = schema(at).index(index)
+                .filter(w -> access(at) == null || access(at).sees(w.getKey().def().name()))
                 .orElseThrow(() -> new EngineException("no index " + index));
+        reads(where.getKey(), at);
         return cursor(indexRows(where.getKey(), index, range, at).iterator());
     }
 
@@ -756,6 +903,11 @@ final class Transaction implements Txn {
                     }
                 }
                 return shard.vectors.search(vectors, metric, query, beam, at, accept, own);
+            }
+
+            @Override
+            public Access access() {
+                return Transaction.this.access(at);
             }
 
             @Override

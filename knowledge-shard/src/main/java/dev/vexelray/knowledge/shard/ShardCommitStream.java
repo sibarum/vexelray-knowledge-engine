@@ -77,7 +77,7 @@ final class ShardCommitStream implements CommitStream {
         CompletableFuture<Outcome> out;
         Txn t = null;
         try {
-            t = snapshot == null ? engine.begin(TxnOptions.snapshot()) : engine.shard().beginApplied(snapshot);
+            t = snapshot == null ? engine.begin(TxnOptions.snapshot()) : engine.beginApplied(snapshot);
             apply(t, writes);
             out = t.commitAsync(options == null ? CommitOptions.none() : options);
         } catch (RuntimeException e) {

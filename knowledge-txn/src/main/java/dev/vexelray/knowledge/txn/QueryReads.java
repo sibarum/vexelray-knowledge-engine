@@ -61,6 +61,14 @@ public interface QueryReads {
         return null;
     }
 
+    /**
+     * What the statement's role may do at its snapshot, which the planner checks each name and column against (M6
+     * plan §6.4); {@code null} for {@code $owner}, which may do everything.
+     */
+    default Access access() {
+        return null;
+    }
+
     /** The vector index plugins the planner may use (architecture.md §10). */
     default dev.vexelray.knowledge.vector.VectorIndexPlugins vectorPlugins() {
         return dev.vexelray.knowledge.vector.VectorIndexPlugins.builtIn();

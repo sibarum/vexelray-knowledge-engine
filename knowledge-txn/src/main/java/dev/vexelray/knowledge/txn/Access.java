@@ -1,6 +1,7 @@
 package dev.vexelray.knowledge.txn;
 
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.security.AccessDenied;
 import dev.vexelray.knowledge.api.security.Action;
 import dev.vexelray.knowledge.api.security.Grant;
 import dev.vexelray.knowledge.api.security.Policy;
@@ -41,6 +42,10 @@ public final class Access {
     private final SecurityCatalog.State state;
     /** Each table's grants to these roles: by action, the columns granted, {@code ""} for the whole table. */
     private final Map<String, Map<Action, Set<String>>> grants;
+    /** Each space's vector table to its entity table, made when first asked; one object per schema, so no race harms. */
+    private volatile Map<String, String> vectorTables;
+    /** {@link #visible()}, made when first asked. */
+    private volatile Catalog.Schema visible;
 
     private Access(String role, Set<String> roles, Set<Privilege> privileges, Catalog.Schema schema,
                    SecurityCatalog.State state, Map<String, Map<Action, Set<String>>> grants) {
@@ -138,15 +143,18 @@ public final class Access {
         return state.roles().get(role);
     }
 
-    /** Whether it owns {@code table}: it holds {@code ADMIN}, or is the table's owner. False for no such table. */
+    /**
+     * Whether it owns {@code table}: it holds {@code ADMIN}, or is the table's owner. False for no such table. A
+     * space's vector table answers as its entity table, as everywhere here.
+     */
     public boolean owns(String table) {
-        Catalog.Table t = schema.byName().get(table);
+        Catalog.Table t = schema.byName().get(authority(table));
         return t != null && (admin() || roles.contains(t.owner()));
     }
 
     /** Whether it may take {@code action} on the whole of {@code table}: every column. */
     public boolean may(Action action, String table) {
-        return owns(table) || granted(table, action, "");
+        return owns(table) || granted(authority(table), action, "");
     }
 
     /**
@@ -154,7 +162,7 @@ public final class Access {
      * {@code SELECT} and {@code UPDATE}, one on the column.
      */
     public boolean may(Action action, String table, String column) {
-        return may(action, table) || action.onColumns() && granted(table, action, column);
+        return may(action, table) || action.onColumns() && granted(authority(table), action, column);
     }
 
     /** Whether it may take some action on {@code table}: whether the table is visible to it (A-20). */
@@ -162,7 +170,7 @@ public final class Access {
         if (owns(table)) {
             return true;
         }
-        Map<Action, Set<String>> on = grants.get(table);
+        Map<Action, Set<String>> on = grants.get(authority(table));
         return on != null && !on.isEmpty();
     }
 
@@ -173,6 +181,137 @@ public final class Access {
         }
         Set<String> columns = on.get(action);
         return columns != null && columns.contains(column);
+    }
+
+    /**
+     * The table whose grants and owner stand for {@code table}'s: a space's vector table answers as the entity table it
+     * holds the vectors of (A-4), and every other table as itself.
+     */
+    public String authority(String table) {
+        Map<String, String> v = vectorTables;
+        if (v == null) {
+            v = new HashMap<>();
+            for (dev.vexelray.knowledge.api.EmbeddingDef e : schema.embeddings().values()) {
+                for (String t : e.tables()) {
+                    v.put(e.storage(t), t);
+                }
+            }
+            vectorTables = v;
+        }
+        return v.getOrDefault(table, table);
+    }
+
+    /** Whether it sees graph {@code g}: every table it names (A-4, A-20). */
+    public boolean sees(dev.vexelray.knowledge.api.GraphDef g) {
+        for (String n : g.nodes()) {
+            if (!sees(n)) {
+                return false;
+            }
+        }
+        for (dev.vexelray.knowledge.api.GraphDef.Label l : g.labels()) {
+            if (!sees(l.table())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Whether it sees space {@code e}: every table it applies to (A-4, A-20). */
+    public boolean sees(dev.vexelray.knowledge.api.EmbeddingDef e) {
+        for (String t : e.tables()) {
+            if (!sees(t)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The schema as it sees it (A-20): the tables it sees, with the vector tables of the spaces it sees, and the graphs
+     * and spaces it sees. What it plans queries against, so a name it may not see is absent there as anywhere.
+     * {@code ADMIN} sees the whole schema.
+     */
+    public Catalog.Schema visible() {
+        Catalog.Schema v = visible;
+        if (v != null) {
+            return v;
+        }
+        if (admin()) {
+            v = schema;
+        } else {
+            Map<String, Catalog.Table> byName = new HashMap<>();
+            Map<Integer, Catalog.Table> byId = new HashMap<>();
+            for (Catalog.Table t : schema.byName().values()) {
+                if (sees(t.def().name())) {
+                    byName.put(t.def().name(), t);
+                    byId.put(t.id(), t);
+                }
+            }
+            Map<String, dev.vexelray.knowledge.api.GraphDef> graphs = new HashMap<>();
+            schema.graphs().forEach((k, g) -> {
+                if (sees(g)) {
+                    graphs.put(k, g);
+                }
+            });
+            Map<String, dev.vexelray.knowledge.api.EmbeddingDef> spaces = new HashMap<>();
+            schema.embeddings().forEach((k, e) -> {
+                if (sees(e)) {
+                    spaces.put(k, e);
+                }
+            });
+            v = new Catalog.Schema(Map.copyOf(byName), Map.copyOf(byId), Map.copyOf(graphs), Map.copyOf(spaces));
+        }
+        visible = v;
+        return v;
+    }
+
+    /** The schema it was built from, whole: what the engine's own work (references, cascades) reads. */
+    public Catalog.Schema schema() {
+        return schema;
+    }
+
+    /** A refusal of what it may not do to an object it sees: "role R may not {@code what}". */
+    public AccessDenied denied(String what) {
+        return new AccessDenied("role " + role + " may not " + what);
+    }
+
+    /**
+     * Refuses unless it may take {@code action} on each of {@code columns} of {@code table}; the whole table when
+     * {@code columns} is empty.
+     */
+    public void require(Action action, String table, java.util.Collection<String> columns) {
+        if (columns.isEmpty()) {
+            if (!may(action, table)) {
+                throw denied(verb(action) + " " + authority(table));
+            }
+            return;
+        }
+        for (String c : columns) {
+            if (!may(action, table, c)) {
+                throw denied(verb(action) + " " + authority(table) + "." + c);
+            }
+        }
+    }
+
+    /** Refuses unless it owns {@code table}. */
+    public void requireOwner(String table) {
+        if (!owns(table)) {
+            throw denied("change " + authority(table) + ", which " + owner(table) + " owns");
+        }
+    }
+
+    private String owner(String table) {
+        Catalog.Table t = schema.byName().get(authority(table));
+        return t == null ? "nobody" : t.owner();
+    }
+
+    private static String verb(Action action) {
+        return switch (action) {
+            case SELECT -> "read";
+            case INSERT -> "insert into";
+            case UPDATE -> "update";
+            case DELETE -> "delete from";
+        };
     }
 
     /** Whether it bypasses {@code table}'s row security: it holds {@code ADMIN} or owns the table. */
