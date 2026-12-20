@@ -1,0 +1,52 @@
+package dev.vexelray.knowledge.api.security;
+
+import dev.vexelray.knowledge.api.Outcome;
+
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Roles, grants and row policies (architecture.md §12, M6 plan §6.6): changed by {@link #change}, each in a
+ * transaction of its own, and read as they are now. In process every change is made as {@link Role#OWNER}; over a
+ * link, as the session's role.
+ *
+ * <pre>{@code
+ * Security s = engine.security();
+ * s.change(new SecurityChange.CreateRole(Role.user("ada")));
+ * s.change(new SecurityChange.AddGrant(Grant.on("ada", Action.SELECT, "person")));
+ * s.change(new SecurityChange.CreatePolicy(Policy.of("person", "own", Action.SELECT, "(= owner (col $session role))", null)));
+ * s.change(new SecurityChange.SetRowSecurity("person", true));
+ * }</pre>
+ */
+public interface Security {
+
+    /**
+     * Makes a change.
+     *
+     * @return how it ended; it can conflict with a concurrent change
+     * @throws dev.vexelray.knowledge.api.EngineException if it is invalid or not allowed: a role or table that does
+     *         not exist, a cycle of memberships, a predicate that does not type, a change its maker may not make
+     */
+    Outcome change(SecurityChange change);
+
+    /** The role named {@code name} now; {@link Role#OWNER} is always there. */
+    Optional<Role> role(String name);
+
+    /** Every role now, by name, without {@link Role#OWNER}. */
+    List<Role> roles();
+
+    /** The roles {@code role} is directly a member of, by name. */
+    List<String> memberOf(String role);
+
+    /** The grants to {@code role} directly, in table, column and action order. */
+    List<Grant> grants(String role);
+
+    /** The row policies on {@code table}, by name. */
+    List<Policy> policies(String table);
+
+    /** Whether {@code table}'s row security is on. */
+    boolean rowSecurity(String table);
+
+    /** The role that owns {@code table}, if it exists. */
+    Optional<String> owner(String table);
+}

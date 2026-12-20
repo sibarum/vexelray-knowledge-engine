@@ -40,16 +40,20 @@ final class EdgeCatalogTest {
 
     @Test
     void format5RowsStillRead() throws Exception {
-        byte[] six = Catalog.encode(new Catalog.Table(50, NODE, List.of()));
+        byte[] seven = Catalog.encode(new Catalog.Table(50, NODE, List.of()));
+        assertEquals(7, seven[0]);
+        // Format 7 (M6) is format 6 with the owner ($owner: its length and 6 bytes) and the row security byte after.
+        byte[] six = Arrays.copyOf(seven, seven.length - (1 + 6 + 1));
+        six[0] = 6;
+        assertEquals(NODE, Catalog.decode(six).def());
         // A table with no indexes, parent or build ends: parent, base, source, target, then the build count, each 0.
-        assertEquals(6, six[0]);
         assertTrue(Arrays.equals(new byte[5], Arrays.copyOfRange(six, six.length - 5, six.length)));
         byte[] five = Arrays.copyOf(six, six.length - 2);
         five[0] = 5;
         assertEquals(NODE, Catalog.decode(five).def());
-        byte[] seven = six.clone();
-        seven[0] = 7;
-        assertThrows(StoreCorruptedException.class, () -> Catalog.decode(seven));
+        byte[] eight = seven.clone();
+        eight[0] = 8;
+        assertThrows(StoreCorruptedException.class, () -> Catalog.decode(eight));
     }
 
     @Test

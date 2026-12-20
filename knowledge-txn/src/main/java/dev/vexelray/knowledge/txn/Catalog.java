@@ -12,6 +12,7 @@ import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.query.Expr;
+import dev.vexelray.knowledge.api.security.Role;
 import dev.vexelray.knowledge.api.vector.ElementType;
 import dev.vexelray.knowledge.api.vector.EmbeddingState;
 import dev.vexelray.knowledge.api.vector.ScoreMode;
@@ -62,12 +63,17 @@ public final class Catalog {
      *                  else 0
      * @param building  the indexes and checks of its definition still being built (slice 2 plan §7.7): maintained and
      *                  enforced by every write, but an index is not read until it is public
+     * @param owner     the role that created it (M6 plan A-4), which may change it and grant on it; {@code $owner}
+     *                  for a table created in process, or stored before M6
+     * @param rowSecurity whether its rows are filtered by its row policies (M6 plan A-6)
      */
-    public record Table(int id, TableDef def, List<Integer> indexIds, int idIndexId, List<String> building) {
+    public record Table(int id, TableDef def, List<Integer> indexIds, int idIndexId, List<String> building,
+                        String owner, boolean rowSecurity) {
 
         public Table {
             indexIds = List.copyOf(indexIds);
             building = List.copyOf(building);
+            java.util.Objects.requireNonNull(owner, "owner");
             if (indexIds.size() != def.allIndexes().size()) {
                 throw new IllegalArgumentException("one object id per index");
             }
@@ -76,12 +82,30 @@ public final class Catalog {
             }
         }
 
+        /** A table owned by {@code $owner}, without row security. */
+        public Table(int id, TableDef def, List<Integer> indexIds, int idIndexId, List<String> building) {
+            this(id, def, indexIds, idIndexId, building, Role.OWNER, false);
+        }
+
         public Table(int id, TableDef def, List<Integer> indexIds, int idIndexId) {
             this(id, def, indexIds, idIndexId, List.of());
         }
 
         public Table(int id, TableDef def, List<Integer> indexIds) {
             this(id, def, indexIds, 0);
+        }
+
+        /**
+         * This table with a new definition, index ids and builds: the same id, ID index, owner and row security. What a
+         * schema change or a finished build writes.
+         */
+        public Table changed(TableDef newDef, List<Integer> newIndexIds, List<String> newBuilding) {
+            return new Table(id, newDef, newIndexIds, idIndexId, newBuilding, owner, rowSecurity);
+        }
+
+        /** This table with row security on or off. */
+        public Table withRowSecurity(boolean on) {
+            return new Table(id, def, indexIds, idIndexId, building, owner, on);
         }
 
         /** Whether the index or check named {@code name} is still being built. */
@@ -205,9 +229,10 @@ public final class Catalog {
     /**
      * Format 2 adds each index's object id; format 3 references, their reverse indexes' ids, and checks as IR; format
      * 4 the parent, the extension's base and the ID index's object id; format 5 the indexes and checks being built;
-     * format 6 an edge's source and target.
+     * format 6 an edge's source and target; format 7 (M6 plan §6.1) the owner and whether row security is on. A row of
+     * an earlier format reads as owned by {@code $owner}, without row security.
      */
-    private static final int FORMAT = 6;
+    private static final int FORMAT = 7;
     /** The format of a {@code $graph} row. */
     private static final int GRAPH_FORMAT = 1;
     /** The format of an {@code $embedding} row. */
@@ -352,6 +377,8 @@ public final class Catalog {
         for (String b : t.building) {
             text(out, b);
         }
+        text(out, t.owner);
+        out.writeByte(t.rowSecurity ? 1 : 0);
         return out.toByteArray();
     }
 
@@ -434,10 +461,16 @@ public final class Catalog {
                     building.add(text(in));
                 }
             }
+            String owner = Role.OWNER;
+            boolean rowSecurity = false;
+            if (format >= 7) {
+                owner = text(in);
+                rowSecurity = in.readByte() == 1;
+            }
             if (in.hasRemaining()) {
                 throw new StoreCorruptedException("bytes after a $table row");
             }
-            return new Table(id, def, indexIds, idIndexId, building);
+            return new Table(id, def, indexIds, idIndexId, building, owner, rowSecurity);
         } catch (MalformedException | IllegalArgumentException e) {
             throw new StoreCorruptedException("a $table row: " + e.getMessage());
         }

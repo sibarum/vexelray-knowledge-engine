@@ -18,14 +18,22 @@ public sealed interface Expr {
 
     /**
      * A column of a source. {@code source} is the name a relational node binds ({@link Rel.Scan#as()} and the like),
-     * or empty for the one row in scope, as in a check constraint.
+     * or empty for the one row in scope, as in a check constraint. Two sources are the engine's, read by row policies
+     * (M6 plan A-6): {@code $session}, whose {@code role} is the session's role, and {@code $role}, whose column of a
+     * role's name is whether the session is that role. Nothing else binds them.
      */
     record Col(String source, String column) implements Expr {
+
+        /** The source a row policy reads the session from: {@code (col $session role)}. */
+        public static final String SESSION = "$session";
+        /** The source a row policy reads the session's roles from: {@code (col $role <name>)}. */
+        public static final String ROLE = "$role";
+
         public Col {
             if (source == null) {
                 source = "";
             }
-            if (!source.isEmpty()) {
+            if (!source.isEmpty() && !source.equals(SESSION) && !source.equals(ROLE)) {
                 Rel.checkName("source", source);
             }
             Rel.checkName("column", column);

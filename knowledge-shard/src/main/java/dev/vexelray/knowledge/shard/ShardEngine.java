@@ -113,6 +113,12 @@ public final class ShardEngine implements Engine {
         return shard.feed(options);
     }
 
+    /** Roles, grants and policies, changed as {@code $owner}: the code holding this engine owns the store (M6, A-12). */
+    @Override
+    public dev.vexelray.knowledge.api.security.Security security() {
+        return new ShardSecurity(shard, dev.vexelray.knowledge.api.security.Role.OWNER);
+    }
+
     @Override
     public Optional<TableDef> table(String name) {
         return shard.table(name);

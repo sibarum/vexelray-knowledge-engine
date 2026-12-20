@@ -61,6 +61,14 @@ public final class Shard implements AutoCloseable {
     final VersionStore store;
     final Sequencer sequencer;
     final Catalog catalog = new Catalog();
+    final SecurityCatalog security = new SecurityCatalog();
+    /** {@link Access} by role, schema and security state: both are cached by version, so identity is enough. */
+    private final Map<Object, Access> accesses = new java.util.LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Object, Access> e) {
+            return size() > 256;
+        }
+    };
     final IdGenerator generator;
     final Hlc hlc;
     final ShardSettings settings;
@@ -346,12 +354,12 @@ public final class Shard implements AutoCloseable {
                     throw new EngineException("table " + name + " is named by graph " + String.join(", ", graphs));
                 }
                 writes.add(CommitRecord.Write.delete(SystemObjects.TABLE, t.catalogKey()));
+                SecurityChanges.dropTable(name, security(at), writes, guards);
             }
             case Ddl.AddColumn(String name, String column, ColumnType type) -> {
                 Catalog.Table t = userTable(schema, name);
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
-                        Catalog.encode(new Catalog.Table(t.id(), t.def().withColumn(column, type), t.indexIds(),
-                                t.idIndexId(), t.building()))));
+                        Catalog.encode(t.changed(t.def().withColumn(column, type), t.indexIds(), t.building()))));
             }
             case Ddl.AddIndex(String name, IndexDef index) -> {
                 Catalog.Table t = userTable(schema, name);
@@ -372,7 +380,7 @@ public final class Shard implements AutoCloseable {
                 List<String> building = new ArrayList<>(t.building());
                 building.add(index.name());
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
-                        Catalog.encode(new Catalog.Table(t.id(), def, ids, t.idIndexId(), building))));
+                        Catalog.encode(t.changed(def, ids, building))));
                 writes.add(new CommitRecord.Write(SystemObjects.SEQUENCE, Catalog.SEQUENCE_ROW,
                         Catalog.sequenceValue(id + 1)));
                 builds.add(builder.expect(t.id(), index.name()));
@@ -393,7 +401,7 @@ public final class Shard implements AutoCloseable {
                 List<String> building = new ArrayList<>(t.building());
                 building.add(check.name());
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
-                        Catalog.encode(new Catalog.Table(t.id(), def, t.indexIds(), t.idIndexId(), building))));
+                        Catalog.encode(t.changed(def, t.indexIds(), building))));
                 builds.add(builder.expect(t.id(), check.name()));
             }
             case Ddl.CreateGraph(GraphDef graph) -> {
@@ -816,7 +824,7 @@ public final class Shard implements AutoCloseable {
                         building.add(k.name());
                     }
                 }
-                t = new Catalog.Table(old.id(), def, ids, old.idIndexId(), building);
+                t = old.changed(def, ids, building);
                 for (String name : building) {
                     if (!old.isBuilding(name)) {
                         builds.add(builder.expect(old.id(), name));
@@ -1015,6 +1023,80 @@ public final class Shard implements AutoCloseable {
         } catch (IOException e) {
             throw new EngineException("reading the catalog at " + at, e);
         }
+    }
+
+    /** Roles, memberships, grants and policies at {@code at}, waiting for the watermark (M6 plan §6.1). */
+    SecurityCatalog.State security(Timestamp at) {
+        for (int object : SecurityCatalog.OBJECTS) {
+            serve(new CommitRequest.RangeRead(object, new byte[0], null), at);
+        }
+        try {
+            return security.at(store, at);
+        } catch (IOException e) {
+            throw new EngineException("reading roles and grants at " + at, e);
+        }
+    }
+
+    /**
+     * What {@code role} may do at {@code at} (M6 plan §6.1, A-15): its roles, privileges, grants and policies at that
+     * snapshot.
+     *
+     * @throws EngineException if there is no such role at {@code at}
+     */
+    public Access access(String role, Timestamp at) {
+        Catalog.Schema schema = schema(at);
+        SecurityCatalog.State state = security(at);
+        List<Object> key = List.of(role, new Identity(schema), new Identity(state));
+        synchronized (accesses) {
+            Access cached = accesses.get(key);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        Access a = Access.of(role, schema, state);
+        synchronized (accesses) {
+            accesses.put(key, a);
+        }
+        return a;
+    }
+
+    /** An object compared by identity: a cached schema or security state, which is one object per version. */
+    private record Identity(Object of) {
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof Identity i && i.of == of;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(of);
+        }
+    }
+
+    /**
+     * Makes a change to roles, grants or policies as {@code role}, in a transaction of its own (M6 plan §6.1).
+     *
+     * @return how it ended: committed, also when it changes nothing; or a conflict with a concurrent change
+     * @throws EngineException if {@code role} may not make it, or it is not valid
+     */
+    public Outcome secure(dev.vexelray.knowledge.api.security.SecurityChange change, String role) {
+        Timestamp at = hlc.now();
+        SecurityChanges.Planned p = SecurityChanges.plan(change, access(role, at), schema(at), security(at));
+        if (p.writes() == null || p.writes().isEmpty()) {
+            return new Outcome.Committed(at);
+        }
+        return await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
+                p.writes(), p.guards(), List.of(), List.of())));
+    }
+
+    /** Roles, memberships, grants and policies now. */
+    public SecurityCatalog.State security() {
+        return security(hlc.now());
+    }
+
+    /** The table's owner and whether its row security is on, now. */
+    public Optional<Catalog.Table> catalogTable(String name) {
+        return schema(hlc.now()).table(name);
     }
 
     static Catalog.Table table(Catalog.Schema schema, String name) {

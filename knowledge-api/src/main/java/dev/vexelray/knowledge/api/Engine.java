@@ -73,6 +73,14 @@ public interface Engine extends AutoCloseable {
      */
     Changefeed feed(FeedOptions options);
 
+    /**
+     * Roles, grants and row policies (M6). In process, changes are made as {@link
+     * dev.vexelray.knowledge.api.security.Role#OWNER}.
+     *
+     * @throws EngineException where it is not built yet: over a link, until M6's W4
+     */
+    dev.vexelray.knowledge.api.security.Security security();
+
     /** The table's definition now, if it exists. */
     Optional<TableDef> table(String name);
 

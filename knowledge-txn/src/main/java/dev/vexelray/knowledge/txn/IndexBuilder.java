@@ -301,14 +301,14 @@ final class IndexBuilder {
         building.remove(b.name);
         Catalog.Table next;
         if (b.failure == null) {
-            next = new Catalog.Table(t.id(), t.def(), t.indexIds(), t.idIndexId(), building);
+            next = t.changed(t.def(), t.indexIds(), building);
         } else {
             var def = t.def().without(b.name);
             List<Integer> ids = new ArrayList<>();
             for (IndexDef i : def.allIndexes()) {
                 ids.add(t.indexId(i.name()));
             }
-            next = new Catalog.Table(t.id(), def, ids, t.idIndexId(), building);
+            next = t.changed(def, ids, building);
         }
         List<CommitRecord.Write> writes = List.of(
                 new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(), Catalog.encode(next)),

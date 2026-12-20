@@ -1,7 +1,7 @@
 # Slice M6: authentication and authorisation
 
-Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 is
-done (§10); next is W1. This is M6 in
+Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 and
+W1 are done (§10); next is W2. This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -341,6 +341,50 @@ As built in W0 (2026-12-20), which is done:
 - **G1 and G2 raised** with elektro-Q, as its netcode-design.md §10 questions 6 and 7 (atchung `7e2d270`). G2 was
   checked, and the address is not exposed (§5).
 - **The guards:** `knowledge-auth` is in `GuardsTest.MODULES`, and may name `time` and `api` only.
+
+As built in W1 (2026-12-20), which is done:
+
+- **The API:** `knowledge-api`'s `security` package has `Role`, `Privilege`, `Action`, `Grant`, `Policy`, the sealed
+  `SecurityChange` (create, alter and drop a role; add and remove a membership or a grant; create and drop a policy;
+  set row security) and `Security`. `Engine.security()` answers it. In process it is `ShardSecurity`, which makes every
+  change as `$owner` (A-12). `ClientEngine` refuses it until W4.
+- **The rows:** `$role` (2), `$member` (3), `$grant` (10) and `$policy` (11), each format 1, in `SecurityCatalog`. Ids
+  12 and 13 are reserved for `$credential` and `$audit`, written from W4 and W5. Grants and policies are keyed by
+  table first, so a table's are one key range. Dropping a table deletes them, and guards that range, so a table later
+  created with the name starts with none. `SecurityCatalog.at` reads the four objects at a snapshot, cached by their
+  rows' versions, as `Catalog.at` is.
+- **Owners:** `$table` format 7 adds the owner and the row-security flag. `Catalog.Table.changed` keeps both through
+  every schema change and finished build. A format 6 row, as slice 5 wrote it, reads as `$owner`'s without row
+  security, which is the catalog upgrade. Shown on a hand-made format 6 row, as earlier format changes were. No store
+  from a slice 5 binary was opened.
+- **`Access`:** a role's closure by membership, its privileges (`ADMIN` holds all), its grants by table, action and
+  column, ownership (`ADMIN`, or a member of the owner), bypass, and the policies that apply. It is built at a
+  snapshot from the schema and the security state, and cached per role, keyed by the identity of both, which are one
+  object per version. `AccessTest` compares it with a naive recursive resolver over 400 random worlds, for every role,
+  table, column, action and privilege.
+- **Changes** (`SecurityChanges`): roles and memberships need `ADMIN`. Grants, policies and row security need
+  `ADMIN` or the table's ownership. A table the role may not see is refused as absent (A-20). Also:
+  - Cycles are refused.
+  - A change that would leave no unlocked login role with `ADMIN`, where there was one, is refused (§11's
+    lock-out).
+  - A role is not dropped while it owns a table or a policy names it.
+  - Giving what exists, or taking what does not, commits and changes nothing.
+  - Every change guards `$role` and `$member`, and one on a table guards its `$table` row.
+- **Not as drafted:**
+  - **A-6's `session_role()` and `has_role(name)` are columns of two reserved sources:** `(col $session role)`,
+    text, printed `$session.role`; and `(col $role <name>)`, bool. The IR has no functions, and a column needs no new
+    expression node, codec or planner case. `Expr.Col` takes these two sources and no other `$` source. So a role's
+    name follows the column-name rule: an ASCII letter or underscore, then letters, digits and underscores.
+  - **`$graph` and `$embedding` rows gain no owner** (§6.1 said they would). By A-4, a graph's or space's authority is
+    its tables' owners', so an owner of their own would be a second answer.
+  - **DDL still runs as `$owner`.** Tables are created as `$owner`'s. DDL as a session's role, with its ownership
+    checks, is W2's, with the other grants.
+- `SecurityTest` (in process, skipped on hosts across a link) shows these things:
+  - Changes survive a restart.
+  - Access is read at the transaction's snapshot: a grant, then its revoke (A-15).
+  - The refusals above.
+  - A dropped table's grants and policies go with it.
+  - Row security is only a flag until W3.
 
 ---
 
