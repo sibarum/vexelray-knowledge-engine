@@ -1,6 +1,7 @@
 # Slice M6: authentication and authorisation
 
-Status: **drafted 2026-12-20, for ruling.** Nothing here is decided until the author rules on §4. This is M6 in
+Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). Next is
+W0 (§10). This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -126,10 +127,11 @@ The earlier slices' rules hold unchanged. In addition:
 
 ## 4. Decisions for this slice
 
-**For ruling.** The right-hand column is the recommendation. Those that change architecture.md are marked, and are
-carried into it in W7.
+**Ruled as recommended** (the author, 2026-12-20): each row's right-hand column is now the decision. Those that change
+architecture.md are carried into it: A-1 into §15, A-4 into §12.2, A-12 into §13, A-16 into §17 as Q27, A-18 into §17
+Q8, and G1 into §17 as Q28. What each became once built is carried in W7.
 
-| | Question | Recommendation |
+| | Question | Decision |
 |---|---|---|
 | **A-1** | What M6 holds. §12 lists authentication, grants, row security and privileges. Distribution and external auth come later. | **One slice:** built-in authentication, roles, grants, row security and the privileges, with a stored security audit. Encryption of links is elektro-Q's (G1). Priority transactions stay in slice 6, which uses the privilege made here. |
 | **A-2** | What a principal is. | **Roles only, as Postgres has them.** A user is a role that may log in. A role may be a member of other roles and inherits their grants and privileges. Membership has no cycles (refused at grant). A session acts as its login role with every role it inherits. *Rejected:* separate users and groups, which give two kinds of grantee for no gain. |

@@ -953,6 +953,21 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
   cluster administration.
 - Every privilege check and every use of `TRUSTED_CLOCK` or `COMMIT_PRIORITY` is recordable in the audit log.
 
+**Decided for M6** ([slice-M6-auth.md](plans/slice-M6-auth.md), ruled 2026-12-20):
+
+- **Grants are on tables, their columns, and ownership** (its A-4). Graphs, embedding spaces and indexes have no
+  grants of their own: reading through a graph needs `SELECT` on the tables it reads, and changing a graph, space or
+  index needs ownership of its tables. One shard has one namespace, with no databases or schemas. This narrows the
+  list above, so that no second permission covers the same rows.
+- **Principals are roles** (A-2), and are kept with grants, row policies and credentials in the catalog as system
+  objects (A-3). A row policy is a predicate in the plan IR's scalar expressions (A-6), enforced at row access in
+  `Transaction`'s reads (A-7). A row the role cannot see is absent.
+- **A session proves a password (SCRAM-SHA-256) or a token (HMAC over both nonces) without sending it** (A-8),
+  because TCP links are not yet encrypted (§17 Q28).
+- `COMMIT_PRIORITY` and `READ_UNCOMMITTED` are grantable, with nothing to use them on until slice 6 and `READ
+  UNCOMMITTED` isolation (A-13). A stored security audit records logins, changes to roles and grants, and each
+  session's use of a privilege. Recording every check is not done, since that is one per row under row security (A-14).
+
 ---
 
 ## 13. Deployment modes and interfaces
@@ -977,7 +992,9 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
 
 **As built in slice 5** ([slice-5-server.md](plans/slice-5-server.md) §10, W1 to W6):
 
-- **Embedded:** `KnowledgeEmbedded.start(dir)` (§11.0). **Server:** the server runtime spawns its shard replica, as a
+- **Embedded:** `KnowledgeEmbedded.start(dir)` (§11.0). From M6 its session acts as the built-in `$owner` role
+  without credentials, over the in-VM link only, and `start(dir, credentials)` names a lesser role; the engine in
+  process is unrestricted (M6's A-12). **Server:** the server runtime spawns its shard replica, as a
   child process by default, and the shard replica accepts clients. There is no gateway until M9 (slice 5, C-2).
   **Client:** `KnowledgeClient.connect(address)`, which answers the same `Engine` an embedded engine does.
 - **The protocol** is `knowledge-wire`'s intrabuf records, named `knowledge.wire.<Record>`. Requests are `BACKWARD`
@@ -1015,7 +1032,7 @@ enforces it. Modules fall into three layers, and only the top two ever depend on
 | `knowledge-expr` | Typing and evaluation of the plan IR's scalar expressions; the IR's codec. | Slice 2 |
 | `knowledge-query` / `knowledge-exec` | Analyser, planner, `EXPLAIN`; executor, fetch plans, audit records, later scatter-gather. The plan IR and the typed query builder are in `knowledge-api`. | Slice 2 on |
 | `knowledge-processor` | The annotation processor: entity codecs, catalog definitions, metamodel, schemas. Compile time only. | Slice 2 |
-| `knowledge-auth` | Users, roles, grants, row-level security, built-in authenticator. | Later |
+| `knowledge-auth` | The authenticator SPI, SCRAM-SHA-256 and tokens at both ends, verifiers. No server code, so the client uses it. Roles, grants and row security are in `knowledge-txn`, beside the catalog. | M6 |
 | `knowledge-raft` | Log replication. | Later |
 
 **Daemons and wire** (depend on `vexelray-runtime`): `knowledge-shard-runtime` (the step and status daemons,
@@ -1048,7 +1065,8 @@ with its own plan in `docs/plans/`:
 | **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
 | **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md) |
 | **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06, built by 2026-12-17 (§7.2, §8, §11.0, §11.4 and §13, *As built in slice 5*). Its latency bounds (C-16) were set 2026-12-17, at twice the measured numbers. The gateway runtime moves to M9 (its C-2) |
-| **6** | M7's second half: priority transactions, asynchronous embedding versions; with or after M6 (slice 5, C-1) | Not planned yet |
+| **M6** | M6: built-in authentication, roles, grants, row security, the engine privileges, a stored security audit (its A-1). Before slice 6, which needs its `COMMIT_PRIORITY` | [slice-M6-auth.md](plans/slice-M6-auth.md); ruled 2026-12-20 |
+| **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | Not planned yet |
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -1170,7 +1188,9 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
    *Decided for slice 5 (2026-12-06, its C-12):* yes, with server timestamps only, and at most
    `knowledge.stream.inflight` (1,000) micro-commits per session without an outcome. Every session is untrusted
    until M6, which turns the limit into one per role. *Built in slice 5:* a stamp or trusted snapshot from a session is
-   refused, and the client never sends past the limit.
+   refused, and the client never sends past the limit. *Decided for M6 (2026-12-20, its A-18):* the limit is an
+   attribute of a role, `stream.inflight`, with `sessions.max` beside it. A session takes the tightest of its role's
+   and the roles it inherits, and `knowledge.stream.inflight` is the default.
 9. **Intrabuf on disk.** Use intrabuf for log and segment records (§9), or a hand-written format there and intrabuf
    only on the wire? Depends on how its compatibility modes hold up over many releases of stored data.
    *Provisional: hand-written formats in slice 1.*
@@ -1283,6 +1303,17 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     embeddings is for measurement. *Deferred:* an experiment, not a slice step. Measure recall, nodes visited and
     bytes per vector against `float32` and scalar quantisation, with slice 4's recall harness on embedding-like data,
     as a level-1 plugin.
+27. **Row security on changefeeds (§7.2, §12.2).** A feed sends the row after each change. Filtering it by a role's
+    policy on that row alone would send a row that comes into view, but never the delete for one that leaves it, so a
+    consumer's copy would keep rows it may no longer see. Doing it right needs the row before, or the policy's verdict
+    before, carried with each change. *Decided for M6 (2026-12-20, its A-16):* a table whose policy applies to the
+    role cannot be subscribed to, and `ADMIN` and the table's owner, who bypass policies, can. *Open:* how the row
+    before reaches the feed (in the log record, or read at the commit's predecessor), and its cost.
+28. **Encrypting links (§13).** elektro-Q's TCP transport is plain, and its plans put AEAD on its UDP transport, not
+    TLS on TCP. *Decided for M6 (2026-12-20, its G1 and A-8):* no secret crosses a link, since passwords and tokens
+    are proved by challenge. The server listens on UDS and loopback TCP, and refuses any other TCP address unless
+    `knowledge.listen.plaintext=true`. *Open, for elektro-Q:* TLS or AEAD on TCP, and then whether the engine
+    requires it beyond loopback.
 
 ---
 

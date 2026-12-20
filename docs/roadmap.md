@@ -19,19 +19,19 @@ Distribution (M8 on) is designed in throughout, and switched on afterwards.
 | [R](plans/slice-R-runtime.md) | — | The shard on `vexelray-runtime` daemons; the server runtime | ✅ Done |
 | [5](plans/slice-5-server.md) | M7, first half | The wire, sessions, the client, embedded mode, changefeeds, micro-commits | ✅ Done |
 | 6 | M7, second half | Priority transactions, asynchronous embedding versions | Not planned yet |
-| [M6](plans/slice-M6-auth.md) | M6 | Authentication and authorisation | Drafted, for ruling |
+| [M6](plans/slice-M6-auth.md) | M6 | Authentication and authorisation | Ruled 2026-12-20; W0 next |
 
 ## Next: finishing the MVP
 
 **M6: authentication and authorisation** ([architecture.md §12](architecture.md#12-authentication-and-authorisation);
-drafted for ruling in [plans/slice-M6-auth.md](plans/slice-M6-auth.md))
+ruled 2026-12-20 in [plans/slice-M6-auth.md](plans/slice-M6-auth.md))
 - An authenticator SPI, with built-in users (salted password hashes) and API tokens.
 - Roles and grants on databases, tables, columns, graphs and indexes.
 - Row-level security enforced at row access, so it covers queries, graph hops and vector results alike.
 - Engine privileges: `TRUSTED_CLOCK`, `COMMIT_PRIORITY`, `READ_UNCOMMITTED`, `AUDIT_READ`, administration.
 - Until M6 every session is untrusted: a client's claim to either privilege is refused.
 
-**Slice 6: the rest of M7** (with or after M6)
+**Slice 6: the rest of M7** (after M6, whose `COMMIT_PRIORITY` it needs)
 - **Priority transactions** ([§7.3](architecture.md#73-priority-transaction)): pessimistic write intents claimed up
   front, exempt from the deadline X, with a lock budget. A commit protocol change, so proved in Lean first.
 - **Asynchronous embedding versions** ([§5.5](architecture.md#55-embedding-versions-and-upgrades)): external embedders
