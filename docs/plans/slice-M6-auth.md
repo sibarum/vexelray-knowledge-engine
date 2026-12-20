@@ -1,0 +1,347 @@
+# Slice M6: authentication and authorisation
+
+Status: **drafted 2026-12-20, for ruling.** Nothing here is decided until the author rules on §4. This is M6 in
+[architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
+queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
+to build it in, and how each step is shown to be done.
+
+After slice 5, a client reaches the engine over a link. A session opens with the client's first request and is the
+link. Nothing says who the client is. Every session is untrusted (slice 5, C-12), and `Sessions.begin` refuses
+`TRUSTED_CLOCK` and `COMMIT_PRIORITY` to all of them. This slice adds:
+
+- **Roles**: users are roles that may log in, with membership, grants and engine privileges, kept in the catalog as
+  rows.
+- **Authentication on the session**: a handshake before any other request. A password or a token is proved without
+  being sent.
+- **Grants** checked where a name is resolved, and **row-level security** checked where a row is read. The second
+  covers gets, scans, queries, graph hops and vector results alike (architecture.md §1, "one permission model").
+- **Privileges honoured**: a session holding `TRUSTED_CLOCK` stamps its own snapshot and commits.
+- **A security audit**: logins, refusals, changes to roles and grants, and uses of privileges, stored and readable
+  with `AUDIT_READ`.
+
+**The commit protocol does not change.** Ranking already orders trusted over untrusted (§6.4), and the clamp on a
+trusted stamp is already proved (§6.2, §16.1). This slice only decides who is trusted. Priority transactions, the
+protocol change that needs `COMMIT_PRIORITY`, are slice 6's. No new Lean proof is needed (§6.8).
+
+---
+
+## 1. Done when
+
+All of these are green, checked by tests, not by eye:
+
+1. **The bar.** `mvn verify` on `develop` passes, including the architecture guards with this slice's rules (§9).
+   Each guard is shown red on a planted violation.
+2. **Nothing changes for a role allowed everything.** The suites that slice 5 runs through a client run once more,
+   connected as a non-admin role granted every table, with a permissive policy on each. They give the same answers,
+   and the history checkers find no anomaly.
+3. **Row security is exact.** A checker generates roles, policies and workloads at random. Every answer a role gets
+   equals the answer computed by brute force over the rows its policies let it see. That holds for `get`, `scan`,
+   index scans, `subtree`, queries, graph hops and bounded reach, and flat vector search. HNSW's recall against flat
+   over the visible rows is no worse than slice 4's bar, and a filtered search never returns fewer than *k* when *k*
+   visible rows exist. A write is refused when the row after it fails its `CHECK`. An update or delete of a row the
+   role cannot see is refused as not found.
+4. **Grants are exact.** A matrix test sends every wire request (§6.3's table) as a role with and without each
+   privilege it needs. It is allowed exactly when the privilege is held. A column without `SELECT` refuses the query
+   that names it, and the whole-row reads (A-5).
+5. **Authentication holds.** It is checked in each of these cases:
+   - SCRAM-SHA-256 passes RFC 7677's test vectors.
+   - A token login proves possession without sending the secret.
+   - A recorded exchange replayed on a new link is refused.
+   - A wrong password and an unknown user get the same refusal, with the same message flow.
+   - Any request before the handshake ends the link.
+   - A reconnect authenticates again.
+   - Dropping a role, or expiring its token, ends its sessions at their next request.
+6. **No secret leaks.** In a test that captures every byte a link carries, every log line and every exception's text,
+   none of these appear: a password, a salted password, a token's secret, or a stored verifier.
+7. **Privileges.** These hold:
+   - A session holding `TRUSTED_CLOCK` has its stamped snapshot and commit honoured, within §6.2's bounds.
+   - A session without it is refused, as today.
+   - `priority` is still refused, as not built (A-13).
+   - Every login, every refusal, every change to roles and grants, and every session using a privilege leaves an
+     audit record, which only `AUDIT_READ` can read.
+8. **Latency is measured and bounded,** as slice 5's C-16 was (A-21). These are measured: a point read and a scan of
+   10,000 rows, with and without a row policy, through the client and in process; and a login over TCP.
+9. **Native.** `mvn -Pnative verify` builds the server and client binaries with empty reachability config. The client
+   binary logs in with a password and with a token, against the server binary over UDS and TCP.
+
+---
+
+## 2. Scope
+
+**In:**
+
+- **Roles in the catalog:** roles, membership, grants, row policies, credentials and the security audit, as system
+  objects (A-3). A `Security` interface in `knowledge-api` changes them, as DDL.
+- **`knowledge-auth`** (new): the SCRAM-SHA-256 and token mechanisms for both ends, and the verifiers. It depends on
+  no server code, so the client can use it (§9 rule 2).
+- **Access at a snapshot:** a role's grants, privileges and policies, compiled from the catalog at a transaction's
+  snapshot (A-15). The analyser checks names against it, and the row reads check rows against it (A-7).
+- **The handshake on the wire:** `Hello`, `Challenge`, `Proof`, `Welcome` (A-8). The session's role is shared by
+  `Sessions` and `Feeds`.
+- **The client:** `KnowledgeClient.connect(address, credentials)`, with re-authentication on reconnect.
+- **The server's first admin:** `--init-admin` (A-11). Plain TCP beyond loopback is refused unless asked for (G1).
+- **Embedded as the owner** (A-12).
+- **Privileges:** `ADMIN`, `TRUSTED_CLOCK` honoured, `COMMIT_PRIORITY` and `READ_UNCOMMITTED` grantable but with
+  nothing to use them on yet, and `AUDIT_READ` (A-13).
+- **Per-role limits** that replace C-12's per-session constant (A-18).
+- **Idempotency keys scoped by role** (A-17).
+- **The security audit**, stored and pruned (A-14).
+
+**Out, and where it goes:**
+
+| Not in M6 | Where |
+|---|---|
+| LDAP, Active Directory, OIDC/SAML, PAM | M11. The authenticator SPI (§6.2) is where they attach. |
+| Encryption of TCP links | elektro-Q (G1). Until then no secret crosses a link (A-8), but data does in clear. |
+| Priority transactions; the use of `COMMIT_PRIORITY` | Slice 6. M6 makes the privilege grantable. |
+| `READ UNCOMMITTED` isolation | Later (roadmap). M6 makes the privilege grantable. |
+| Row security on changefeeds | Later, §17 (A-16). A feed of a table whose policy applies to the role is refused. |
+| Databases and schemas as namespaces | Not in the engine. One shard has one namespace (A-4). |
+| Policies that read other tables (subqueries) | After subqueries exist (A-6). |
+| Column masking (a hidden column read as null or redacted) | Later, if asked for (A-5). |
+| Storing query audit records (`AuditRecord`) | Later (roadmap). They gain the role now. |
+| `SET ROLE` within a session | Later, if asked for. A session acts as its login role with every role it inherits. |
+
+---
+
+## 3. Rules that hold for the whole slice
+
+The earlier slices' rules hold unchanged. In addition:
+
+- **One permission model.** A row is visible or not by one test, applied where it is read. No access path has its
+  own: the query executor, graph hops, vector search and the `Txn` reads all go through `Transaction`'s reads, which
+  apply it.
+- **Absent, not forbidden, for rows.** A row the role cannot see is absent. It is never "refused", which would say
+  that it exists. Objects the role has no privilege on are also absent, to `Describe` as to queries (A-20).
+- **No secret crosses a link, enters a log or reaches an exception.** Passwords and token secrets are proved, never
+  sent (A-8). Secrets are held in types whose `toString` hides them. The test of §1 item 6 enforces it.
+- **The crypto is the JDK's, in one module.** `java.security` and `javax.crypto` appear only in `knowledge-auth`
+  (A-10, §9). No hand-written cipher, hash or MAC unless A-10's fallback is ruled.
+- **Randomness for secrets is behind an interface, like all randomness.** A new `SecretEntropy` (`knowledge-time`) is
+  backed by `SecureRandom` in production and seeded in tests. `Entropy` stays "not for secrets".
+- **The engine in process is unrestricted.** Code holding a `ShardEngine` owns the store (A-12). Security is enforced
+  on sessions and on the transactions they open.
+
+---
+
+## 4. Decisions for this slice
+
+**For ruling.** The right-hand column is the recommendation. Those that change architecture.md are marked, and are
+carried into it in W7.
+
+| | Question | Recommendation |
+|---|---|---|
+| **A-1** | What M6 holds. §12 lists authentication, grants, row security and privileges. Distribution and external auth come later. | **One slice:** built-in authentication, roles, grants, row security and the privileges, with a stored security audit. Encryption of links is elektro-Q's (G1). Priority transactions stay in slice 6, which uses the privilege made here. |
+| **A-2** | What a principal is. | **Roles only, as Postgres has them.** A user is a role that may log in. A role may be a member of other roles and inherits their grants and privileges. Membership has no cycles (refused at grant). A session acts as its login role with every role it inherits. *Rejected:* separate users and groups, which give two kinds of grantee for no gain. |
+| **A-3** | Where roles, grants and policies live. | **In the catalog, as system objects,** written by DDL commits as tables are (MVCC, through the log): `$role` (2), `$member` (3), `$grant` (10), `$policy` (11), `$credential` (12) and `$audit` (13), in ids slice 1 left free. `$credential` rows are read only by `knowledge-auth`'s verifier, through `Shard`. No request returns them (§9 rule 5). *Rejected:* a separate security file, which would need its own format, durability and recovery, and would not be at a snapshot. |
+| **A-4** | What a grant is on. §12.2 lists databases, schemas, tables, columns, graphs and indexes. | **Tables and their columns, and ownership.** On a table: `SELECT`, `INSERT`, `UPDATE`, `DELETE`. On a column: `SELECT`, `UPDATE`. The owner (the role that created it) may change it and grant on it. Graphs and embedding spaces have no grants of their own: reading through a graph needs `SELECT` on the tables it reads, embedding a vector needs `UPDATE` on the entity's table, and changing a graph or space needs ownership of its tables. An index has no grants, and adding one needs ownership of its table. The engine has no databases or schemas. **Changes §12.2.** *Rejected:* grants on graphs and indexes, which would be a second permission over the same rows. A role granted a graph but not its tables would either read rows it may not, or be refused anyway. |
+| **A-5** | Column grants and whole-row reads. A client's codec decodes whole rows into entities. | **A query that names a column without `SELECT` is refused at analysis.** A whole-row read (`get`, `scan`, an entity fetch, a hop that fetches its far node) needs `SELECT` on every column. A role limited to some columns reads them through queries that project them. *Rejected:* returning hidden columns as null. An entity cannot tell masked from null, and a non-null column would fail to decode. |
+| **A-6** | What a row policy is. | **A predicate per table and per action, in the plan IR's scalar expressions** (`knowledge-expr`), over the row's columns, `session_role()` and `has_role(name)`. `SELECT`, `UPDATE` and `DELETE` policies have a `USING` predicate on the row before. `INSERT` and `UPDATE` have a `CHECK` predicate on the row after. Several policies on one action are OR'd. A table with row security on and no policy for the action shows no rows. `ADMIN` and the table's owner bypass policies. *Rejected:* policies with subqueries, which wait for subqueries; and restrictive (AND'd) policies, which are later if asked for. |
+| **A-7** | Where row security is enforced. | **At row access, in `knowledge-txn`.** `Transaction.read` and `range` sit under `QueryReads`, the `Txn` reads, the executor's hops and fetches, and vector hits. They test each row against the transaction's `Access`, and a row that fails is absent. Index-only paths test the row they look up. The planner counts a policy as a filter for vector search, so filtered HNSW over-fetches rather than return fewer than *k* (§5.3). Writes: an update or delete of a row the role cannot see is refused as not found; a row after that fails `CHECK` is refused. **Known leaks, documented as Postgres documents them, not closed:** a unique or primary-key conflict, a reference check or delete rule, and a commit conflict each reveal that a hidden row exists. |
+| **A-8** | How a session authenticates. TCP links are not encrypted yet (G1). | **A handshake before any other request:** `Hello` (role, mechanism, client nonce), then `Challenge`, then `Proof`, then `Welcome` (the role, its limits) or a refusal. A request of any other kind first is refused and the link closed. Two mechanisms: **SCRAM-SHA-256** (RFC 5802, RFC 7677) for passwords, and **HMAC-SHA-256 over both nonces** for tokens. A token is an id and a 256-bit secret. Neither mechanism sends its secret, and neither can be replayed, since the server's nonce is fresh. A reconnect authenticates again. The client keeps SCRAM's salted password, not the password. *Rejected:* sending a password or bearer token, which plain TCP would expose. |
+| **A-9** | What is stored for a credential. | **A SCRAM verifier:** salt, iteration count (600,000 by default; the server does no stretching at login, only the client once per connect), `StoredKey` and `ServerKey`. **A token:** the SHA-256 of its secret, which needs no stretching because the secret has 256 bits of entropy, with its role, its expiry and when it was made. The secret is shown once, at creation. A role may hold several tokens, each revocable. |
+| **A-10** | Where the crypto comes from, under native-image with empty config. | **The JDK's:** `MessageDigest` SHA-256, `Mac` HmacSHA256, `SecretKeyFactory` PBKDF2WithHmacSHA256 and `SecureRandom`, called with constant algorithm names, in `knowledge-auth` only. The JCA's provider lookup is the JDK's, not ours. Native-image registers security services for constant names, but W0 checks it with an empty config before anything is built on it. *If it fails:* hand-written SHA-256, HMAC and PBKDF2, checked against NIST and RFC vectors and the JDK's own output. That is the author's call, since it is crypto of our own. |
+| **A-11** | How the first admin is made. | **The server refuses to start on a store with no `ADMIN` role**, and says how to make one: `knowledge-server --init-admin <name>` reads a password from stdin, or from `knowledge.auth.init.file` once, and commits the role with its verifier. No default password, and none in a log. |
+| **A-12** | Embedded and in process. | **The engine in process is unrestricted.** The application holding a `ShardEngine` owns the store. **Embedded sessions act as the built-in `$owner` role (`ADMIN`) without credentials,** over the in-VM link only. `KnowledgeEmbedded.start(dir, credentials)` may name a lesser role, so an application can test its own policies. A server that also accepts remote clients authenticates every one of them. |
+| **A-13** | The engine privileges. | **Granted to roles, and inherited:** `ADMIN` (everything, including roles, grants and policies, and bypassing row security); `TRUSTED_CLOCK` (`Sessions.begin` passes `trusted` and a stamped snapshot only to a holder); `COMMIT_PRIORITY` (grantable, but `priority` stays refused as "not built" until slice 6); `READ_UNCOMMITTED` (grantable, with no isolation to use it on yet); and `AUDIT_READ` (reads `$audit`). |
+| **A-14** | The audit (§12.2: "every privilege check and every use of `TRUSTED_CLOCK` or `COMMIT_PRIORITY` is recordable"). | **A stored security audit in `$audit`.** It records logins and their refusals, every change to roles, members, grants, policies and credentials, and each session's first use of a privilege. With `knowledge.audit.privileges=all` it records every transaction's use too. Records are kept for `knowledge.audit.retention` (30 days) and pruned by a step-method object. Reading it needs `AUDIT_READ`, through `Security.audit(from, to)`. Query `AuditRecord`s gain the role and stay unstored. *Rejected:* recording every privilege check, which is one per row under row security. |
+| **A-15** | When a revoke takes effect. | **Access is read at the transaction's snapshot.** A revoke applies to transactions begun after it commits. An open transaction keeps the access it began with, which is bounded by X for writes and R for reads. A dropped or locked role's sessions, and a session whose token expired, end at their next request. |
+| **A-16** | Changefeeds and micro-commits. A feed sends the row after each change, not the row before. | **A subscription needs `SELECT` on every column of each table.** A table whose policy applies to the role **cannot be subscribed to in M6** (refused: "row security on feeds is not built"). Filtering by the row after alone would never send the delete for a row that moved out of the role's view. Doing it right needs the row before, which goes to §17 as a new question. Each micro-commit is checked as a `Txn`'s writes are (grants, `CHECK`). |
+| **A-17** | Idempotency keys across roles. `Settle` and a duplicate commit answer with the first outcome under a key. | **A key belongs to the role that first committed under it.** The same key from another role is refused as unknown and applies nothing. `$idempotency` gains the role. Otherwise one role could learn another's outcomes, or block its resends. |
+| **A-18** | Per-role limits (C-12, §17 Q8). | **Attributes of a role:** `stream.inflight` (default `knowledge.stream.inflight`, 1,000) and `sessions.max` (default unlimited). A session takes the tightest limit of its role and the roles it inherits. |
+| **A-19** | Guessing passwords. | **Failed logins are delayed:** doubling per role, from 100 ms up to 10 s, and per peer address too if the runtime exposes one (G2). Every refusal says only "authentication failed". An unknown role gets a SCRAM challenge with a salt derived from a server secret, as Postgres does, so the reply does not reveal whether the role exists. |
+| **A-20** | What a role can see of the catalog. | **Only the objects it has a privilege on.** `Describe` and `SpaceAt` answer others as absent, as a query would. `ADMIN` sees everything. |
+| **A-21** | Latency bounds for §1 item 8. | **Measured before bounded**, as slice 5's C-16 was. W6 measures, and the bounds written into the tests are then the author's. A first guess, for scale: a point read under a one-comparison policy within 10% of one without, and a login over loopback TCP under 50 ms (the client's PBKDF2 dominates it). |
+
+---
+
+## 5. What the outside does not have yet
+
+Found while drafting.
+
+| | Gap | For M6 |
+|---|---|---|
+| **G1** | **Encryption of TCP links.** elektro-Q's TCP transport is plain. Its netcode-design plans AEAD for its own UDP transport (phase 5), not TLS for TCP. The runtime's clean-slate.md (Q23, "What it leaves open") leaves TLS to elektro-Q. | **Raise with elektro-Q.** Until it is built, A-8 keeps secrets off the link, but rows cross in clear. So the server listens on UDS and loopback TCP by default, and refuses any other TCP address unless `knowledge.listen.plaintext=true` is set. It says why when it refuses. |
+| **G2** | **A peer's address.** A-19 throttles per address, and the audit records it. Whether an accepted link exposes its remote address to the runtime's parts is not checked. | Check in W0. If it does not, raise it with the runtime as slice 5's G8 was. Until then, throttle per role only, and record no address. |
+| **G3** | **The session's role in two daemons.** `Sessions` and `Feeds` are both keyed by `Peer`. The handshake is done in `Sessions`, and `Feeds` must know its result. | Probably nothing for the runtime: `Sessions` publishes a keyed state `Authenticated(peer, role)` on a `@Local` topic, and `Feeds` refuses a subscription from a peer without one. Shown in W4. |
+
+---
+
+## 6. Design, by component
+
+### 6.1 The catalog (`knowledge-txn`)
+
+- **`$role`:** name, whether it may log in, whether it is locked, its limits (A-18), and its engine privileges as a set
+  (A-13).
+- **`$member`:** a role and a role it belongs to. A cycle is refused when it is granted.
+- **`$grant`:** a grantee role, a table, an optional column, the action, and the role that granted it.
+- **`$policy`:** a table, a name, an action, `USING` and `CHECK` as IR bytes in `knowledge-expr`'s codec, and the
+  roles it applies to. A table's row-security switch is a flag on its `$table` row.
+- **`$credential`:** SCRAM verifiers and token hashes (A-9), keyed by role.
+- **`$audit`:** time, role, peer address if known (G2), the event and its detail.
+- **Owners:** `$table`, `$graph` and `$embedding` rows gain an owner role. Existing stores read with `$owner` as the
+  owner of everything. The catalog's version rises, and the upgrade is tested from a slice 5 store.
+- **`Access`:** a role's inherited roles, privileges, grants and compiled policies at a snapshot. It is built once per
+  transaction from the catalog at its snapshot, and cached by catalog version, since the security objects change
+  rarely.
+
+### 6.2 `knowledge-auth` (new)
+
+- **`Authenticator`:** the SPI (§12.1). Given a `Hello`, it runs a mechanism to a role or a refusal. M6 has two
+  implementations, `Scram` and `Tokens`. M11 adds the rest.
+- **Both ends of each mechanism.** The client end holds the salted password or the token secret. The server end
+  reads verifiers through a `Verifiers` interface, which `knowledge-shard` implements over `$credential`, so this
+  module depends on no server code.
+- **Verifiers made from a password or a new token,** for `Security.setPassword` and `Security.createToken`.
+- **Secrets** are `Secret` values (byte arrays wiped after use where possible) whose `toString` is `"[secret]"`.
+
+### 6.3 The wire and sessions (`knowledge-wire`, `knowledge-shard-runtime`)
+
+- **New records:** `Hello`, `Challenge`, `Proof`, `Welcome` (`BACKWARD` and `FULL`, as C-15 has it), and the
+  `Security` requests (`CreateRole`, `AlterRole`, `DropRole`, `Grant`, `Revoke`, `CreatePolicy`, `DropPolicy`,
+  `SetPassword`, `CreateToken`, `RevokeToken`, `ReadAudit`).
+- **A session has a state:** *new*, then *challenged*, then *authenticated as R*. In *new*, only `Hello` is heard.
+  Anything else, or a failed proof, ends the link after A-19's delay.
+- **`Sessions.begin`** builds the `TxnOptions` from the role's privileges, not the client's word. `trusted` and a
+  stamped snapshot pass only with `TRUSTED_CLOCK`. The transaction gets the role's `Access` at its snapshot.
+- **Each request's privilege.** One table maps every `UP` record to what it needs: a `get` needs `SELECT` on the
+  table, a `Stream` needs `INSERT`, `UPDATE` or `DELETE` by write, `Alter` needs ownership, the `Security` requests
+  need `ADMIN`, and so on. The analyser checks queries itself. A guard fails the build for a request the table does
+  not name (§9 rule 4).
+
+### 6.4 Grants in the analyser (`knowledge-query`)
+
+- `Planner.plan` gains the transaction's `Access`. Each name it resolves (a table, a column, a graph's tables, a
+  space's table) is checked for the action the plan takes on it. A missing privilege is a refusal naming the object
+  only if the role may see it, and otherwise "no such table" (A-20).
+
+### 6.5 Row security at row access (`knowledge-txn`, `knowledge-exec`)
+
+- `Transaction.read`, `range` and the loops over them test each decoded row against `Access.visible(table, row)`, a
+  compiled predicate. A table without row security, or a role that bypasses, costs one branch.
+- **Vector search:** `vectorSearch` takes the policy as a filter. The planner's choice between pre-filtering and
+  filtered HNSW (§5.3) counts its selectivity, so *k* holds.
+- **Writes:** `insert`, `update`, `delete`, `embed`, `reparent` and micro-commits test the row before against
+  `USING`, and the row after against `CHECK`.
+
+### 6.6 The client and embedded (`knowledge-client`, `knowledge-embedded`, `knowledge-api`)
+
+- `Credentials.password(role, char[])` and `Credentials.token(String)`. `KnowledgeClient.connect(address,
+  credentials)`. The client derives the salted password once and wipes the `char[]`.
+- `Engine.security()` answers a `Security` interface for roles, grants, policies, passwords, tokens and the audit, in
+  process as over a link (slice 5's rule: one interface).
+- `KnowledgeEmbedded.start(dir)` is `$owner`; `start(dir, credentials)` is that role (A-12).
+
+### 6.7 The server (`knowledge-server`)
+
+- `--init-admin` (A-11). The plain-TCP refusal (G1).
+- `SecretEntropy` from `SecureRandom`. The server secret for A-19's fake salts is made on first start and kept in
+  `$credential`.
+
+### 6.8 The proofs (`proofs/`)
+
+- **Nothing new.** The commit protocol is unchanged. What M6 decides is which sessions set `trusted`, and the model
+  already covers either value: the stamp clamp and its ranking (§6.2, §16.1). A-17 widens an idempotency key with
+  its role, and the model's keys are abstract, so `resubmit` holds unchanged.
+- `lake build` still runs in W7, to show nothing drifted.
+
+---
+
+## 7. Modules
+
+| Module | Changes |
+|---|---|
+| `knowledge-time` | `SecretEntropy` |
+| **`knowledge-auth`** (new) | The authenticator SPI, SCRAM-SHA-256 and tokens at both ends, verifiers, `Secret` |
+| `knowledge-api` | `Credentials`, `Security`, `Engine.security()`; `AuditRecord` gains the role |
+| `knowledge-txn` | The system objects (§6.1), `Access`, row security at row access, owners, `$idempotency`'s role |
+| `knowledge-query` | Privilege checks at analysis; the policy as a vector-search filter |
+| `knowledge-exec` | Hops and fetches through the checked reads (no path of their own) |
+| `knowledge-shard` | `Verifiers` over `$credential`; the audit store and its pruning |
+| `knowledge-wire` | The handshake and `Security` records |
+| `knowledge-shard-runtime` | The session's states, the request-privilege table, `Authenticated` for `Feeds`, per-role limits |
+| `knowledge-client`, `knowledge-embedded` | Credentials, re-authentication, the embedded owner |
+| `knowledge-server` | `--init-admin`, the plain-TCP refusal |
+| `knowledge-workload`, `knowledge-acceptance` | The suites as a granted role; the client binary logging in |
+| `knowledge-architecture` | The guards of §9 |
+
+---
+
+## 8. Tests
+
+- **Unit, deterministic:**
+  - SCRAM and HMAC against RFC 7677's and RFC 4231's vectors;
+  - a replayed `Proof` refused;
+  - `Access` built from random grant graphs against a naive resolver;
+  - the catalog upgraded from a slice 5 store.
+- **The row-security checker** (§1 item 3): random tables, roles, policies and workloads, each read compared with a
+  brute-force oracle over the visible rows; HNSW recall over the visible rows against flat; `CHECK` on random writes.
+- **The grant matrix** (§1 item 4): every wire request, with and without each privilege it needs.
+- **Authentication:** wrong password and unknown role answer alike; throttling with a `ManualClock`; reconnect;
+  revocation and expiry ending sessions; requests before `Hello`.
+- **The leak scan** (§1 item 6): a test transport records every byte, and the log and every exception's text are
+  searched for each secret's bytes, in hex and base64 as well.
+- **The suites as a granted role** (§1 item 2).
+- **Audit:** each event of A-14 leaves one record; pruning by retention; `AUDIT_READ` alone reads it.
+- **Latency:** `AccessLatencyTest` (§1 item 8).
+- **Native:** the client binary logs in by password and by token (§1 item 9).
+
+---
+
+## 9. Architecture guards (`knowledge-architecture`)
+
+1. **`java.security` and `javax.crypto` only in `knowledge-auth`.** `ClientEngine`'s `SecureRandom` moves behind
+   `SecretEntropy`.
+2. **`knowledge-auth` depends on no server code:** only `knowledge-api` and `knowledge-time`. So the client may
+   depend on it, and slice 5's rule that the client names no server code holds.
+3. **Row reads go through the checked reads.** No class outside `Transaction` calls the store's raw read methods for
+   a user table. The executor and index plugins see only `QueryReads`.
+4. **Every `UP` record is in the request-privilege table** (§6.3).
+5. **`$credential` is read only through `Verifiers`.** No request answers it, and `Describe` refuses `$` objects.
+6. Slice 5's rules hold.
+
+Each is shown red on a planted violation.
+
+---
+
+## 10. Work order
+
+Each step ends with `mvn verify` green and a commit on `develop`.
+
+| Step | What | Shown by |
+|---|---|---|
+| **W0** | The rulings on §4. G1 raised with elektro-Q, and G2 checked. The JDK's crypto under native-image with empty config (A-10). | A native test binary computing SCRAM and PBKDF2 against the RFC vectors |
+| **W1** | The system objects, owners, `Security` in process, and `Access` at a snapshot; the catalog upgrade | `Access` against the naive resolver; the upgrade from a slice 5 store |
+| **W2** | Grants at analysis and on the `Txn` reads and writes; the column rule (A-5); catalog visibility (A-20) | The grant matrix in process |
+| **W3** | Row security at row access, vector filtering, `CHECK` on writes | The row-security checker (§1 item 3) |
+| **W4** | `knowledge-auth`; the handshake; session states; `Authenticated` (G3); client credentials and reconnect; throttling; `--init-admin`; the embedded owner; the plain-TCP refusal | §1 item 5; the grant matrix over the wire |
+| **W5** | Privileges honoured; per-role limits; idempotency keys by role; feeds' rules (A-16); the audit, its pruning and `AUDIT_READ` | §1 item 7 |
+| **W6** | The suites as a granted role; the leak scan; latency; native | §1 items 2, 6, 8 and 9 |
+| **W7** | architecture.md says what was built (§1, §4.4, §5.3, §12, §13, §15, §17 Q8, and new questions for row security on feeds and transport encryption); `lake build` | The docs say what was built |
+
+---
+
+## 11. Risks
+
+- **Side channels.** A-7's known leaks are real, and others will turn up: timing, error text, `EXPLAIN` showing row
+  counts. Any of them can reveal that a hidden row exists. `EXPLAIN` and `AuditRecord` give a role only counts over
+  what it can see. What cannot be closed is documented, as Postgres does.
+- **Row security under vector search.** A selective policy can starve filtered HNSW. Pre-filtering is the planner's
+  answer (§5.3), and the checker measures recall by selectivity, not just on average.
+- **The JDK's crypto under native-image.** If W0 finds it needs config, A-10's fallback is crypto of our own, which
+  is a decision for the author, not a default.
+- **Locking out the admin.** A store whose last `ADMIN` is dropped or loses its password has no way back in over a
+  link. Dropping the last `ADMIN` is refused, and an embedded or in-process engine on the same directory can always
+  set a password.
+- **Cost of `Access` per transaction.** Building it per transaction is too slow if done naively. It is cached by
+  catalog version, and the latency test watches it.
+- **Plain TCP until G1.** Data crosses in clear on any link that is not loopback or UDS. The default refuses that, and
+  turning it on is explicit and logged.
+
+---
+
+## 12. After this slice
+
+**Slice 6** builds priority transactions on `COMMIT_PRIORITY`, and asynchronous embedders that log in as roles with
+grants on the tables they embed. Together they close M7 and the MVP. Row security on changefeeds, and TLS once
+elektro-Q has it, are §17 questions for after.

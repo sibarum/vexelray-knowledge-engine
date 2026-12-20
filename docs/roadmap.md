@@ -19,11 +19,12 @@ Distribution (M8 on) is designed in throughout, and switched on afterwards.
 | [R](plans/slice-R-runtime.md) | — | The shard on `vexelray-runtime` daemons; the server runtime | ✅ Done |
 | [5](plans/slice-5-server.md) | M7, first half | The wire, sessions, the client, embedded mode, changefeeds, micro-commits | ✅ Done |
 | 6 | M7, second half | Priority transactions, asynchronous embedding versions | Not planned yet |
-| — | M6 | Authentication and authorisation | Not planned yet |
+| [M6](plans/slice-M6-auth.md) | M6 | Authentication and authorisation | Drafted, for ruling |
 
 ## Next: finishing the MVP
 
-**M6: authentication and authorisation** ([architecture.md §12](architecture.md#12-authentication-and-authorisation))
+**M6: authentication and authorisation** ([architecture.md §12](architecture.md#12-authentication-and-authorisation);
+drafted for ruling in [plans/slice-M6-auth.md](plans/slice-M6-auth.md))
 - An authenticator SPI, with built-in users (salted password hashes) and API tokens.
 - Roles and grants on databases, tables, columns, graphs and indexes.
 - Row-level security enforced at row access, so it covers queries, graph hops and vector results alike.
