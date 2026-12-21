@@ -53,7 +53,8 @@ All of these are green, checked by tests, not by eye:
    - A reconnect authenticates again.
    - Dropping a role, or expiring its token, ends its sessions at their next request.
 6. **No secret leaks.** In a test that captures every byte a link carries, every log line and every exception's text,
-   none of these appear: a password, a salted password, a token's secret, or a stored verifier.
+   none of these appear: a password, a salted password, a token's secret, or a stored verifier. *Ruled 2026-12-21:* the one
+   exception is a verifier set over a link (`setPassword`, `createToken`), which the client makes and sends once.
 7. **Privileges.** These hold:
    - A session holding `TRUSTED_CLOCK` has its stamped snapshot and commit honoured, within §6.2's bounds.
    - A session without it is refused, as today.
@@ -61,7 +62,8 @@ All of these are green, checked by tests, not by eye:
    - Every login, every refusal, every change to roles and grants, and every session using a privilege leaves an
      audit record, which only `AUDIT_READ` can read.
 8. **Latency is measured and bounded,** as slice 5's C-16 was (A-21). These are measured: a point read and a scan of
-   10,000 rows, with and without a row policy, through the client and in process; and a login over TCP.
+   10,000 rows, with and without a row policy, through the client and in process; and a login over TCP. *Ruled
+   2026-12-21:* the bound is a ratio, a policy costing at most 1.5 times its absence; the login is printed, not bounded.
 9. **Native.** `mvn -Pnative verify` builds the server and client binaries with empty reachability config. The client
    binary logs in with a password and with a token, against the server binary over UDS and TCP.
 
@@ -149,11 +151,11 @@ Q8, and G1 into §17 as Q28. What each became once built is carried in W7.
 | **A-14** | The audit (§12.2: "every privilege check and every use of `TRUSTED_CLOCK` or `COMMIT_PRIORITY` is recordable"). | **A stored security audit in `$audit`.** It records logins and their refusals, every change to roles, members, grants, policies and credentials, and each session's first use of a privilege. With `knowledge.audit.privileges=all` it records every transaction's use too. Records are kept for `knowledge.audit.retention` (30 days) and pruned by a step-method object. Reading it needs `AUDIT_READ`, through `Security.audit(from, to)`. Query `AuditRecord`s gain the role and stay unstored. *Rejected:* recording every privilege check, which is one per row under row security. |
 | **A-15** | When a revoke takes effect. | **Access is read at the transaction's snapshot.** A revoke applies to transactions begun after it commits. An open transaction keeps the access it began with, which is bounded by X for writes and R for reads. A dropped or locked role's sessions, and a session whose token expired, end at their next request. |
 | **A-16** | Changefeeds and micro-commits. A feed sends the row after each change, not the row before. | **A subscription needs `SELECT` on every column of each table.** A table whose policy applies to the role **cannot be subscribed to in M6** (refused: "row security on feeds is not built"). Filtering by the row after alone would never send the delete for a row that moved out of the role's view. Doing it right needs the row before, which goes to §17 as a new question. Each micro-commit is checked as a `Txn`'s writes are (grants, `CHECK`). |
-| **A-17** | Idempotency keys across roles. `Settle` and a duplicate commit answer with the first outcome under a key. | **A key belongs to the role that first committed under it.** The same key from another role is refused as unknown and applies nothing. `$idempotency` gains the role. Otherwise one role could learn another's outcomes, or block its resends. |
+| **A-17** | Idempotency keys across roles. `Settle` and a duplicate commit answer with the first outcome under a key. | **A key belongs to the role that first committed under it.** The same key from another role is refused as unknown and applies nothing. `$idempotency` gains the role. Otherwise one role could learn another's outcomes, or block its resends. **Ruled 2026-12-21, as built in W5:** the same bytes from another role are another key, decided anew, rather than refused; neither role learns the other's outcome or blocks its resends. |
 | **A-18** | Per-role limits (C-12, §17 Q8). | **Attributes of a role:** `stream.inflight` (default `knowledge.stream.inflight`, 1,000) and `sessions.max` (default unlimited). A session takes the tightest limit of its role and the roles it inherits. |
 | **A-19** | Guessing passwords. | **Failed logins are delayed:** doubling per role, from 100 ms up to 10 s, and per peer address too if the runtime exposes one (G2). Every refusal says only "authentication failed". An unknown role gets a SCRAM challenge with a salt derived from a server secret, as Postgres does, so the reply does not reveal whether the role exists. |
 | **A-20** | What a role can see of the catalog. | **Only the objects it has a privilege on.** `Describe` and `SpaceAt` answer others as absent, as a query would. `ADMIN` sees everything. |
-| **A-21** | Latency bounds for §1 item 8. | **Measured before bounded**, as slice 5's C-16 was. W6 measures, and the bounds written into the tests are then the author's. A first guess, for scale: a point read under a one-comparison policy within 10% of one without, and a login over loopback TCP under 50 ms (the client's PBKDF2 dominates it). |
+| **A-21** | Latency bounds for §1 item 8. | **Measured before bounded**, as slice 5's C-16 was. W6 measures, and the bounds written into the tests are then the author's. A first guess, for scale: a point read under a one-comparison policy within 10% of one without, and a login over loopback TCP under 50 ms (the client's PBKDF2 dominates it). **Ruled by the author 2026-12-21, from W6's numbers:** under the policy, a point read and a scan take at most 1.5 times as long as without, by the medians, in process and through the client. Ratios, not times, so the test holds on any machine. The login is printed and not bounded: at 600,000 iterations it is the client's PBKDF2, the machine's speed (62 ms here). |
 | **A-22** | Who may create a table. A-4 makes the creator its owner, but no rule said who may create. *Found in W2.* | **Any role may create a table, graph or space, and owns the tables it creates** (ruled by the author 2026-12-20, as built in W2). A new table's references must name tables the role sees. Ownership has meaning only if roles without `ADMIN` can hold it, and membership of an admin role would give `ADMIN`. So creation limited to `ADMIN` would leave every table owned by an admin. With no schemas there is nothing to grant `CREATE` on. Postgres before 15 let every role create in `public`. *Rejected:* a new engine privilege, `CREATE`, held by default by no one. A name taken by a table the role may not see is refused as "exists", which reveals the name, as in Postgres. |
 
 ---
@@ -516,7 +518,7 @@ each with `mvn verify` green: this one; the handshake on the wire and the sessio
   the password; `createToken`, which answers the token's text once; and `tokens`.
 - **A-23, found here, for the author:** a role may set its own password and make and revoke its own tokens; `ADMIN`
   may for any role. §6.3 said every `Security` request needs `ADMIN`, which would leave a user unable to change its
-  own password, as Postgres lets it. *As built, to be ruled.*
+  own password, as Postgres lets it. *Ruled by the author 2026-12-21, as built.*
 - **§9 guard 1 is built:** no module but `knowledge-auth` names `java.security` or `javax.crypto`. It is shown red on
   a planted `MessageDigest` and `Mac`. `ClientEngine`'s key prefix now comes from `Crypto.secretEntropy()`.
 - **Tests:**
@@ -656,7 +658,7 @@ As built in W5 (2026-12-20): privileges, limits, keys and feeds. The audit follo
   so a resend across the upgrade is still known; the owner holds `ADMIN`, and nothing is kept from it.
   - **Not as A-17 says it:** the same bytes from another role are *another key*, decided anew, rather than refused as
     unknown. Neither can learn the other's outcome or block its resends, which is what A-17 is for, and a settle of
-    another role's key answers unknown. *As built, to be ruled.*
+    another role's key answers unknown. *Ruled by the author 2026-12-21, as built* (A-17).
 - **Feeds (A-16):** a subscription to a table whose row security applies to the role is refused, as `AccessDenied`:
   "row security on feeds is not built". The owner, and a role that owns the table or holds `ADMIN`, bypass it.
 - **Tests:**
@@ -726,7 +728,8 @@ As built in W6 (2026-12-21): the suites as a granted role, the leak scan, latenc
     definitions. Here 5 suite cases failed on it. `ClientEngine.forgetSchema()` is added, which such an
     application calls after each change, and `GrantedEngine` calls it after each of the admin's. A client that
     notices for itself would need the catalog's version on the wire, for example in each `Began`. That is a wire
-    change, so it is the author's call: as built, `forgetSchema`; *to be ruled*.
+    change, so it is the author's call: as built, `forgetSchema`; *ruled by the author 2026-12-21: `forgetSchema` for M6,
+    and the catalog's version in `Began` to architecture.md §17 Q30 for a later slice.*
 - **W3's deferrals, run here:** `under` runs under the permissive policy in `HierarchyTest` above. HNSW's recall under
   a policy at scale is `RowSecurityTest.hnswRecallUnderAPolicyHoldsAtEachSelectivity`. With 2,000 chunks and a policy
   leaving half, a tenth and a hundredth visible, 20 queries each on the index's path return k = 10 visible rows. Recall
@@ -750,9 +753,9 @@ As built in W6 (2026-12-21): the suites as a granted role, the leak scan, latenc
     link. With `StoredKey` and one observed login, an eavesdropper recovers the `ClientKey` and can log in. So
     `LeakTest` holds verifiers made in process to "never appears", and those made over the wire to "the password,
     salted password and secret never appear". On a plain link that matters until G1 encrypts it. The default refuses
-    plain TCP off loopback, as §1 item 6 needs. §1 item 6 names the stored verifier without that exception: *as
-    built, to be ruled*. The other choice is to set a password in process or embedded only.
-- **Latency (§1 item 8, A-21): `AccessLatencyTest`, measured and not yet bounded.**
+    plain TCP off loopback, as §1 item 6 needs. §1 item 6 names the stored verifier without that exception: *ruled
+    by the author 2026-12-21: allowed, and item 6 amended with the exception* (architecture.md §17 Q28).
+- **Latency (§1 item 8, A-21): `AccessLatencyTest`, measured, and bounded since the ruling.**
   - Setup: two tables of 10,000 rows, granted to a role. One has row security on and a one-comparison policy every
     row passes. Medians over three alternating rounds, on this machine:
 
@@ -767,15 +770,18 @@ As built in W6 (2026-12-21): the suites as a granted role, the leak scan, latenc
     iterations and 3.0 ms at 4,096. The client's PBKDF2 is most of it, as A-21 expected.
   - Against A-21's first guess: a point read is within it (no difference to see). A scan costs about 10% more in
     process under the policy. A login at the default count is over the 50 ms guessed.
-  - The bounds are the author's. The test prints the numbers and checks only the answers.
+  - *Ruled by the author 2026-12-21:* a policy costs at most 1.5 times its absence, by the medians, for a read and a
+    scan, in process and through the client (`knowledge.latency.bound` loosens it). The login is printed only. A point read
+    is timed 20 at a time, since one in process (about 2 µs) is near the timer's resolution.
 - **Native (§1 item 9).** `mvn -Pnative verify` in `knowledge-workload` builds the server binary (26.2 MB) and the client
   binary (26.8 MB) with no reachability config, nothing under `META-INF/native-image`. `ClientWorkloadNativeTest`
   runs the client binary against the server binary over UDS and TCP, logging in by password, as since W4. It now also
   logs in by token: the admin makes a role with no password and a token for it, and the binary, given only
   `KNOWLEDGE_TOKEN`, runs the entity part's first phase as that role. 8 native tests pass, in 4 min 52 s with the
   builds.
-- **Not picked up here, so the author's to drop or place:** query `AuditRecord`s gaining the role, and a login to an
-  embedded engine with credentials being recorded (both from W5).
+- **Not picked up here:** query `AuditRecord`s gaining the role, and a login to an
+  embedded engine with credentials being recorded (both from W5). *Ruled by the author 2026-12-21:*
+  not M6 work; architecture.md §17 Q32. SASLprep likewise goes to §17 Q31.
 
 ---
 

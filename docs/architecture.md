@@ -1311,7 +1311,10 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     before reaches the feed (in the log record, or read at the commit's predecessor), and its cost.
 28. **Encrypting links (§13).** elektro-Q's TCP transport is plain, and its plans put AEAD on its UDP transport, not
     TLS on TCP. *Decided for M6 (2026-12-20, its G1 and A-8):* no secret crosses a link, since passwords and tokens
-    are proved by challenge. The server listens on UDS and loopback TCP, and refuses any other TCP address unless
+    are proved by challenge. *Ruled 2026-12-21 (M6 W6):* one exception: a verifier set over a link, by `setPassword` or
+    `createToken`, crosses it once, since the client makes it. With `StoredKey` and one
+    observed login an eavesdropper could log in, so until links are encrypted the loopback rule below is what protects
+    it. The server listens on UDS and loopback TCP, and refuses any other TCP address unless
     `knowledge.listen.plaintext=true`. *Open, for elektro-Q:* TLS or AEAD on TCP, and then whether the engine
     requires it beyond loopback.
 29. **Who may create a table (§12.2).** M6's A-4 makes a table's creator its owner, but nothing says who may create
@@ -1320,6 +1323,16 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     *Decided (2026-12-20, M6 W2, its A-22):* any role may create a table, graph or space, and owns the tables it
     creates. A new table's references name only tables the role sees. *Rejected:* a `CREATE` engine privilege held by
     no role by default.
+30. **How a client learns of schema changes (§3.1).** A client keeps the table definitions it has read until it
+    changes the schema itself, so another client's change leaves it stale. *Decided for M6 (2026-12-21, its W6):* an
+    application calls `ClientEngine.forgetSchema()` after a change made elsewhere. *Open, for a later slice:* the
+    catalog's version in each `Began`, so a client notices for itself; a wire change.
+31. **Normalising passwords (§12.2).** SCRAM names SASLprep (RFC 4013) for a password before it is salted. M6 salts a
+    password's UTF-8 as given, so two spellings of one accented password are two passwords. *Open:* SASLprep, or
+    NFKC alone, or as now; changing it later means rehashing at each role's next password change.
+32. **What the audit leaves out (§12.2).** M6's A-14 records logins, refusals, changes and privileges' first use in
+    `$audit`. *Left open by M6 (2026-12-21):* query `AuditRecord`s do not carry the role yet, and a login to an
+    embedded engine with credentials is not recorded.
 
 ---
 

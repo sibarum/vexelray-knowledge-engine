@@ -44,16 +44,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * process and through the client over in-VM; and a login over loopback TCP, by a password at the default count and at
  * the least one. Measured in alternating rounds, as {@link ClientLatencyTest} is.
  *
- * <p>A-21 is measured before it is bounded: the bounds are the author's, from these numbers. Until then this test
- * checks the answers and prints the medians; {@code knowledge.latency.*} sizes it for a slower machine.
+ * <p>A-21, as the author ruled it (2026-12-21): a policy costs at most {@link #BOUND} times its absence, for a point
+ * read and a scan, in process and through the client, by the medians. Ratios, not times, so it holds on any machine.
+ * The login is printed, not bounded: the client's PBKDF2 at 600,000 iterations is the machine's speed.
+ * {@code knowledge.latency.*} sizes it, and {@code knowledge.latency.bound} loosens the ratio on a noisy machine.
  */
 final class AccessLatencyTest {
 
     static final int ROWS = 10_000;
     static final int READS = Integer.getInteger("knowledge.latency.each", 1_000);
+    static final int BATCH = 20;
     static final int SCANS = Integer.getInteger("knowledge.latency.scans", 20);
     static final int LOGINS = Integer.getInteger("knowledge.latency.logins", 10);
     static final int ROUNDS = Integer.getInteger("knowledge.latency.rounds", 3);
+    static final double BOUND = Double.parseDouble(System.getProperty("knowledge.latency.bound", "1.5"));
 
     static final String ROLE = "reader";
 
@@ -91,18 +95,24 @@ final class AccessLatencyTest {
         assertTrue(owner.security().change(change).committed(), change.toString());
     }
 
-    /** Point reads' latencies, in nanoseconds, of rows by ID in {@code table}, in a transaction held open. */
+    /**
+     * Point reads' latencies, in nanoseconds a read, of rows by ID in {@code table}, in a transaction held open. Each
+     * sample times {@link #BATCH} reads, since one read in process is near the timer's resolution.
+     */
     static long[] reads(Engine e, String table, List<Id> ids) {
-        long[] took = new long[READS];
+        int samples = Math.max(1, READS / BATCH);
+        long[] took = new long[samples];
         try (Txn t = e.begin(TxnOptions.snapshot())) {
-            for (int i = -READS / 5; i < READS; i++) {
-                Id id = ids.get(Math.floorMod(i * 7919, ids.size()));
+            int k = 0;
+            for (int s = -Math.max(1, samples / 5); s < samples; s++) {
                 long start = System.nanoTime();
-                boolean found = t.get(table, id).isPresent();
+                for (int b = 0; b < BATCH; b++, k++) {
+                    Id id = ids.get(Math.floorMod(k * 7919, ids.size()));
+                    assertTrue(t.get(table, id).isPresent(), table + " " + id);
+                }
                 long end = System.nanoTime();
-                assertTrue(found, table + " " + id);
-                if (i >= 0) {
-                    took[i] = end - start;
+                if (s >= 0) {
+                    took[s] = (end - start) / BATCH;
                 }
             }
         }
@@ -145,11 +155,22 @@ final class AccessLatencyTest {
             guardedScans.add(scans(e, "guarded"));
         }
 
+        /** A-21's bound: under the policy, a read and a scan take at most {@link #BOUND} times as long. */
+        void bounded(String where) {
+            within(where + ", a point read", median(plainReads), median(guardedReads));
+            within(where + ", a scan", median(plainScans), median(guardedScans));
+        }
+
         String show() {
             return String.format("read %s, under the policy %s; scan %s, under the policy %s",
                     ms(median(plainReads)), ms(median(guardedReads)), ms(median(plainScans)),
                     ms(median(guardedScans)));
         }
+    }
+
+    static void within(String what, long without, long with) {
+        assertTrue(with <= BOUND * without, String.format("%s under the policy took %s against %s without: over %.2f times",
+                what, ms(with), ms(without), BOUND));
     }
 
     static long median(List<long[]> series) {
@@ -181,6 +202,8 @@ final class AccessLatencyTest {
         }
         System.out.println("[latency] as a granted role, of " + ROWS + " rows, in process: " + inProcess.show()
                 + "; through the client over in-VM: " + overVm.show());
+        inProcess.bounded("in process");
+        overVm.bounded("through the client");
     }
 
     @Test
