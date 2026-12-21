@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.server;
 
+import dev.vexelray.knowledge.api.security.Credentials;
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.client.ClientEngine;
 import dev.vexelray.knowledge.client.ClientRuntimeWiring;
@@ -13,6 +14,7 @@ import dev.vexelray.runtime.link.Runtimes;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.file.Path;
@@ -39,6 +41,30 @@ public final class ClientHost implements Hosts.Host {
     private static final AtomicLong NEXT = new AtomicLong();
 
     public ClientHost() {
+    }
+
+    /** The admin a server over TCP or UDS is made with for the suites (M6, A-11): the in-VM link alone lets the owner
+     * in without credentials. */
+    static final String ADMIN = "suite_admin";
+
+    /** Its password: a test's, written to a file the server reads once. */
+    static final String PASSWORD = "suite admin password";
+
+    /** The settings that make {@link #ADMIN} on a new store, at a count that keeps the suites quick. */
+    static List<String> initAdmin() {
+        try {
+            Path file = Files.createTempFile("knowledge-init", ".txt");
+            file.toFile().deleteOnExit();
+            Files.writeString(file, ADMIN + "\n" + PASSWORD + "\n");
+            return List.of("--knowledge.auth.init.file=" + file, "--knowledge.auth.iterations=4096");
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** How a client logs in to a server over TCP or UDS: as {@link #ADMIN}; over an in-VM link, as the owner. */
+    static Credentials credentials(String address) {
+        return address.startsWith("local:") ? null : Credentials.password(ADMIN, PASSWORD.toCharArray());
     }
 
     /** A server and the client linked to it, and the client's engine, which closes both. */
@@ -85,8 +111,10 @@ public final class ClientHost implements Hosts.Host {
         String key = SuiteStarter.hand(io, settings);
         Runtimes.Running s;
         try {
-            s = Runtimes.of(server).hearing(Listening.TOPIC, LinkState.TOPIC).launch("--suite.shard=" + key,
-                    "--accept.clients.address=" + accept);
+            List<String> args = new java.util.ArrayList<>(List.of("--suite.shard=" + key,
+                    "--accept.clients.address=" + accept));
+            args.addAll(initAdmin());
+            s = Runtimes.of(server).hearing(Listening.TOPIC, LinkState.TOPIC).launch(args.toArray(String[]::new));
         } finally {
             SuiteStarter.forget(key);
         }
@@ -119,7 +147,7 @@ public final class ClientHost implements Hosts.Host {
             if (serverStatus != 0) {
                 throw new AssertionError("the suite's shard runtime closed with status " + serverStatus);
             }
-        });
+        }, credentials(connect));
         return new Linked(engine, server, client, s);
     }
 }

@@ -13,7 +13,18 @@ import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.Ref;
+import dev.vexelray.knowledge.api.security.Role;
+import dev.vexelray.knowledge.auth.ScramServer;
+import dev.vexelray.knowledge.shard.ShardEngine;
+import dev.vexelray.knowledge.shard.ShardVerifiers;
+import dev.vexelray.knowledge.time.SecretEntropy;
 import dev.vexelray.knowledge.txn.Shard;
+import dev.vexelray.knowledge.wire.Challenge;
+import dev.vexelray.knowledge.wire.Hello;
+import dev.vexelray.knowledge.wire.Proof;
+import dev.vexelray.knowledge.wire.Welcome;
+import dev.vexelray.runtime.core.Timer;
+import dev.vexelray.runtime.link.Listening;
 import dev.vexelray.knowledge.wire.Abandon;
 import dev.vexelray.knowledge.wire.Alter;
 import dev.vexelray.knowledge.wire.Began;
@@ -109,7 +120,23 @@ public final class Sessions {
     static final int MAILBOX = 4096;
 
     /** What a session holds: its open transactions and cursors, by the numbers the client gave them. */
+    /** Where a session is in logging in (M6 plan §6.3): only {@code Hello} is heard until it is {@code IN}. */
+    private enum State { NEW, CHALLENGED, IN, ENDED }
+
     private static final class Session {
+        State state = State.NEW;
+        /** The exchange under way, while {@code CHALLENGED}. */
+        ScramServer exchange;
+        /** The name it logs in by, a role's or a token's id: what the throttle counts. */
+        String name;
+        /** Who it logged in as, once {@code IN}. */
+        Logins.Login login;
+        /** The answer to its proof, held until the throttle lets it go. */
+        Runnable held;
+        /** Why it ended, once {@code ENDED}. */
+        String ended;
+        /** Requests heard before it logged in, run in order once it has, and never if it does not. */
+        final ArrayDeque<Runnable> waiting = new ArrayDeque<>();
         final Map<Long, Txn> txns = new HashMap<>();
         final Map<Long, Cursor> cursors = new HashMap<>();
         /** Transactions a query is running in, on the job pool: not this thread's until its reply. */
@@ -143,13 +170,35 @@ public final class Sessions {
     private final SessionLimits limits;
     private final Map<Peer, Session> sessions = new HashMap<>();
     private final Sender<RunQuery> queries;
+    private final PeerSender<Challenge> challenges;
+    private final PeerSender<Welcome> welcomes;
+    private final Logins logins;
+    private final ShardVerifiers verifiers;
+    private final SecretEntropy entropy;
+    private final Auth auth;
+    private final Timer timer;
+    private final Sender<Wake> wakes;
+    private final Throttle throttle = new Throttle();
+    /** Where each accept end listens: an in-VM one lets the owner in without credentials (A-12). */
+    private final Map<String, String> ends = new HashMap<>();
 
     public Sessions(@Local Engine engine, @Local Shard shard, PeerSender<Done> done, PeerSender<Began> began,
                     PeerSender<Got> got, PeerSender<Inserted> inserted, PeerSender<Page> pages,
                     PeerSender<Planned> planned, PeerSender<VectorFound> vectors, PeerSender<Ended> ended,
                     PeerSender<Described> described, PeerSender<IdBlock> blocks, PeerSender<Refused> refused,
-                    PeerSender<Streamed> streamed, @Local SessionLimits limits, Sender<RunQuery> queries) {
+                    PeerSender<Streamed> streamed, @Local SessionLimits limits, Sender<RunQuery> queries,
+                    PeerSender<Challenge> challenges, PeerSender<Welcome> welcomes, @Local Logins logins,
+                    @Local ShardVerifiers verifiers, @Local SecretEntropy entropy, @Local Auth auth,
+                    @Local Timer timer, Sender<Wake> wakes) {
+        this.wakes = wakes;
         this.queries = queries;
+        this.challenges = challenges;
+        this.welcomes = welcomes;
+        this.logins = logins;
+        this.verifiers = verifiers;
+        this.entropy = entropy;
+        this.auth = auth;
+        this.timer = timer;
         this.engine = engine;
         this.shard = shard;
         this.done = done;
@@ -169,9 +218,222 @@ public final class Sessions {
 
     // ---- sessions ----
 
-    private Session session(Peer peer) {
+    /** The session of {@code peer}, whatever its state: made on its first request. */
+    private Session opened(Peer peer) {
         return sessions.computeIfAbsent(peer, p -> new Session());
     }
+
+    /**
+     * The session of {@code peer}, which must have logged in and may still go on (A-8, A-15): its role may still log
+     * in and is unlocked, and its token, if it logged in by one, is neither revoked nor expired. One that may not is
+     * ended here, abandoning what it held, and refuses every request after.
+     *
+     * @throws EngineException if it has not logged in, or has ended
+     */
+    private Session session(Peer peer) {
+        Session s = opened(peer);
+        switch (s.state) {
+            case IN -> {
+                Logins.Login l = s.login;
+                if (!l.role().equals(Role.OWNER) && !verifiers.live(l.role(), l.token())) {
+                    end(s);
+                    s.state = State.ENDED;
+                    s.ended = "the session ended: its role was dropped or locked, or its token revoked or expired";
+                    logins.remove(peer);
+                    throw new EngineException(s.ended);
+                }
+                return s;
+            }
+            case ENDED -> throw new EngineException(s.ended);
+            default -> throw new EngineException("not logged in: a session logs in (Hello) before anything else");
+        }
+    }
+
+    /** The shard as the role {@code peer} logged in as. */
+    private ShardEngine engine(Peer peer) {
+        return session(peer).login.engine();
+    }
+
+    /** {@code table} if {@code peer}'s role sees it, else nothing (A-20). */
+    private Optional<TableDef> seen(Peer peer, Optional<TableDef> table) {
+        return table.filter(t -> engine(peer).table(t.name()).isPresent());
+    }
+
+    // ---- logging in (M6 plan A-8) ----
+
+    private boolean initDone;
+
+    /**
+     * Makes the first admin from {@code knowledge.auth.init.file}, if given, at the first {@code Hello} (A-11): not
+     * while starting, since it commits, and the shard's daemons commit only once every daemon has started.
+     */
+    private void initAdmin() {
+        if (!initDone) {
+            initDone = true;
+            if (!auth.initFile().isEmpty()) {
+                SessionsStarter.initAdmin(shard, java.nio.file.Path.of(auth.initFile()), entropy, auth.iterations());
+            }
+        }
+    }
+
+    /** Where an accept end listens: an in-VM end ({@code local:}) lets the owner log in without credentials. */
+    @Subscribe(capacity = MAILBOX)
+    public void listening(Listening l) {
+        ends.put(l.end(), l.address());
+    }
+
+    /** What every failed login is answered with, whatever failed (A-19). */
+    static final String FAILED = "authentication failed";
+
+    private void refuseLogin(Peer from, Session s, long id) {
+        s.state = State.ENDED;
+        s.waiting.clear();
+        s.exchange = null;
+        s.ended = "the session ended: " + FAILED;
+        refused.send(from, new Refused(id, Specs.REFUSED, FAILED));
+    }
+
+    /**
+     * A session's first request: the owner over an in-VM end is let in at once (A-12); a password or token gets SCRAM's
+     * challenge. Anything malformed, or a second {@code Hello}, ends the session.
+     */
+    @Subscribe(capacity = MAILBOX)
+    public void hello(Hello h, Peer from) {
+        initAdmin();
+        Session s = opened(from);
+        if (s.state != State.NEW) {
+            if (s.state == State.IN || s.state == State.CHALLENGED) {
+                end(s);
+                logins.remove(from);
+            }
+            refuseLogin(from, s, h.id());
+            return;
+        }
+        if (h.mechanism().equals(OWNER)) {
+            String at = ends.get(from.end());
+            if (at == null || !at.startsWith("local:")) {
+                refuseLogin(from, s, h.id());
+                return;
+            }
+            in(from, s, new Logins.Login(Role.OWNER, null, base().as(Role.OWNER)));
+            welcomes.send(from, new Welcome(h.id(), Role.OWNER, ""));
+            drain(s);
+            return;
+        }
+        try {
+            s.exchange = ScramServer.start(h.mechanism(), h.first(), verifiers, entropy, auth.iterations());
+        } catch (RuntimeException e) {
+            refuseLogin(from, s, h.id());
+            return;
+        }
+        s.name = h.mechanism() + ":" + nameIn(h.first());
+        s.state = State.CHALLENGED;
+        challenges.send(from, new Challenge(h.id(), s.exchange.serverFirst()));
+    }
+
+    /** The name a {@code client-first-message} logs in by, for the throttle. */
+    private static String nameIn(String first) {
+        int n = first.indexOf("n=", 3);
+        int comma = n < 0 ? -1 : first.indexOf(',', n);
+        return n < 0 || comma < 0 ? "" : first.substring(n + 2, comma);
+    }
+
+    /**
+     * The client's proof. Its answer, a welcome or a refusal, is sent at once, or once the throttle lets it go if this
+     * name failed lately (A-19), so a guesser gets no faster answer for a wrong guess than for a right one.
+     */
+    @Subscribe(capacity = MAILBOX)
+    public void proof(Proof p, Peer from) {
+        Session s = opened(from);
+        if (s.state != State.CHALLENGED || s.held != null) {
+            if (s.state == State.IN) {
+                end(s);
+                logins.remove(from);
+            }
+            refuseLogin(from, s, p.id());
+            return;
+        }
+        Optional<ScramServer.Success> ok = s.exchange.finish(p.last());
+        s.exchange = null;
+        long now = System.nanoTime();
+        long due = throttle.due(s.name, now);
+        if (ok.isPresent()) {
+            throttle.succeeded(s.name);
+            ScramServer.Success yes = ok.get();
+            s.held = () -> {
+                in(from, s, new Logins.Login(yes.role(), yes.token(), base().as(yes.role())));
+                welcomes.send(from, new Welcome(p.id(), yes.role(), yes.serverFinal()));
+                drain(s);
+            };
+        } else {
+            throttle.failed(s.name, due);
+            s.held = () -> refuseLogin(from, s, p.id());
+        }
+        if (due <= now) {
+            release(s);
+        } else {
+            timer.after(java.time.Duration.ofNanos(due - now), LoginDue.TOPIC, new LoginDue(from));
+        }
+    }
+
+    /** A throttled answer may go now. */
+    @Subscribe(capacity = MAILBOX)
+    public void loginDue(LoginDue d) {
+        Session s = sessions.get(d.peer());
+        if (s != null) {
+            release(s);
+        }
+    }
+
+    private static void release(Session s) {
+        Runnable r = s.held;
+        s.held = null;
+        if (r != null && s.state == State.CHALLENGED) {
+            r.run();
+        }
+    }
+
+    private void in(Peer from, Session s, Logins.Login login) {
+        s.login = login;
+        s.state = State.IN;
+        logins.put(from, login);
+        wakes.send(Feeds.FEEDS);            // what its feeds waited for may run now
+    }
+
+    /**
+     * Whether {@code from} has not logged in yet, in which case {@code request} waits for it to (A-8: nothing runs
+     * before a login). A connect end holds what its client sends while the link is down, and sends it when the link
+     * is back, before the new session's {@code Hello}; so a session hears requests first, which run once it has
+     * logged in. One that ended refuses them, through the handler.
+     */
+    private boolean later(Peer from, Runnable request) {
+        Session s = opened(from);
+        if (s.state != State.NEW && s.state != State.CHALLENGED) {
+            return false;
+        }
+        if (s.waiting.size() >= MAILBOX) {
+            refuseLogin(from, s, -1);
+            s.waiting.clear();
+            return true;
+        }
+        s.waiting.add(request);
+        return true;
+    }
+
+    /** Runs what waited for {@code s} to log in, in the order heard. */
+    private static void drain(Session s) {
+        while (!s.waiting.isEmpty()) {
+            s.waiting.removeFirst().run();
+        }
+    }
+
+    /** The shard as its owner: what a login's view is made from. */
+    private ShardEngine base() {
+        return (ShardEngine) engine;
+    }
+
+    /** The mechanism by which the owner logs in over an in-VM end, without credentials (A-12). */
+    public static final String OWNER = "OWNER";
 
     private Txn txn(Peer peer, long txn) {
         Session s = session(peer);
@@ -192,6 +454,7 @@ public final class Sessions {
     @Subscribe(capacity = MAILBOX)
     public void link(LinkState state) {
         if (state.state().equals(LinkState.LOST) || state.state().equals(LinkState.CLOSED)) {
+            logins.removeLink(state.runtime());
             sessions.entrySet().removeIf(e -> {
                 if (!e.getKey().name().equals(state.runtime())) {
                     return false;
@@ -232,6 +495,9 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void begin(Begin b, Peer from) {
+        if (later(from, () -> begin(b, from))) {
+            return;
+        }
         answer(from, b.id(), began, () -> {
             Session s = session(from);
             if (s.txns.containsKey(b.txn())) {
@@ -245,7 +511,7 @@ public final class Sessions {
             if (b.priority()) {
                 throw new EngineException("a session holds no COMMIT_PRIORITY");
             }
-            Txn t = engine.begin(Specs.options(b));
+            Txn t = engine(from).begin(Specs.options(b));
             Timestamp floor = Specs.timestamp(b.floor());
             if (floor != null && t.snapshot().compareTo(floor) < 0) {
                 t.close();
@@ -258,11 +524,17 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void snapshot(Snapshot s, Peer from) {
+        if (later(from, () -> snapshot(s, from))) {
+            return;
+        }
         answer(from, s.id(), began, () -> new Began(s.id(), Specs.stamp(txn(from, s.txn()).snapshot())));
     }
 
     @Subscribe(capacity = MAILBOX)
     public void commit(Commit c, Peer from) {
+        if (later(from, () -> commit(c, from))) {
+            return;
+        }
         Txn t;
         try {
             t = txn(from, c.txn());
@@ -293,7 +565,11 @@ public final class Sessions {
      */
     @Subscribe(capacity = MAILBOX)
     public void settle(Settle s, Peer from) {
+        if (later(from, () -> settle(s, from))) {
+            return;
+        }
         try {
+            session(from);
             shard.settle(s.key()).whenComplete((o, x) -> {
                 if (x != null) {
                     Throwable cause = x instanceof java.util.concurrent.CompletionException && x.getCause() != null
@@ -320,6 +596,9 @@ public final class Sessions {
      */
     @Subscribe(capacity = MAILBOX)
     public void stream(Stream s, Peer from) {
+        if (later(from, () -> stream(s, from))) {
+            return;
+        }
         Session session = session(from);
         Txn t = null;
         try {
@@ -334,12 +613,13 @@ public final class Sessions {
                         + " micro-commits in flight in this session (knowledge.stream.inflight)");
             }
             Timestamp at = Specs.timestamp(s.snapshot());
-            t = at == null ? engine.begin(TxnOptions.snapshot()) : shard.beginApplied(at);
+            ShardEngine as = engine(from);
+            t = at == null ? as.begin(TxnOptions.snapshot()) : shard.beginApplied(at, as.role());
             for (WriteSpec w : s.writes()) {
                 if (w.row() == null) {
                     t.delete(w.table(), Specs.id(w.rowId()));
                 } else {
-                    t.update(w.table(), idOf(w.table(), w.rowId()), row(w.table(), w.row()));
+                    t.update(w.table(), idOf(from, w.table(), w.rowId()), row(from, w.table(), w.row()));
                 }
             }
             Txn committing = t;
@@ -365,6 +645,9 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void abandon(Abandon a, Peer from) {
+        if (later(from, () -> abandon(a, from))) {
+            return;
+        }
         answer(from, a.id(), done, () -> {
             Session s = session(from);
             Txn t = s.txns.remove(a.txn());
@@ -377,8 +660,8 @@ public final class Sessions {
 
     // ---- reads and writes ----
 
-    private List<ColumnType> types(String table) {
-        return engine.table(table).map(TableDef::types)
+    private List<ColumnType> types(Peer from, String table) {
+        return engine(from).table(table).map(TableDef::types)
                 .orElseThrow(() -> new EngineException("table " + table + " does not exist"));
     }
 
@@ -388,8 +671,8 @@ public final class Sessions {
     }
 
     /** The row of the request, checked against the table's types before it is decoded. */
-    private Row row(String table, RowBytes row) {
-        List<ColumnType> want = types(table);
+    private Row row(Peer from, String table, RowBytes row) {
+        List<ColumnType> want = types(from, table);
         if (!want.equals(Specs.types(row.types()))) {
             throw new EngineException("a row of " + table + " has the types " + Specs.types(row.types())
                     + ", not " + want);
@@ -399,19 +682,25 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void get(Get g, Peer from) {
+        if (later(from, () -> get(g, from))) {
+            return;
+        }
         answer(from, g.id(), got, () -> new Got(g.id(), txn(from, g.txn()).get(g.table(), Specs.id(g.rowId()))
-                .map(r -> Specs.row(types(g.table()), r)).orElse(null)));
+                .map(r -> Specs.row(types(from, g.table()), r)).orElse(null)));
     }
 
     @Subscribe(capacity = MAILBOX)
     public void insert(Insert i, Peer from) {
+        if (later(from, () -> insert(i, from))) {
+            return;
+        }
         answer(from, i.id(), inserted, () -> {
             Txn t = txn(from, i.txn());
-            Row row = row(i.table(), i.row());
+            Row row = row(from, i.table(), i.row());
             if (i.rowId() == null) {
                 return new Inserted(i.id(), Specs.id(t.insert(i.table(), row)));
             }
-            t.update(i.table(), idOf(i.table(), i.rowId()), row);
+            t.update(i.table(), idOf(from, i.table(), i.rowId()), row);
             return new Inserted(i.id(), i.rowId());
         });
     }
@@ -420,9 +709,9 @@ public final class Sessions {
      * The ID {@code rowId} names, which must be one of {@code table}'s, or for an extension's table its base's: so a
      * client cannot write a row of one table under another's ID.
      */
-    private Id idOf(String table, byte[] rowId) {
+    private Id idOf(Peer from, String table, byte[] rowId) {
         Id id = Specs.id(rowId);
-        TableDef t = engine.table(table).orElseThrow(() -> new EngineException("table " + table + " does not exist"));
+        TableDef t = engine(from).table(table).orElseThrow(() -> new EngineException("table " + table + " does not exist"));
         String owner = t.extensionOf() != null ? t.extensionOf() : t.name();
         if (!shard.tableOf(id.classifier()).map(TableDef::name).equals(Optional.of(owner))) {
             throw new EngineException(id + " is not an ID of " + owner);
@@ -432,14 +721,20 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void update(Update u, Peer from) {
+        if (later(from, () -> update(u, from))) {
+            return;
+        }
         answer(from, u.id(), done, () -> {
-            txn(from, u.txn()).update(u.table(), Specs.id(u.rowId()), row(u.table(), u.row()));
+            txn(from, u.txn()).update(u.table(), Specs.id(u.rowId()), row(from, u.table(), u.row()));
             return new Done(u.id());
         });
     }
 
     @Subscribe(capacity = MAILBOX)
     public void delete(Delete d, Peer from) {
+        if (later(from, () -> delete(d, from))) {
+            return;
+        }
         answer(from, d.id(), done, () -> {
             txn(from, d.txn()).delete(d.table(), Specs.id(d.rowId()));
             return new Done(d.id());
@@ -448,6 +743,9 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void reparent(Reparent r, Peer from) {
+        if (later(from, () -> reparent(r, from))) {
+            return;
+        }
         answer(from, r.id(), done, () -> {
             txn(from, r.txn()).reparent(Ref.of(Specs.id(r.rowId())), Ref.of(Specs.id(r.parent())));
             return new Done(r.id());
@@ -456,6 +754,9 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void embed(Embed e, Peer from) {
+        if (later(from, () -> embed(e, from))) {
+            return;
+        }
         answer(from, e.id(), done, () -> {
             txn(from, e.txn()).embed(e.table(), Specs.id(e.rowId()), e.key(), Specs.vec(e.vec()), e.instruction());
             return new Done(e.id());
@@ -464,6 +765,9 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void unembed(Unembed u, Peer from) {
+        if (later(from, () -> unembed(u, from))) {
+            return;
+        }
         answer(from, u.id(), done, () -> {
             txn(from, u.txn()).unembed(u.table(), Specs.id(u.rowId()), u.key());
             return new Done(u.id());
@@ -472,12 +776,18 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void vector(Vector v, Peer from) {
+        if (later(from, () -> vector(v, from))) {
+            return;
+        }
         answer(from, v.id(), vectors, () -> Specs.vectorFound(v.id(),
                 txn(from, v.txn()).vector(v.table(), Specs.id(v.rowId()), v.key())));
     }
 
     @Subscribe(capacity = MAILBOX)
     public void spaceAt(SpaceAt s, Peer from) {
+        if (later(from, () -> spaceAt(s, from))) {
+            return;
+        }
         answer(from, s.id(), described, () -> new Described(s.id(), null, null,
                 Specs.space(txn(from, s.txn()).embedding(s.name()).orElse(null))));
     }
@@ -562,14 +872,20 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void scan(Scan sc, Peer from) {
+        if (later(from, () -> scan(sc, from))) {
+            return;
+        }
         answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(),
-                () -> new RowsCursor(txn(from, sc.txn()).scan(sc.table()), types(sc.table()))));
+                () -> new RowsCursor(txn(from, sc.txn()).scan(sc.table()), types(from, sc.table()))));
     }
 
     @Subscribe(capacity = MAILBOX)
     public void scanIndex(ScanIndex sc, Peer from) {
+        if (later(from, () -> scanIndex(sc, from))) {
+            return;
+        }
         answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(), () -> {
-            TableDef table = shard.tableOfIndex(sc.index())
+            TableDef table = shard.tableOfIndex(sc.index()).filter(x -> engine(from).table(x.name()).isPresent())
                     .orElseThrow(() -> new EngineException("no index " + sc.index()));
             return new RowsCursor(txn(from, sc.txn()).scanIndex(sc.index(), Specs.range(sc.range())), table.types());
         }));
@@ -577,14 +893,20 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void scanUnder(ScanUnder sc, Peer from) {
+        if (later(from, () -> scanUnder(sc, from))) {
+            return;
+        }
         answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(),
                 () -> new RowsCursor(txn(from, sc.txn()).scanUnder(sc.table(), Specs.id(sc.ancestor())),
-                        types(sc.table()))));
+                        types(from, sc.table()))));
     }
 
     /** Hands the query to the job pool, with its transaction, which is busy until the reply ({@link #ran}). */
     @Subscribe(capacity = MAILBOX)
     public void query(Query q, Peer from) {
+        if (later(from, () -> query(q, from))) {
+            return;
+        }
         RunQuery run;
         try {
             Session s = session(from);
@@ -626,6 +948,9 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void nextPage(NextPage n, Peer from) {
+        if (later(from, () -> nextPage(n, from))) {
+            return;
+        }
         answer(from, n.id(), pages, () -> {
             Session s = session(from);
             Cursor c = s.cursors.get(n.cursor());
@@ -638,6 +963,9 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void closeCursor(CloseCursor c, Peer from) {
+        if (later(from, () -> closeCursor(c, from))) {
+            return;
+        }
         answer(from, c.id(), done, () -> {
             Cursor open = session(from).cursors.remove(c.cursor());
             if (open != null) {
@@ -649,6 +977,9 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void explain(Explain e, Peer from) {
+        if (later(from, () -> explain(e, from))) {
+            return;
+        }
         answer(from, e.id(), planned, () -> new Planned(e.id(),
                 Specs.plan(txn(from, e.txn()).explain(Specs.ir(e.ir())))));
     }
@@ -657,28 +988,37 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void alter(Alter a, Peer from) {
-        answer(from, a.id(), ended, () -> new Ended(a.id(), Specs.outcome(engine.ddl(Specs.ddl(a)))));
+        if (later(from, () -> alter(a, from))) {
+            return;
+        }
+        answer(from, a.id(), ended, () -> new Ended(a.id(), Specs.outcome(engine(from).ddl(Specs.ddl(a)))));
     }
 
     @Subscribe(capacity = MAILBOX)
     public void register(Register r, Peer from) {
+        if (later(from, () -> register(r, from))) {
+            return;
+        }
         answer(from, r.id(), ended, () -> {
-            Outcome o = engine.register(Specs.definitions(r));
+            Outcome o = engine(from).register(Specs.definitions(r));
             return new Ended(r.id(), Specs.outcome(o));
         });
     }
 
     @Subscribe(capacity = MAILBOX)
     public void describe(Describe d, Peer from) {
+        if (later(from, () -> describe(d, from))) {
+            return;
+        }
         answer(from, d.id(), described, () -> switch (d.kind()) {
-            case "table" -> new Described(d.id(), Specs.table(engine.table(d.name()).orElse(null)), null, null);
-            case "graph" -> new Described(d.id(), null, Specs.graph(engine.graph(d.name()).orElse(null)), null);
+            case "table" -> new Described(d.id(), Specs.table(engine(from).table(d.name()).orElse(null)), null, null);
+            case "graph" -> new Described(d.id(), null, Specs.graph(engine(from).graph(d.name()).orElse(null)), null);
             case "embedding" -> new Described(d.id(), null, null,
-                    Specs.space(engine.embedding(d.name()).orElse(null)));
-            case "classifier" -> new Described(d.id(), Specs.table(shard.tableOf(classifier(d.name())).orElse(null)),
+                    Specs.space(engine(from).embedding(d.name()).orElse(null)));
+            case "classifier" -> new Described(d.id(),
+                    Specs.table(seen(from, shard.tableOf(classifier(d.name()))).orElse(null)), null, null);
+            case "index" -> new Described(d.id(), Specs.table(seen(from, shard.tableOfIndex(d.name())).orElse(null)),
                     null, null);
-            case "index" -> new Described(d.id(), Specs.table(shard.tableOfIndex(d.name()).orElse(null)), null,
-                    null);
             default -> throw new EngineException("no definition is of kind " + d.kind());
         });
     }
@@ -693,6 +1033,14 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void ids(Ids i, Peer from) {
-        answer(from, i.id(), blocks, () -> new IdBlock(i.id(), i.table(), Specs.ids(shard.ids(i.table(), i.count()))));
+        if (later(from, () -> ids(i, from))) {
+            return;
+        }
+        answer(from, i.id(), blocks, () -> {
+            if (engine(from).table(i.table()).isEmpty()) {
+                throw new EngineException("table " + i.table() + " does not exist");
+            }
+            return new IdBlock(i.id(), i.table(), Specs.ids(shard.ids(i.table(), i.count())));
+        });
     }
 }

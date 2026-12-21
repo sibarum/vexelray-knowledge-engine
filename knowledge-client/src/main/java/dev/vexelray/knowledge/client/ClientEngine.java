@@ -8,6 +8,7 @@ import dev.vexelray.knowledge.api.Definitions;
 import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.security.Credentials;
 import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.TableDef;
@@ -109,9 +110,39 @@ public final class ClientEngine implements Engine {
      * @throws IllegalStateException if the runtime has not built its link
      */
     public static ClientEngine over(ClientRuntimeWiring wiring, AutoCloseable stop) {
+        return over(wiring, stop, null);
+    }
+
+    /**
+     * {@link #over(ClientRuntimeWiring, AutoCloseable)}, logged in with {@code credentials}, or as the owner over an
+     * in-VM link if null (M6 plan A-8, A-12). Waits for the login; one refused stops the runtime.
+     *
+     * @throws EngineException if the login is refused, or takes longer than {@link KnowledgeClient#START}
+     */
+    public static ClientEngine over(ClientRuntimeWiring wiring, AutoCloseable stop, Credentials credentials) {
         ClientLink link = wiring.clientLink();
         if (link == null) {
             throw new IllegalStateException("the client runtime has not started");
+        }
+        try {
+            link.login(credentials).get(KnowledgeClient.START.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException | java.util.concurrent.ExecutionException
+                 | java.util.concurrent.TimeoutException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                stop.close();
+            } catch (Exception closing) {
+                e.addSuppressed(closing);
+            }
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            throw new EngineException(e instanceof java.util.concurrent.TimeoutException
+                    ? "no login within " + KnowledgeClient.START : cause.getMessage(), cause);
+        } finally {
+            if (credentials != null) {
+                credentials.wipe();
+            }
         }
         return new ClientEngine(link, stop);
     }

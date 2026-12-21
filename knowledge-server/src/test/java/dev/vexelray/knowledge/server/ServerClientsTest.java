@@ -36,15 +36,22 @@ final class ServerClientsTest {
     @TempDir
     Path dir;
 
+    static String[] launchArgs(Path dir, String at) {
+        java.util.List<String> args = new java.util.ArrayList<>(java.util.List.of("--knowledge.dir=" + dir,
+                "--accept.clients.address=" + at));
+        args.addAll(ClientHost.initAdmin());
+        return args.toArray(String[]::new);
+    }
+
     static void aClientReachesTheServer(Path dir, String at) throws Exception {
         try (Runtimes.Running server = Runtimes.of(new ServerWiring()).hearing(ShardStatus.TOPIC)
-                .launch("--knowledge.dir=" + dir, "--accept.clients.address=" + at)) {
+                .launch(launchArgs(dir, at))) {
             assertTrue(server.started(), "the server and its shard started");
             server.await(ShardStatus.TOPIC, s -> s.state().equals(ShardStatus.OPEN), WITHIN);
             ClientRuntimeWiring wiring = new ClientRuntimeWiring();
             Runtimes.Running client = Runtimes.of(wiring).launch("--connect.server.address=" + at);
             assertTrue(client.started(), "the client connected to " + at);
-            try (ClientEngine e = ClientEngine.over(wiring, client::stop)) {
+            try (ClientEngine e = ClientEngine.over(wiring, client::stop, ClientHost.credentials(at))) {
                 assertTrue(e.ddl(Ddl.createTable(ITEM)).committed());
                 Id id;
                 try (Txn t = e.begin(TxnOptions.snapshot())) {

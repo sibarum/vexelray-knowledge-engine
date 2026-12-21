@@ -4,7 +4,11 @@ import dev.vexelray.knowledge.wire.Abandon;
 import dev.vexelray.knowledge.wire.Alter;
 import dev.vexelray.knowledge.wire.Began;
 import dev.vexelray.knowledge.wire.Begin;
+import dev.vexelray.knowledge.wire.Challenge;
 import dev.vexelray.knowledge.wire.Changes;
+import dev.vexelray.knowledge.wire.Hello;
+import dev.vexelray.knowledge.wire.Proof;
+import dev.vexelray.knowledge.wire.Welcome;
 import dev.vexelray.knowledge.wire.CloseCursor;
 import dev.vexelray.knowledge.wire.Commit;
 import dev.vexelray.knowledge.wire.Delete;
@@ -53,12 +57,12 @@ import dev.vexelray.runtime.api.VexelRuntime;
  */
 @VexelRuntime(name = "client", starters = ClientStarter.class)
 @Connect(name = ClientLink.END, to = "clients", outbox = 4096,
-        up = {Begin.class, Snapshot.class, Commit.class, Abandon.class, Get.class, Insert.class, Update.class,
+        up = {Hello.class, Proof.class, Begin.class, Snapshot.class, Commit.class, Abandon.class, Get.class, Insert.class, Update.class,
                 Delete.class, Reparent.class, Embed.class, Unembed.class, Vector.class, SpaceAt.class, Scan.class,
                 ScanIndex.class, ScanUnder.class, Query.class, NextPage.class, CloseCursor.class, Explain.class,
                 Alter.class, Register.class, Describe.class, Ids.class, Settle.class, Stream.class, Subscribe.class,
                 Unsubscribe.class},
-        down = {Done.class, Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class,
+        down = {Challenge.class, Welcome.class, Done.class, Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class,
                 Ended.class, Described.class, IdBlock.class, Streamed.class, Refused.class, Changes.class, Watermark.class,
                 FeedLost.class})
 public final class ClientRuntime {

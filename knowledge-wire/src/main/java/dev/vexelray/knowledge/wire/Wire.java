@@ -34,16 +34,15 @@ public final class Wire {
     public static final int PAGE_BYTES = 16 << 20;
 
     /** What a client sends: requests, each with a request id and a deadline. BACKWARD (C-15). */
-    public static final List<Class<? extends Record>> UP = List.of(Begin.class, Get.class, Scan.class,
-            ScanIndex.class, ScanUnder.class, Insert.class, Update.class, Delete.class, Embed.class, Unembed.class,
-            Vector.class, SpaceAt.class, Query.class, Explain.class, NextPage.class, CloseCursor.class, Commit.class,
+    public static final List<Class<? extends Record>> UP = List.of(Begin.class, Get.class, Scan.class, ScanIndex.class, ScanUnder.class, Insert.class, Update.class, Delete.class, Embed.class,
+            Unembed.class, Vector.class, SpaceAt.class, Query.class, Explain.class, NextPage.class, CloseCursor.class, Commit.class,
             Abandon.class, Alter.class, Register.class, Describe.class, Ids.class, Subscribe.class, Unsubscribe.class,
-            Stream.class, Reparent.class, Snapshot.class, Settle.class);
+            Stream.class, Reparent.class, Snapshot.class, Settle.class, Hello.class, Proof.class);
 
     /** What a server sends: replies, each naming its request, and feed records. FULL (C-15). */
-    public static final List<Class<? extends Record>> DOWN = List.of(Done.class, Began.class, Got.class,
-            Inserted.class, Page.class, Planned.class, VectorFound.class, Ended.class, Described.class, IdBlock.class,
-            Streamed.class, Refused.class, Changes.class, Watermark.class, FeedLost.class);
+    public static final List<Class<? extends Record>> DOWN = List.of(Challenge.class, Welcome.class, Done.class,
+            Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class, Ended.class,
+            Described.class, IdBlock.class, Streamed.class, Refused.class, Changes.class, Watermark.class, FeedLost.class);
 
     private Wire() {
     }

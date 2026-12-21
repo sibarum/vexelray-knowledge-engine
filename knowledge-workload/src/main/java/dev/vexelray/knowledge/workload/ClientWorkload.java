@@ -21,6 +21,15 @@ public final class ClientWorkload {
 
     private static final String EMBEDDED = "embedded:";
 
+    /** The role a server is logged in to as, with {@link #PASSWORD}, from the environment (M6 plan §6.6). */
+    static final String ROLE = "KNOWLEDGE_ROLE";
+
+    /** Its password, from the environment, so it is in no command line. */
+    static final String PASSWORD = "KNOWLEDGE_PASSWORD";
+
+    /** A token to log in with instead, from the environment. */
+    static final String TOKEN = "KNOWLEDGE_TOKEN";
+
     private ClientWorkload() {
     }
 
@@ -52,7 +61,22 @@ public final class ClientWorkload {
     private static Engine open(String engine) {
         return engine.startsWith(EMBEDDED)
                 ? KnowledgeEmbedded.start(Path.of(engine.substring(EMBEDDED.length())))
-                : KnowledgeClient.connect(engine);
+                : KnowledgeClient.connect(engine, credentials());
+    }
+
+    /** The credentials the environment gives: a token, a role and its password, or none. */
+    private static dev.vexelray.knowledge.api.security.Credentials credentials() {
+        String token = System.getenv(TOKEN);
+        if (token != null) {
+            return dev.vexelray.knowledge.api.security.Credentials.token(token);
+        }
+        String role = System.getenv(ROLE);
+        String password = System.getenv(PASSWORD);
+        if (role == null || password == null) {
+            throw new IllegalArgumentException("a server needs " + ROLE + " and " + PASSWORD + ", or " + TOKEN
+                    + ", in the environment");
+        }
+        return dev.vexelray.knowledge.api.security.Credentials.password(role, password.toCharArray());
     }
 
     /** Commits the kill test's batches until the process is killed, or a commit fails. */

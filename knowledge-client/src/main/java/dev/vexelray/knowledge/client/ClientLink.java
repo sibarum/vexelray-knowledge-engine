@@ -2,6 +2,14 @@ package dev.vexelray.knowledge.client;
 
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.query.QueryTooLarge;
+import dev.vexelray.knowledge.api.security.Credentials;
+import dev.vexelray.knowledge.auth.Crypto;
+import dev.vexelray.knowledge.auth.ScramClient;
+import dev.vexelray.knowledge.time.SecretEntropy;
+import dev.vexelray.knowledge.wire.Challenge;
+import dev.vexelray.knowledge.wire.Hello;
+import dev.vexelray.knowledge.wire.Proof;
+import dev.vexelray.knowledge.wire.Welcome;
 import dev.vexelray.knowledge.wire.Abandon;
 import dev.vexelray.knowledge.wire.Alter;
 import dev.vexelray.knowledge.wire.Began;
@@ -177,7 +185,10 @@ public final class ClientLink {
                       Sender<CloseCursor> closeCursor, Sender<Explain> explain, Sender<Alter> alter,
                       Sender<Register> register, Sender<Describe> describe, Sender<Ids> ids,
                       Sender<Settle> settle, Sender<Stream> stream,
-                      Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe, Sender<Unsubscribe> unsubscribe) {
+                      Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe, Sender<Unsubscribe> unsubscribe,
+                      Sender<Hello> hello, Sender<Proof> proof) {
+        this.hello = hello;
+        this.proof = proof;
         this.begin = begin;
         this.snapshot = snapshot;
         this.commit = commit;
@@ -206,6 +217,115 @@ public final class ClientLink {
         this.stream = stream;
         this.subscribe = subscribe;
         this.unsubscribe = unsubscribe;
+    }
+
+    // ---- logging in (M6 plan A-8) ----
+
+    /**
+     * The mechanism by which the owner logs in over an in-VM link, without credentials (A-12): the server's
+     * {@code Sessions.OWNER}, named here so the client names no server code.
+     */
+    static final String OWNER = "OWNER";
+
+    private final Sender<Hello> hello;
+    private final Sender<Proof> proof;
+    private final SecretEntropy entropy = Crypto.secretEntropy();
+
+    /** The credentials' client end, or null for the owner; set by {@link #login}. */
+    private ScramClient scram;                                       // guarded by lock
+    private boolean loginAsked;                                      // guarded by lock
+    private boolean connected;                                       // guarded by lock
+    /** Whether this connection's session has logged in. */
+    private boolean in;                                              // guarded by lock
+    /** The exchange of this connection, and the ids of its Hello and Proof. */
+    private ScramClient.Exchange exchange;                           // guarded by lock
+    private long helloId = -1;                                       // guarded by lock
+    private long proofId = -1;                                       // guarded by lock
+    private final CompletableFuture<String> loggedIn = new CompletableFuture<>();
+
+    /**
+     * Logs in with {@code credentials}, or as the owner over an in-VM link if null, and again after every reconnect: a
+     * reconnect is a new session, which logs in before anything is sent on it. Answers the role, once the first login
+     * is done; a refusal fails it, and this link for good, since the credentials will not do better a second time.
+     */
+    public CompletableFuture<String> login(Credentials credentials) {
+        Hello first;
+        synchronized (lock) {
+            if (loginAsked) {
+                throw new IllegalStateException("login is asked once");
+            }
+            loginAsked = true;
+            scram = credentials == null ? null : ScramClient.of(credentials);
+            first = connected ? hello() : null;
+        }
+        if (first != null) {
+            hello.send(first);
+        }
+        return loggedIn;
+    }
+
+    /** This connection's Hello, if the credentials are known. Called with the lock held. */
+    private Hello hello() {
+        if (!loginAsked || helloId >= 0) {
+            return null;
+        }
+        helloId = ++next;
+        if (scram == null) {
+            exchange = null;
+            return new Hello(helloId, ClientEngine.WITHIN_MILLIS, OWNER, "");
+        }
+        exchange = scram.start(entropy);
+        return new Hello(helloId, ClientEngine.WITHIN_MILLIS, scram.mechanism(), exchange.first());
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void challenge(Challenge c) {
+        Proof p;
+        synchronized (lock) {
+            if (c.id() != helloId || exchange == null) {
+                return;
+            }
+            try {
+                proofId = ++next;
+                p = new Proof(proofId, ClientEngine.WITHIN_MILLIS, exchange.respond(c.serverFirst()));
+            } catch (EngineException e) {
+                failLogin(e.getMessage());
+                return;
+            }
+        }
+        proof.send(p);
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void welcome(Welcome w) {
+        synchronized (lock) {
+            boolean ours = exchange == null ? w.id() == helloId : w.id() == proofId;
+            if (!ours) {
+                return;
+            }
+            if (exchange != null) {
+                try {
+                    exchange.verify(w.serverFinal());
+                } catch (EngineException e) {
+                    failLogin(e.getMessage());
+                    return;
+                }
+            }
+            in = true;
+        }
+        loggedIn.complete(w.role());
+    }
+
+    /** A login refused: everything fails, for good. Called with the lock held. */
+    private void failLogin(String why) {
+        lost = why;
+        session++;
+        List<Waiting> all = new ArrayList<>(waiting.values());
+        waiting.clear();
+        EngineException x = new EngineException(why);
+        loggedIn.completeExceptionally(x);
+        all.forEach(w -> w.reply().completeExceptionally(x));
+        new ArrayList<>(feeds.values()).forEach(f -> f.ended(why));
     }
 
     // ---- asking ----
@@ -501,6 +621,12 @@ public final class ClientLink {
 
     @Subscribe(capacity = MAILBOX)
     public void refused(Refused r) {
+        synchronized (lock) {
+            if (r.id() == helloId || r.id() == proofId) {
+                failLogin("authentication failed: " + r.message());
+                return;
+            }
+        }
         Waiting w = taken(r.id());
         if (w != null) {
             if (w.settling() && Specs.NOT_APPLIED.equals(r.kind())) {
@@ -517,6 +643,7 @@ public final class ClientLink {
     @Subscribe(key = END)
     public void link(LinkState state) {
         switch (state.state()) {
+            case LinkState.CONNECTED -> connected();
             case LinkState.DISCONNECTED -> dropped();
             case LinkState.LOST, LinkState.CLOSED, LinkState.REFUSED -> {
                 List<Waiting> all;
@@ -537,7 +664,28 @@ public final class ClientLink {
         }
     }
 
+    /** A connection made: a new session, which logs in before anything is sent on it. */
+    private void connected() {
+        Hello h;
+        synchronized (lock) {
+            connected = true;
+            in = false;
+            helloId = -1;
+            proofId = -1;
+            h = hello();
+        }
+        if (h != null) {
+            hello.send(h);
+        }
+    }
+
     private void dropped() {
+        synchronized (lock) {
+            connected = false;
+            in = false;
+            helloId = -1;
+            proofId = -1;
+        }
         List<Waiting> failed = new ArrayList<>();
         List<Record> resent = new ArrayList<>();
         Map<Long, Waiting> retried = new HashMap<>();

@@ -51,6 +51,25 @@ public final class KnowledgeClient {
      * order: the server an embedded engine runs. If connecting fails, {@code after} is left to the caller.
      */
     public static ClientEngine connect(String address, Map<String, String> settings, AutoCloseable after) {
+        return connect(address, settings, after, null);
+    }
+
+    /**
+     * The engine at {@code address}, logged in with {@code credentials} (M6 plan §6.6): a role's password or a token,
+     * proved, never sent. The password is wiped once used.
+     *
+     * @throws EngineException if no server answers there, or the login is refused
+     */
+    public static ClientEngine connect(String address, dev.vexelray.knowledge.api.security.Credentials credentials) {
+        return connect(address, Map.of(), () -> { }, credentials);
+    }
+
+    /**
+     * {@link #connect(String, Map, AutoCloseable)}, logged in with {@code credentials}, or as the owner if null, which
+     * only an in-VM address ({@code local:}) lets in (A-12).
+     */
+    public static ClientEngine connect(String address, Map<String, String> settings, AutoCloseable after,
+                                       dev.vexelray.knowledge.api.security.Credentials credentials) {
         if (settings.containsKey(ADDRESS)) {
             throw new IllegalArgumentException(ADDRESS + " is the address connect is given");
         }
@@ -67,6 +86,6 @@ public final class KnowledgeClient {
             try (after) {
                 client.close();
             }
-        });
+        }, credentials);
     }
 }

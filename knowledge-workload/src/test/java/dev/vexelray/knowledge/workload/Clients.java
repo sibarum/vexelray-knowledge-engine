@@ -21,6 +21,30 @@ final class Clients {
     private Clients() {
     }
 
+    /** The admin each server is made with (M6, A-11), and the client binary logs in as by its environment. */
+    static final String ADMIN = "workload_admin";
+    static final String PASSWORD = "workload admin password";
+
+    private static Path init;
+
+    /** The file a server makes its first admin from: made once. */
+    static synchronized Path init() throws IOException {
+        if (init == null) {
+            init = java.nio.file.Files.createTempFile("knowledge-init", ".txt");
+            init.toFile().deleteOnExit();
+            java.nio.file.Files.writeString(init, ADMIN + "\n" + PASSWORD + "\n");
+        }
+        return init;
+    }
+
+    /** The client binary, logging in as the admin by {@code KNOWLEDGE_ROLE} and {@code KNOWLEDGE_PASSWORD}. */
+    static ProcessBuilder loggingIn(List<String> command) {
+        ProcessBuilder b = new ProcessBuilder(command).redirectErrorStream(true);
+        b.environment().put(ClientWorkload.ROLE, ADMIN);
+        b.environment().put(ClientWorkload.PASSWORD, PASSWORD);
+        return b;
+    }
+
     /** The server binary, running with its shard as a child process, and what it has printed. */
     record Server(Process process, Kill.Output output, String at) implements AutoCloseable {
 
@@ -29,7 +53,8 @@ final class Clients {
             List<String> command = new ArrayList<>(program);
             // A small memtable, so a run flushes and compacts, as the workload's own settings have it do.
             command.addAll(List.of("--knowledge.dir=" + dir, "--accept.clients.address=" + at,
-                    "--knowledge.store.memtableBytes=32768", "--knowledge.store.blockBytes=2048"));
+                    "--knowledge.store.memtableBytes=32768", "--knowledge.store.blockBytes=2048",
+                    "--knowledge.auth.init.file=" + init(), "--knowledge.auth.iterations=4096"));
             Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
             Server s = new Server(p, new Kill.Output(p), at);
             try {
@@ -70,7 +95,7 @@ final class Clients {
     static String run(List<String> client, String engine, String part, String phase) throws Exception {
         List<String> command = new ArrayList<>(client);
         command.addAll(List.of(engine, part, phase));
-        Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
+        Process p = loggingIn(command).start();
         String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assertTrue(p.waitFor(2, TimeUnit.MINUTES), "the client did not finish");
         assertEquals(0, p.exitValue(), part + " " + phase + " on " + engine + ":\n" + out);
@@ -115,7 +140,7 @@ final class Clients {
             for (int round = 0; round < kills; round++) {
                 List<String> write = new ArrayList<>(client);
                 write.addAll(List.of(s.at(), "kill", "write"));
-                Process p = new ProcessBuilder(write).redirectErrorStream(true).start();
+                Process p = loggingIn(write).start();
                 Kill.Output out = new Kill.Output(p);
                 try {
                     for (int seen = 0; seen < acks; ) {

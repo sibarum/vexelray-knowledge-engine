@@ -112,6 +112,7 @@ public final class Feeds {
     private final Sender<Wake> wakes;
     private final Timer timer;
     private final Duration every;
+    private final Logins logins;
     private Timer.Scheduled tick;
     private final Map<Peer, Map<Long, Feed>> feeds = new HashMap<>();
     private final Map<Peer, Map<Long, Ended>> ended = new HashMap<>();
@@ -121,7 +122,9 @@ public final class Feeds {
     public Feeds(@Local Engine engine, @Local Shard shard, PeerSender<Began> began, PeerSender<Done> done,
                  PeerSender<Refused> refused, PeerSender<Changes> changes, PeerSender<Watermark> watermarks,
                  PeerSender<FeedLost> lost, Sender<Wake> wakes, @Local Timer timer,
-                 @Setting(value = "knowledge.feed.every", def = "100ms") String every) {
+                 @Setting(value = "knowledge.feed.every", def = "100ms") String every,
+                 @Local Logins logins) {
+        this.logins = logins;
         this.engine = engine;
         this.shard = shard;
         this.began = began;
@@ -152,6 +155,35 @@ public final class Feeds {
         ended.clear();
     }
 
+    /**
+     * Requests from peers not logged in yet, by peer, in the order heard: run once {@link Sessions} has logged the
+     * peer in, which each round looks for (G3). A connect end sends what its client sent while the link was down
+     * before the new session's {@code Hello}, so a resubscription can come first.
+     */
+    private final Map<Peer, List<Runnable>> waiting = new HashMap<>();
+
+    private boolean later(Peer from, Runnable request) {
+        if (logins.get(from) != null) {
+            return false;
+        }
+        List<Runnable> mine = waiting.computeIfAbsent(from, p -> new ArrayList<>());
+        if (mine.size() < Sessions.MAILBOX) {
+            mine.add(request);
+        }
+        return true;
+    }
+
+    /** Runs what waited for each peer now logged in. */
+    private void loggedIn() {
+        for (Iterator<Map.Entry<Peer, List<Runnable>>> it = waiting.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<Peer, List<Runnable>> e = it.next();
+            if (logins.get(e.getKey()) != null) {
+                it.remove();
+                e.getValue().forEach(Runnable::run);
+            }
+        }
+    }
+
     /** A client's feeds end with its link. */
     @Subscribe(capacity = Sessions.MAILBOX)
     public void link(LinkState state) {
@@ -164,6 +196,7 @@ public final class Feeds {
                 return true;
             });
             ended.keySet().removeIf(p -> p.name().equals(state.runtime()));
+            waiting.keySet().removeIf(p -> p.name().equals(state.runtime()));
         }
     }
 
@@ -200,13 +233,17 @@ public final class Feeds {
     /** Opens feed {@code feed} of the client, answered with its start (C-8). */
     @Subscribe(capacity = Sessions.MAILBOX)
     public void subscribe(dev.vexelray.knowledge.wire.Subscribe s, Peer from) {
+        if (later(from, () -> subscribe(s, from))) {
+            return;
+        }
         Changefeed f;
         try {
+            Logins.Login login = logins.get(from);
             Map<Long, Feed> mine = feeds.computeIfAbsent(from, p -> new HashMap<>());
             if (mine.containsKey(s.feed())) {
                 throw new EngineException("feed " + s.feed() + " is already open in this session");
             }
-            f = engine.feed(new FeedOptions(Set.copyOf(s.tables()), Specs.timestamp(s.from()), s.snapshot()));
+            f = login.engine().feed(new FeedOptions(Set.copyOf(s.tables()), Specs.timestamp(s.from()), s.snapshot()));
             mine.put(s.feed(), new Feed(f));
         } catch (RuntimeException e) {
             refused.send(from, Specs.refused(s.id(), e));
@@ -218,6 +255,9 @@ public final class Feeds {
 
     @Subscribe(capacity = Sessions.MAILBOX)
     public void unsubscribe(Unsubscribe u, Peer from) {
+        if (later(from, () -> unsubscribe(u, from))) {
+            return;
+        }
         Map<Long, Feed> mine = feeds.get(from);
         Feed f = mine == null ? null : mine.remove(u.feed());
         if (f != null) {
@@ -233,6 +273,9 @@ public final class Feeds {
     /** One round of every client's feeds: what each has now, up to {@link #BURST} records of each. */
     @Subscribe(key = "feeds")
     public void wake(Wake w) {
+        if (!waiting.isEmpty()) {
+            loggedIn();
+        }
         types.clear();
         boolean more = false;
         long now = System.nanoTime();

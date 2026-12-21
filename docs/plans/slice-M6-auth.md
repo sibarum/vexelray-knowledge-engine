@@ -528,6 +528,51 @@ each with `mvn verify` green: this one; the handshake on the wire and the sessio
     whose credentials is checked.
 - **Not yet:** SASLprep (RFC 4013) is still not decided: a password is its UTF-8, unnormalised.
 
+As built in W4, part 2 of 3 (2026-12-20): the handshake on the wire, the sessions' states and the client's login.
+
+- **The records:** `Hello` and `Proof` go up (`BACKWARD`), `Challenge` and `Welcome` come down (`FULL`). A `Hello`
+  names a mechanism and carries SCRAM's first message, and a `Proof` carries its last. A refusal is a `Refused` with
+  the one message `authentication failed`, whatever failed.
+- **A session's states** are *new*, *challenged*, *in* and *ended*, in `Sessions`.
+  - **§6.3 said** that in *new* anything but `Hello` ends the link. **As built**, a request heard before the login waits
+    in its session and runs once the session is *in*, in the order heard; it never runs if the login fails.
+  - The reason is that the connect end keeps what its client sent while the link was down, and sends it when the link
+    is back, ahead of the new session's `Hello`. Refusing it would fail a commit that was only waiting for a reconnect.
+    A session holds at most a mailbox's worth before it is ended.
+  - `Feeds` does the same for a `Subscribe`.
+- **G4, found here:** the runtime has no way for a daemon to close one peer's link. So a failed login *ends* the
+  session, which refuses everything after it, and the link stays open until the client closes it. The client does,
+  since a refused login fails its engine for good. *For the runtime: a per-peer close.*
+- **G3, as built:** not a topic. `Logins` is one `@Local` object shared by `Sessions` and `Feeds`. `Sessions` writes a
+  peer's login before its `Welcome` is sent, so it is there before any `Subscribe` after it. `Feeds` runs what waited
+  for a login when `Sessions` wakes it.
+- **A session's role is checked at each request.** A role dropped, locked or unable to log in, or a token revoked or
+  expired, ends the session at its next request.
+- **The owner (A-12):** a `Hello` naming mechanism `OWNER`, with no credentials, logs in as `$owner`, but only on an
+  accept end listening at a `local:` address. Over TCP or UDS it is refused as any failed login is.
+  `ClientEngine.over(wiring, stop)` logs in so, and is how every in-VM host connects.
+- **Throttling (A-19):** per name, in `Sessions`. After a failed proof, the next answer for the same name waits 100 ms,
+  doubling with each failure to at most 10 s, and a success clears it. The wait is a `Timer`, so no thread sleeps. At
+  most 100,000 names are remembered, the least recent forgotten first.
+- **The first admin:** given `knowledge.auth.init.file`, a file of two lines (a name, a password), and a store with
+  no role that may log in holding `ADMIN`, `Sessions` makes that role with `ADMIN` and the password. It does so at the
+  first `Hello`, not while starting: making it commits, and the shard's daemons commit only once every daemon has
+  started. `--init-admin` and refusing to start with no admin are part 3.
+- **The client:** `ClientLink.login(credentials)` logs in at once if connected, and again on each reconnect, before
+  anything it sends there runs.
+  - `ClientEngine.over(wiring, stop, credentials)` and `KnowledgeClient.connect(address, credentials)` wait for the
+    first login, and throw `EngineException` if it is refused. The password is wiped once used.
+  - The workload binary logs in from `KNOWLEDGE_ROLE` and `KNOWLEDGE_PASSWORD`, or `KNOWLEDGE_TOKEN`, in its
+    environment, so no password is in a command line.
+- **Test servers over TCP or UDS** make their admin from an init file, with `knowledge.auth.iterations=4096` to keep
+  the suites quick, and their clients log in as it.
+- **Tests:**
+  - `LoginTest` (over TCP) checks that a wrong password and an unknown role get the same refusal, that the owner is
+    refused, and that a token logs in. A revoked token's session, and a dropped role's, end at their next request.
+  - `ThrottleTest` checks the waits and their bound.
+  - `LostLinkTest` and `LostStreamTest` now log in again after each of their cuts, and still lose nothing.
+- **Moved to part 3:** the table of each request's privilege and §9 guard 4, with the `Security` requests it names.
+
 ---
 
 ## 11. Risks
