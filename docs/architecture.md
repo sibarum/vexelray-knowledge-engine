@@ -44,6 +44,7 @@ What this buys:
   to drift from the original.
 - **Atomicity across kinds of data is ordinary atomicity.** One commit record covers the row and every index entry.
 - **One permission model.** Row-level security applies to graph traversal and vector search because they return rows.
+  As built in M6, the row filter sits in the transaction's reads, under every query, hop and vector hit alike (§12.2).
 - **One replication and change stream.** Remote indexes, replicas and client changefeeds all consume the same log (§11).
 
 Nothing exists *only* in the graph: every node is an entity, and every edge is either a reference held by an entity
@@ -275,6 +276,12 @@ Every hop of a traversal is a row access and is checked against row-level securi
 the user cannot see is treated as absent, never followed. Traversals that cross shards are possible but cost a
 network round trip per hop. §11.2 covers co-location to avoid that.
 
+**As built in M6** ([slice-M6-auth.md](plans/slice-M6-auth.md), W2 and W3): a follow, hop or fetch reads through the
+same filtered reads as a scan, so a row the role may not see is absent at every step, with no path of its own. A hop
+needs `SELECT` on each reference or edge column it goes by, and a fetched far node on its every column. A subtree
+needs the role to see each table on the path it is found by. A checker compares every hop and follow, under random
+policies and roles, with an oracle, and the graph suites run again as a role under a policy on every table.
+
 ---
 
 ## 5. Vector model
@@ -333,6 +340,12 @@ A vector index covers one embedding key, over every entity that holds a vector u
   different low bits, and near-ties in a top *k* can order differently on different shards or replicas. Integer
   accumulation (`int8` vectors, exact in any order) or a fixed reduction order must be decided before kernels are
   written (§17 Q13).
+
+**As built in M6** (W3, W6): a role's visibility joins the filter a vector search gives the index, so filtered HNSW
+collects only entities the role sees and returns *k* when *k* are visible; the flat paths read through the filtered
+reads. The planner does not cost a policy's selectivity, since the filter at the index already keeps *k*. Recall against
+brute force over the visible rows, with a policy leaving a half, a tenth and a hundredth of 2,000 chunks, was 200 of
+200 at each (the bar is 95%). A space's vector row is seen exactly when its entity's row is.
 
 ### 5.4 Embeddings address entities; keys identify them
 
@@ -944,6 +957,10 @@ merged with has closed at or above it (§11.1.1).
 An authenticator SPI. MVP: built-in users with salted password hashes plus API tokens. Later: LDAP, Active Directory,
 OIDC/SAML single sign-on, and host users and groups (PAM). External identities and groups map onto internal roles.
 
+*As built in M6:* the mechanisms are fixed, not an SPI yet: SCRAM-SHA-256 for passwords and a token mechanism, both
+in `knowledge-auth`, which reads stored verifiers from `$credential` through its `Verifiers` interface (§12.2).
+External authentication is M11.
+
 ### 12.2 Authorisation: internal
 
 - **Roles and grants** on databases, schemas, tables, columns, graphs and indexes.
@@ -967,6 +984,40 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
 - `COMMIT_PRIORITY` and `READ_UNCOMMITTED` are grantable, with nothing to use them on until slice 6 and `READ
   UNCOMMITTED` isolation (A-13). A stored security audit records logins, changes to roles and grants, and each
   session's use of a privilege. Recording every check is not done, since that is one per row under row security (A-14).
+
+**As built in M6** ([slice-M6-auth.md](plans/slice-M6-auth.md) §10, W0 to W6, 2026-12-20 to 2026-12-21):
+
+- **The catalog's security objects** are `$role`, `$member`, `$grant`, `$policy`, `$credential` and `$audit`, each
+  row format 1, written by commits as tables are. `$table` format 7 adds a table's owner and its row-security flag; a
+  format 6 row reads as `$owner`'s without row security. Dropping a table drops its grants and policies.
+- **`Access`** is a role's closure by membership, its privileges, grants, ownership and the policies that apply, built
+  at a snapshot and cached per role and catalog version. A transaction keeps the access it began with (A-15). Code
+  holding a `ShardEngine` is `$owner` and unrestricted; `ShardEngine.as(role)` acts as a role, and a session acts so
+  once it has logged in.
+- **What a role sees** is only what it holds a grant on or owns; anything else answers as absent (A-20). Whole-row
+  reads need `SELECT` on every column (A-5). Any role may create a table and owns it (A-22).
+- **A row policy** is plan-IR text over the row's columns, `$session.role` and `$role.<name>`, compiled once per
+  `Access` and OR'd per action. A row passes only if its predicate is true. The filter is in `Transaction`'s reads,
+  so queries, hops, fetches and vector hits see the same rows. A write past a `CHECK` is refused; an update or delete
+  of a hidden row is refused as absent, or deletes nothing. The engine's own reads (reference checks, cascades) are
+  not filtered, and A-7's known leaks stand.
+- **Authentication** (§12.1): SCRAM-SHA-256 for passwords, at 600,000 PBKDF2 iterations by default, and tokens
+  (`kvt_<id>_<secret>`, a 256-bit secret, kept only as a verifier) proved by HMAC over both nonces. The crypto is the
+  JDK's, named only in `knowledge-auth`, and works under native-image with empty config. A wrong password and an
+  unknown role are refused alike, with a salt derived from a server secret. Failed logins are delayed per name,
+  doubling from 100 ms to 10 s. Nothing runs on a link before its login; a request heard first waits for it.
+- **Privileges:** `TRUSTED_CLOCK` is honoured where a transaction begins; `priority` stays refused until slice 6.
+  `stream.inflight` and `sessions.max` are role attributes, the tightest inherited (§17 Q8). Idempotency keys are
+  widened with the role, so one role cannot learn or block another's (A-17, ruled as built).
+- **The audit** (`$audit`): logins and refusals, every change and refused change, and each session's first use of a
+  privilege (every use with `knowledge.audit.privileges=all`). A change's record is in its own commit; the rest ride
+  the next log force. Pruned after `knowledge.audit.retention` (30 days); read with `AUDIT_READ`. Peer addresses are
+  not recorded until the runtime exposes them. Left open: §17 Q32.
+- **Shown by:** the suites run a second time through the client as a role without `ADMIN`, under a grant and a policy
+  on every table, with the same answers; a leak scan of every byte on the wire, the logs, the audit and exceptions
+  finds no password, salted password, token secret or stored verifier (save one set over the link, §17 Q28); a
+  policy costs at most 1.5 times its absence for a read or a scan; and the native binaries log in by password and by
+  token.
 
 ---
 
@@ -1008,6 +1059,22 @@ OIDC/SAML single sign-on, and host users and groups (PAM). External identities a
   size a commit can hold, still fits.
 - **Not built:** the Postgres wire protocol and JDBC (§17 Q4).
 - **Compatibility:** JDBC driver and/or the Postgres wire protocol, for existing tools. Later; see §17.
+
+**As built in M6** ([slice-M6-auth.md](plans/slice-M6-auth.md), W4 and W6):
+
+- **Every client logs in.** `KnowledgeClient.connect(address, credentials)` and `KnowledgeEmbedded.start(dir,
+  credentials)` log in by password or token, and again on each reconnect. The workload binary reads
+  `KNOWLEDGE_ROLE` and `KNOWLEDGE_PASSWORD`, or `KNOWLEDGE_TOKEN`, from its environment. Only an in-VM link may log in
+  as `$owner` without credentials.
+- **Security travels as two records,** `Secure` (any change) and `Inspect` (any read), with `ReadAudit` for the audit;
+  `Requests.PRIVILEGE` names what each request needs, and a guard holds every request to it. `AccessDenied` keeps its
+  type across the link. A client caches table definitions; after a schema change made elsewhere it calls
+  `forgetSchema()` (§17 Q30).
+- **The server refuses to start** with no login role holding `ADMIN` and a password, when it accepts clients beyond
+  in-VM; `knowledge-server --init-admin <name>` makes one. It refuses plain TCP beyond loopback unless
+  `knowledge.listen.plaintext=true` (§17 Q28).
+- **Native:** the server and client binaries build with empty reachability config and log in by password and by
+  token over UDS and TCP.
 
 ---
 
@@ -1065,7 +1132,7 @@ with its own plan in `docs/plans/`:
 | **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
 | **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md) |
 | **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06, built by 2026-12-17 (§7.2, §8, §11.0, §11.4 and §13, *As built in slice 5*). Its latency bounds (C-16) were set 2026-12-17, at twice the measured numbers. The gateway runtime moves to M9 (its C-2) |
-| **M6** | M6: built-in authentication, roles, grants, row security, the engine privileges, a stored security audit (its A-1). Before slice 6, which needs its `COMMIT_PRIORITY` | [slice-M6-auth.md](plans/slice-M6-auth.md); ruled 2026-12-20 |
+| **M6** | M6: built-in authentication, roles, grants, row security, the engine privileges, a stored security audit (its A-1). Before slice 6, which needs its `COMMIT_PRIORITY` | [slice-M6-auth.md](plans/slice-M6-auth.md); ruled 2026-12-20, built by 2026-12-21 (§1, §4.4, §5.3, §12, §13, *As built in M6*). Its latency bound (A-21) was set 2026-12-21: a policy costs at most 1.5 times its absence |
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | Not planned yet |
 
 | # | Milestone | Done when |
@@ -1190,7 +1257,9 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
    until M6, which turns the limit into one per role. *Built in slice 5:* a stamp or trusted snapshot from a session is
    refused, and the client never sends past the limit. *Decided for M6 (2026-12-20, its A-18):* the limit is an
    attribute of a role, `stream.inflight`, with `sessions.max` beside it. A session takes the tightest of its role's
-   and the roles it inherits, and `knowledge.stream.inflight` is the default.
+   and the roles it inherits, and `knowledge.stream.inflight` is the default. *Built in M6 (2026-12-20, W5):* a session's
+   micro-commits in flight are bounded by its role's `stream.inflight`, and a login past `sessions.max` is refused once
+   its proof has passed.
 9. **Intrabuf on disk.** Use intrabuf for log and segment records (§9), or a hand-written format there and intrabuf
    only on the wire? Depends on how its compatibility modes hold up over many releases of stored data.
    *Provisional: hand-written formats in slice 1.*
@@ -1307,7 +1376,8 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     policy on that row alone would send a row that comes into view, but never the delete for one that leaves it, so a
     consumer's copy would keep rows it may no longer see. Doing it right needs the row before, or the policy's verdict
     before, carried with each change. *Decided for M6 (2026-12-20, its A-16):* a table whose policy applies to the
-    role cannot be subscribed to, and `ADMIN` and the table's owner, who bypass policies, can. *Open:* how the row
+    role cannot be subscribed to, and `ADMIN` and the table's owner, who bypass policies, can. *Built so in M6 (W5):*
+    the refusal is `AccessDenied`, "row security on feeds is not built". *Open:* how the row
     before reaches the feed (in the log record, or read at the commit's predecessor), and its cost.
 28. **Encrypting links (§13).** elektro-Q's TCP transport is plain, and its plans put AEAD on its UDP transport, not
     TLS on TCP. *Decided for M6 (2026-12-20, its G1 and A-8):* no secret crosses a link, since passwords and tokens

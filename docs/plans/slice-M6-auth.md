@@ -1,7 +1,7 @@
 # Slice M6: authentication and authorisation
 
-Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 to
-W6 are done (§10); next is W7. A-22, found in W2, is ruled as built. This is M6 in
+Status: **done 2026-12-21.** Drafted and its decisions ruled as recommended by the author on 2026-12-20 (§4); W0 to
+W7 built by 2026-12-21 (§10), and W6's findings and A-21's bound ruled that day. A-22, found in W2, is ruled as built. This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -782,6 +782,17 @@ As built in W6 (2026-12-21): the suites as a granted role, the leak scan, latenc
 - **Not picked up here:** query `AuditRecord`s gaining the role, and a login to an
   embedded engine with credentials being recorded (both from W5). *Ruled by the author 2026-12-21:*
   not M6 work; architecture.md §17 Q32. SASLprep likewise goes to §17 Q31.
+
+As built in W7 (2026-12-21): the docs say what was built. M6 is done.
+
+- **architecture.md** gains *As built in M6* in §1, §4.4 (hops), §5.3 (filtered HNSW and its recall), §12.1 (the
+  mechanisms, not an SPI yet), §12.2 (the catalog's objects, `Access`, policies, authentication, privileges, the
+  audit and what showed them) and §13 (logins, the security records, the server's refusals, native). §15 marks M6
+  built with its latency bound. §17 Q8 and Q27 say what was built; Q28 carries the ruled exception for a verifier set
+  over a link; Q30 to Q32 are new (the client's schema cache, SASLprep, the audit's gaps).
+- **The roadmap** marks M6 done; slice 6 is next.
+- **The proofs:** `lake build` succeeds (8,721 jobs), and `AxiomCheck.lean` finds 2,094 declarations in 15 modules
+  using only `Quot.sound`, `Classical.choice` and `propext`, with no `sorry`. Nothing drifted, as §6.8 expected.
 
 ---
 
