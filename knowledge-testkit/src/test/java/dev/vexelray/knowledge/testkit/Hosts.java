@@ -42,6 +42,14 @@ public final class Hosts {
          * closes the shard and whatever runs its steps, and fails if a step failed.
          */
         Engine open(FileIO io, ShardSettings settings) throws IOException;
+
+        /**
+         * An engine over {@code owner}'s shard acting as {@code role} (M6), which may log in: in this process, the
+         * shard's engine as that role; across a link, a new client logged in as it. Closed with {@code owner}.
+         */
+        default Engine as(Engine owner, String role) {
+            return inProcess(owner).as(role);
+        }
     }
 
     private static final Host HOST = pick();
@@ -71,6 +79,14 @@ public final class Hosts {
      */
     public static Engine open(FileIO io, ShardSettings settings, Driver driver) throws IOException {
         return HOST == null ? ShardEngine.open(io, settings, driver) : HOST.open(io, settings);
+    }
+
+    /**
+     * An engine over {@code owner}'s shard acting as {@code role}, a role that may log in (M6): through the host, so a
+     * suite checks grants over a link as it does in process. It is closed with {@code owner}.
+     */
+    public static Engine as(Engine owner, String role) {
+        return HOST == null ? inProcess(owner).as(role) : HOST.as(owner, role);
     }
 
     /** The engine as one in this process; the test is skipped where it is not, as across a link. */

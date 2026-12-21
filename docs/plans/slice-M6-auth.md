@@ -1,7 +1,7 @@
 # Slice M6: authentication and authorisation
 
 Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 to
-W3 are done (§10); next is W4. A-22, found in W2, is ruled as built. This is M6 in
+W4 are done (§10); next is W5. A-22, found in W2, is ruled as built. This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -167,7 +167,7 @@ Found while drafting.
 | **G1** | **Encryption of TCP links.** elektro-Q's TCP transport is plain. Its netcode-design plans AEAD for its own UDP transport (phase 5), not TLS for TCP. The runtime's clean-slate.md (Q23, "What it leaves open") leaves TLS to elektro-Q. | **Raise with elektro-Q.** Until it is built, A-8 keeps secrets off the link, but rows cross in clear. So the server listens on UDS and loopback TCP by default, and refuses any other TCP address unless `knowledge.listen.plaintext=true` is set. It says why when it refuses. **Raised 2026-12-20** as elektro-Q's open question 6 (its netcode-design.md §10). |
 | **G2** | **A peer's address.** A-19 throttles per address, and the audit records it. Whether an accepted link exposes its remote address to the runtime's parts is not checked. | Check in W0. If it does not, raise it with the runtime as slice 5's G8 was. Until then, throttle per role only, and record no address. **Checked in W0: it does not.** The runtime's `Peer` is its end, its number and the runtime name it gave. elektro-Q's `TcpTransport` accepts a `Socket` that knows the address, but nothing above it learns it. **Raised 2026-12-20** as elektro-Q's open question 7, which comes first, since the runtime can only add the address to `Peer` once elektro-Q exposes it. Until then, throttle per role only, as above. |
 | **G3** | **The session's role in two daemons.** `Sessions` and `Feeds` are both keyed by `Peer`. The handshake is done in `Sessions`, and `Feeds` must know its result. | Probably nothing for the runtime: `Sessions` publishes a keyed state `Authenticated(peer, role)` on a `@Local` topic, and `Feeds` refuses a subscription from a peer without one. Shown in W4. |
-| **G4** | **Closing one peer's link.** A-8 ends the link of a request sent before the handshake, or a failed proof. *Found in W4.* A daemon answers a peer through `PeerSender`, but nothing in the runtime lets it close one peer's link: only the end closes, with all its peers. | Until the runtime has it, a session that has not logged in, or failed to, refuses every request and runs none (W4, part 2), which keeps A-8's rule that nothing runs before a login. The link stays up until the client goes. To raise with the runtime. |
+| **G4** | **Closing one peer's link.** A-8 ends the link of a request sent before the handshake, or a failed proof. *Found in W4.* A daemon answers a peer through `PeerSender`, but nothing in the runtime lets it close one peer's link: only the end closes, with all its peers. | Until the runtime has it, a request heard before a login waits for it and runs only once it succeeds, and a session whose login failed refuses everything (W4, part 2). So nothing runs before a login, as A-8 says. The link stays up until the client goes. To raise with the runtime. |
 
 ---
 
@@ -572,6 +572,68 @@ As built in W4, part 2 of 3 (2026-12-20): the handshake on the wire, the session
   - `ThrottleTest` checks the waits and their bound.
   - `LostLinkTest` and `LostStreamTest` now log in again after each of their cuts, and still lose nothing.
 - **Moved to part 3:** the table of each request's privilege and §9 guard 4, with the `Security` requests it names.
+
+As built in W4, part 3 of 3 (2026-12-20): security over the wire, the embedded owner, the first admin and the server's
+refusals. W4 is done.
+
+- **The `Security` requests** are two records, as `Alter` is for schema changes:
+  - `Secure` carries any `SecurityChange`, by its kind, answered with `Ended`.
+  - `Inspect` carries a read (a role, the roles, a role's memberships, grants or tokens, or a table's policies, row
+    security or owner), answered with `Inspected`.
+  - §6.3's list (`CreateRole`, `Grant`, `SetPassword` and the rest) is these two kinds' values, not a record each.
+    `ReadAudit` is W5's.
+- **No secret crosses.** `ClientEngine.security()` makes a password's verifier and a token on the client. The server
+  receives only the verifier, and a token's id, life and verifier. The client answers the token's text once.
+- **Each change runs as the session's role**, so the catalog checks it as it does in process: `ADMIN`, or the role
+  itself for its own password and tokens (A-23). Reads are answered as the role sees them (A-20).
+- **`AccessDenied` keeps its type across the link**, as `Refused` kind `denied`. That includes a pipelined write's,
+  reported at the transaction's next wait.
+- **Embedded (A-12):** `KnowledgeEmbedded.start(dir)` is `$owner`, without credentials, over its in-VM link.
+  `start(dir, credentials)` logs in as that role.
+- **`Engine.use(Schema)`, found here:** a role that may read and write entity types' tables, but not change them,
+  could not use the types. Registering checks the tables, and a table the role may not see reads as a name taken
+  (A-22). `use` lets the engine read and write the types with nothing stored changed. Each table is checked as it is
+  used. An application's limited role needs it just as the grant matrix's roles do.
+- **The first admin (A-11):**
+  - `knowledge-server --init-admin=<name>` (or `--init-admin <name>`) reads the password from the console, or from
+    stdin when there is none. It writes the name and password to a file only this user may read, given to the shard
+    as `knowledge.auth.init.file` with `knowledge.auth.init.consume=true`. The shard makes the role with `ADMIN` and
+    the password just after it starts, deletes the file, and serves.
+  - An existing role of that name is made a login role with `ADMIN`.
+  - The admin counts only once it has a password, so a crash between the two commits is mended at the next start.
+- **The server's refusals**, both made in `Sessions`' start hook:
+  - **No admin (A-11):** a server accepting clients beyond an in-VM address does not start with no role that may log
+    in holding `ADMIN` and a password, and says how to make one. In-VM, the owner needs none, so embedded engines
+    and the test hosts start as before.
+  - **Plain TCP (G1):** it does not listen on TCP beyond loopback without `knowledge.listen.plaintext=true`, and says
+    why. A host that does not resolve counts as not loopback.
+  - *Found here, for the runtime:* thrown while the runtime is still being built, either refusal took 25 s, since the
+    runtime waits 5 s on each unstarted daemon's stop hook. From the start hook it takes no time.
+- **The request-privilege table (§6.3)** is `Requests.PRIVILEGE` (`knowledge-shard-runtime`). It names, for each
+  request, what it needs and where that is checked (the transaction, the analyser, or the catalog), and grants
+  nothing. **§9 guard 4 is built:** every `Wire.UP` record is in it, shown red on a planted request.
+- **The grant matrix over the wire (W4's "shown by"):**
+  - W2's `GrantTest` now asks the testkit's host for each role's engine (`Hosts.as`). In process that is
+    `ShardEngine.as`. Behind a client (`ClientHost`) it is a new client, logged in as the role with a password.
+  - The server module runs it on daemons and over an in-VM client; all ten cases pass on both. The unknown-role case
+    stays in process, since a link answers it as a failed login (`LoginTest`).
+  - The matrix found three differences from the engine in process, now fixed:
+    - A row a transaction may read was encoded with the table as the session sees it now, so a revoke since its
+      snapshot hid it. It is now encoded with the stored table (A-15).
+    - A promote's check that the ID is the base's was the client's, which a role with no grant on the base cannot
+      make. The server makes it now.
+    - `AccessDenied` lost its type.
+  - *Known, not closed:* a client describes a table as its session sees it now, not as of a transaction's snapshot.
+    So a transaction begun before a revoke can still read a table it has used, but not one it touches first after the
+    revoke. To be ruled with W5's privileges.
+- **Tests:**
+  - `LoginTest` (over TCP) changes roles, passwords and tokens through `security()` and logs in with each. A role sets
+    its own password and is refused another's.
+  - `KnowledgeEmbeddedTest` covers the owner and a granted role.
+  - `ServerClientsTest` covers the start refusals. `InitAdminTest` covers the flag, and `ListenTest` the loopback rule.
+- **§1 item 5, "any request before the handshake ends the link"**, holds as part 2 built it: nothing runs before a
+  login. A request heard first waits for the login and runs only once it succeeds, and the link ends when the client
+  closes it (G4).
 
 ---
 

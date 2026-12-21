@@ -72,6 +72,47 @@ public final class ClientHost implements Hosts.Host {
                   Runtimes.Running serverRuntime) {
     }
 
+    /** Each open engine's address, and the clients made for its roles, closed before it. */
+    private static final java.util.Map<Engine, Others> OTHERS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private record Others(String address, List<ClientEngine> engines) {
+    }
+
+    /**
+     * A new client at {@code owner}'s server, logged in as {@code role} (M6): the role is given a password first, its
+     * verifier made here at the least count a client takes, so the suites stay quick.
+     */
+    @Override
+    public Engine as(Engine owner, String role) {
+        Others o = OTHERS.get(owner);
+        if (o == null) {
+            throw new IllegalStateException("not an engine this host opened");
+        }
+        String password = "pw-" + role;
+        var v = dev.vexelray.knowledge.auth.Passwords.verifier(password.toCharArray(), ENTROPY,
+                dev.vexelray.knowledge.auth.Passwords.MIN_ITERATIONS);
+        if (!owner.security().change(new dev.vexelray.knowledge.api.security.SecurityChange.SetPassword(role, v))
+                .committed()) {
+            throw new dev.vexelray.knowledge.api.EngineException("could not set " + role + "'s password");
+        }
+        ClientRuntimeWiring wiring = new ClientRuntimeWiring();
+        Runtimes.Running c = Runtimes.of(wiring).launch("--connect.server.address=" + o.address());
+        if (!c.started()) {
+            throw new IllegalStateException("the client runtime did not start");
+        }
+        ClientEngine e = ClientEngine.over(wiring, () -> {
+            int status = c.stop();
+            if (status != 0) {
+                throw new AssertionError("a role's client runtime closed with status " + status);
+            }
+        }, Credentials.password(role, password.toCharArray()));
+        o.engines().add(e);
+        return e;
+    }
+
+    private static final dev.vexelray.knowledge.time.SecretEntropy ENTROPY =
+            dev.vexelray.knowledge.time.SecretEntropy.seeded(17);
+
     @Override
     public Engine open(FileIO io, ShardSettings settings) throws IOException {
         String at = address(OVER);
@@ -133,7 +174,13 @@ public final class ClientHost implements Hosts.Host {
         }
         List<StepDaemon> daemons = List.of(server.sequencerDaemon(), server.flusherDaemon(),
                 server.compactorDaemon(), server.builderDaemon(), server.vectorsDaemon());
+        List<ClientEngine> others = new java.util.concurrent.CopyOnWriteArrayList<>();
+        ClientEngine[] self = new ClientEngine[1];
         ClientEngine engine = ClientEngine.over(client, () -> {
+            OTHERS.remove(self[0]);
+            for (ClientEngine other : others) {
+                other.close();
+            }
             int clientStatus = c.stop();
             int serverStatus = s.stop();
             for (StepDaemon d : daemons) {
@@ -148,6 +195,8 @@ public final class ClientHost implements Hosts.Host {
                 throw new AssertionError("the suite's shard runtime closed with status " + serverStatus);
             }
         }, credentials(connect));
+        self[0] = engine;
+        OTHERS.put(engine, new Others(connect, others));
         return new Linked(engine, server, client, s);
     }
 }

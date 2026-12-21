@@ -22,6 +22,6 @@ public final class Server {
     }
 
     public static void main(String[] args) {
-        Headless.run(new ServerWiring(), args);
+        Headless.run(new ServerWiring(), InitAdmin.apply(args, System.console(), System.in));
     }
 }

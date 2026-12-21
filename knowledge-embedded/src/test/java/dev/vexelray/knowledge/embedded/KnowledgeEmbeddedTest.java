@@ -1,5 +1,13 @@
 package dev.vexelray.knowledge.embedded;
 
+import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.security.AccessDenied;
+import dev.vexelray.knowledge.api.security.Action;
+import dev.vexelray.knowledge.api.security.Credentials;
+import dev.vexelray.knowledge.api.security.Grant;
+import dev.vexelray.knowledge.api.security.Role;
+import dev.vexelray.knowledge.api.security.Security;
+import dev.vexelray.knowledge.api.security.SecurityChange;
 import dev.vexelray.knowledge.acceptance.Workload;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
@@ -66,6 +74,29 @@ final class KnowledgeEmbeddedTest {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             return t.get("item", id);
         }
+    }
+
+    /**
+     * M6, A-12: an embedded engine is the owner, without credentials; started with a role's, it is that role, so an
+     * application can try its own grants. A wrong password is refused.
+     */
+    @Test
+    void anEmbeddedEngineIsTheOwnerOrTheRoleItLogsInAs() {
+        Id id;
+        try (Engine owner = KnowledgeEmbedded.start(dir)) {
+            assertTrue(owner.ddl(Ddl.createTable(ITEM)).committed());
+            id = insert(owner, "one");
+            Security s = owner.security();
+            assertTrue(s.change(new SecurityChange.CreateRole(Role.user("reader"))).committed());
+            assertTrue(s.change(new SecurityChange.AddGrant(Grant.on("reader", Action.SELECT, "item"))).committed());
+            assertTrue(s.setPassword("reader", "pw".toCharArray()).committed());
+        }
+        try (Engine reader = KnowledgeEmbedded.start(dir, Credentials.password("reader", "pw".toCharArray()))) {
+            assertEquals(Optional.of(Row.of("one")), read(reader, id));
+            assertThrows(AccessDenied.class, () -> insert(reader, "two"));
+        }
+        assertThrows(EngineException.class,
+                () -> KnowledgeEmbedded.start(dir, Credentials.password("reader", "wrong".toCharArray())).close());
     }
 
     /** Closing closes every runtime: none of their threads is left, so the JVM could end. */

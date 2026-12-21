@@ -727,6 +727,11 @@ public final class Shard implements AutoCloseable {
         return register(schema, Role.OWNER);
     }
 
+    /** Lets transactions read and write {@code schema}'s types, registered already, changing nothing stored (M6). */
+    public void use(Schema schema) {
+        registry.add(List.copyOf(schema.types()), List.copyOf(schema.extensions()));
+    }
+
     /** {@link #register(Schema)} as {@code role}, which {@link Ownership} says what it may change. */
     public Outcome register(Schema schema, String role) {
         List<EntityType<?>> types = List.copyOf(schema.types());

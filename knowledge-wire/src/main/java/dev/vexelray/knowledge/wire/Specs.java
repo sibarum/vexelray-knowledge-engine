@@ -431,15 +431,23 @@ public final class Specs {
     /** A refusal's kind for any other failure; an {@link EngineException} at the client. */
     public static final String REFUSED = "refused";
 
+    /** {@link Refused}'s kind for a request refused for want of a privilege (M6): {@code AccessDenied}. */
+    public static final String DENIED = "denied";
+
     /** The refusal of request {@code id}, which failed with {@code e}: its kind and its text. */
     public static Refused refused(long id, Throwable e) {
         String message = e.getMessage() == null ? e.toString() : e.getMessage();
-        return new Refused(id, e instanceof QueryTooLarge ? TOO_LARGE : REFUSED, message);
+        return new Refused(id, e instanceof QueryTooLarge ? TOO_LARGE
+                : e instanceof dev.vexelray.knowledge.api.security.AccessDenied ? DENIED : REFUSED, message);
     }
 
     /** What a refusal is at the client: the exception the engine in process would have thrown. */
     public static EngineException exception(Refused r) {
-        return TOO_LARGE.equals(r.kind()) ? new QueryTooLarge(r.message()) : new EngineException(r.message());
+        return switch (r.kind()) {
+            case TOO_LARGE -> new QueryTooLarge(r.message());
+            case DENIED -> new dev.vexelray.knowledge.api.security.AccessDenied(r.message());
+            default -> new EngineException(r.message());
+        };
     }
 
     /** The query's IR, in its own codec. */

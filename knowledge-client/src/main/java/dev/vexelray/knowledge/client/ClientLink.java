@@ -8,6 +8,9 @@ import dev.vexelray.knowledge.auth.ScramClient;
 import dev.vexelray.knowledge.time.SecretEntropy;
 import dev.vexelray.knowledge.wire.Challenge;
 import dev.vexelray.knowledge.wire.Hello;
+import dev.vexelray.knowledge.wire.Inspect;
+import dev.vexelray.knowledge.wire.Inspected;
+import dev.vexelray.knowledge.wire.Secure;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
 import dev.vexelray.knowledge.wire.Abandon;
@@ -130,6 +133,8 @@ public final class ClientLink {
     private final Sender<Alter> alter;
     private final Sender<Register> register;
     private final Sender<Describe> describe;
+    private final Sender<Secure> secure;
+    private final Sender<Inspect> inspect;
     private final Sender<Ids> ids;
     private final Sender<Settle> settle;
     private final Sender<Stream> stream;
@@ -186,7 +191,9 @@ public final class ClientLink {
                       Sender<Register> register, Sender<Describe> describe, Sender<Ids> ids,
                       Sender<Settle> settle, Sender<Stream> stream,
                       Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe, Sender<Unsubscribe> unsubscribe,
-                      Sender<Hello> hello, Sender<Proof> proof) {
+                      Sender<Hello> hello, Sender<Proof> proof, Sender<Secure> secure, Sender<Inspect> inspect) {
+        this.secure = secure;
+        this.inspect = inspect;
         this.hello = hello;
         this.proof = proof;
         this.begin = begin;
@@ -414,9 +421,26 @@ public final class ClientLink {
             case Alter a -> "link lost: whether the schema change was applied is unknown";
             case Register r -> "link lost: whether the registration was applied is unknown";
             case Describe d -> "link lost before the server answered";
+            case Secure s -> "link lost: whether the security change was applied is unknown";
+            case Inspect i -> "link lost before the server answered";
             case Ids i -> "link lost before the server answered";
             default -> LINK_LOST;
         };
+    }
+
+    /**
+     * {@code x}, a refusal, made again on the caller's thread, so its stack is the caller's: of the same type where
+     * the type means something to the caller ({@code QueryTooLarge}, {@code AccessDenied}).
+     */
+    static EngineException again(EngineException x) {
+        EngineException made = switch (x) {
+            case QueryTooLarge q -> new QueryTooLarge(q.getMessage());
+            case dev.vexelray.knowledge.api.security.AccessDenied d ->
+                    new dev.vexelray.knowledge.api.security.AccessDenied(d.getMessage());
+            default -> new EngineException(x.getMessage());
+        };
+        made.initCause(x);
+        return made;
     }
 
     /** What a request of a session the link has lost fails with. */
@@ -452,6 +476,8 @@ public final class ClientLink {
             case Register r -> register.send(r);
             case Describe r -> describe.send(r);
             case Ids r -> ids.send(r);
+            case Secure r -> secure.send(r);
+            case Inspect r -> inspect.send(r);
             default -> throw new IllegalArgumentException("not a request this client sends: " + request);
         }
     }
@@ -480,11 +506,8 @@ public final class ClientLink {
             throw new EngineException("interrupted waiting for the server", e);
         } catch (ExecutionException e) {
             // Thrown again on the caller's thread, as the engine in process would throw it there.
-            if (e.getCause() instanceof QueryTooLarge x) {
-                throw new QueryTooLarge(x.getMessage());
-            }
             if (e.getCause() instanceof EngineException x) {
-                throw new EngineException(x.getMessage(), x);
+                throw again(x);
             }
             throw new EngineException("the server's answer failed: " + e.getCause(), e.getCause());
         } catch (TimeoutException e) {
@@ -567,6 +590,11 @@ public final class ClientLink {
 
     @Subscribe(capacity = MAILBOX)
     public void described(Described r) {
+        complete(r.id(), r);
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void inspected(Inspected r) {
         complete(r.id(), r);
     }
 

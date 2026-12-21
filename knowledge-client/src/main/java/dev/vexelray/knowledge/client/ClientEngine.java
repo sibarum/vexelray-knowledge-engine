@@ -217,6 +217,11 @@ public final class ClientEngine implements Engine {
     }
 
     @Override
+    public void use(Schema schema) {
+        entities.add(schema.types(), schema.extensions());
+    }
+
+    @Override
     public Outcome register(Definitions definitions) {
         try {
             return saw(Specs.outcome(link.ask(Ended.class, within, id -> Specs.register(id, within, definitions))
@@ -233,7 +238,7 @@ public final class ClientEngine implements Engine {
     /** Not over a link yet: the handshake and the security requests are M6's W4. */
     @Override
     public dev.vexelray.knowledge.api.security.Security security() {
-        throw new EngineException("roles, grants and policies are not reachable over a link yet (M6, W4)");
+        return new ClientSecurity(link, within, this::changed);
     }
 
     @Override

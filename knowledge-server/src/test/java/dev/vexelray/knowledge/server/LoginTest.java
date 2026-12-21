@@ -5,6 +5,7 @@ import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.security.Credentials;
 import dev.vexelray.knowledge.api.security.Role;
+import dev.vexelray.knowledge.api.security.Security;
 import dev.vexelray.knowledge.api.security.SecurityChange;
 import dev.vexelray.knowledge.auth.Passwords;
 import dev.vexelray.knowledge.auth.Tokens;
@@ -23,6 +24,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -112,6 +114,32 @@ final class LoginTest {
             assertThrows(EngineException.class, () -> reads(e), "a revoked token's session ends");
         }
         assertTrue(refusal(Credentials.token(t.text())).contains("authentication failed"));
+    }
+
+    @Test
+    void rolesPasswordsAndTokensAreChangedOverTheWireAndNoSecretCrosses() {
+        Security admin = this.admin.engine().security();
+        assertTrue(admin.change(new SecurityChange.CreateRole(Role.user("carol"))).committed());
+        assertTrue(admin.setPassword("carol", "first".toCharArray()).committed());
+        assertEquals(Optional.of(Role.user("carol")), admin.role("carol"));
+        assertTrue(admin.roles().stream().anyMatch(r -> r.name().equals("carol")));
+        String token = admin.createToken("carol", 3_600_000_000L);
+        assertEquals(1, admin.tokens("carol").size());
+        try (ClientEngine carol = connect(Credentials.password("carol", "first".toCharArray()))) {
+            Security own = carol.security();
+            assertTrue(own.setPassword("carol", "second".toCharArray()).committed(), "a role sets its own (A-23)");
+            assertEquals(1, own.tokens("carol").size());
+            assertThrows(EngineException.class, () -> own.setPassword(ClientHost.ADMIN, "mine".toCharArray()),
+                    "but not another's");
+            assertThrows(EngineException.class, () -> own.tokens(ClientHost.ADMIN));
+            assertThrows(EngineException.class, () -> own.change(new SecurityChange.CreateRole(Role.user("dave"))));
+        }
+        assertTrue(refusal(Credentials.password("carol", "first".toCharArray())).contains("authentication failed"));
+        try (ClientEngine carol = connect(Credentials.password("carol", "second".toCharArray()));
+             ClientEngine byToken = connect(Credentials.token(token))) {
+            reads(carol);
+            reads(byToken);
+        }
     }
 
     @Test

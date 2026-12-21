@@ -2,6 +2,7 @@ package dev.vexelray.knowledge.embedded;
 
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.security.Credentials;
 import dev.vexelray.knowledge.client.KnowledgeClient;
 import dev.vexelray.knowledge.server.ServerWiring;
 import dev.vexelray.runtime.host.Background;
@@ -44,10 +45,24 @@ public final class KnowledgeEmbedded {
     private KnowledgeEmbedded() {
     }
 
-    /** The engine whose shard is in {@code dir}, created if it is not there, with the default settings. */
+    /**
+     * The engine whose shard is in {@code dir}, created if it is not there, with the default settings. Its session is
+     * the store's owner, {@code $owner}, unrestricted and without credentials (M6, A-12).
+     */
     public static Engine start(Path dir) {
         return start(Map.of(DIR, dir.toString()));
     }
+
+    /**
+     * The engine whose shard is in {@code dir}, its session logged in with {@code credentials}: a lesser role, so an
+     * application can try its own grants and policies (A-12). The password is wiped once used.
+     *
+     * @throws EngineException if the server does not start, or the login is refused
+     */
+    public static Engine start(Path dir, Credentials credentials) {
+        return start(Map.of(DIR, dir.toString()), credentials);
+    }
+
 
     /**
      * The engine with the server's {@code settings}, as its command line would give them: {@code knowledge.dir} and
@@ -56,6 +71,11 @@ public final class KnowledgeEmbedded {
      * @throws EngineException if the server or its shard does not start
      */
     public static Engine start(Map<String, String> settings) {
+        return start(settings, null);
+    }
+
+    /** {@link #start(Map)}, logged in with {@code credentials}, or as the owner if null. */
+    public static Engine start(Map<String, String> settings, Credentials credentials) {
         for (String own : List.of(PLACEMENT, ADDRESS)) {
             if (settings.containsKey(own)) {
                 throw new IllegalArgumentException(own + " is not an embedded engine's to set");
@@ -71,7 +91,7 @@ public final class KnowledgeEmbedded {
             throw new EngineException("the embedded server did not start: " + e.getMessage(), e);
         }
         try {
-            return KnowledgeClient.connect(at, Map.of(), server);
+            return KnowledgeClient.connect(at, Map.of(), server, credentials);
         } catch (RuntimeException e) {
             try {
                 server.close();

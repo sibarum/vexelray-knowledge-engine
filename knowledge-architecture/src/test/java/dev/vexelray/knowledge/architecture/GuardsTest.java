@@ -251,6 +251,31 @@ final class GuardsTest {
      * (C-15). The annotation is kept in the class file, its mode an enum constant by name; a record that leaves it
      * out is STRICT, which refuses the build next to it.
      */
+    /**
+     * M6's guard 4 (plan §9): every request a client sends ({@code up}) is named in the request-privilege table,
+     * which says what it needs. What it leaves out.
+     */
+    static List<String> unnamed(List<Class<? extends Record>> up, java.util.Map<Class<? extends Record>, String> table) {
+        return up.stream().filter(c -> !table.containsKey(c)).map(c -> c.getSimpleName() + " is not in the"
+                + " request-privilege table").toList();
+    }
+
+    @Test
+    void m6Guard4EveryRequestIsInThePrivilegeTable() {
+        assertEquals(List.of(), unnamed(dev.vexelray.knowledge.wire.Wire.UP,
+                dev.vexelray.knowledge.runtime.Requests.PRIVILEGE));
+    }
+
+    /** A request no table names. */
+    record PlantedRequest(long id) {
+    }
+
+    @Test
+    void m6Guard4SeesARequestTheTableDoesNotName() {
+        assertEquals(1, unnamed(List.of(dev.vexelray.knowledge.wire.Get.class, PlantedRequest.class),
+                dev.vexelray.knowledge.runtime.Requests.PRIVILEGE).size());
+    }
+
     static List<String> compat(ConstantPool pool) {
         List<String> found = new ArrayList<>();
         if (pool.utf8().contains(INTRABUF) && !(pool.utf8().contains("compat")

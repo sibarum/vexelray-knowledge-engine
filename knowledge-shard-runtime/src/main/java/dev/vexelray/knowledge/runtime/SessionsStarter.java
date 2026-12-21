@@ -52,8 +52,11 @@ public final class SessionsStarter {
     /** How many iterations a verifier made here takes. */
     @Provides
     public Auth auth(@Setting(value = "knowledge.auth.iterations", def = "600000") int iterations,
-                     @Setting(value = "knowledge.auth.init.file", def = "") String init) {
-        return new Auth(iterations, init);
+                     @Setting(value = "knowledge.auth.init.file", def = "") String init,
+                     @Setting(value = "knowledge.auth.init.consume", def = "false") boolean consume,
+                     @Setting(value = "accept.clients.address", def = "") String accept,
+                     @Setting(value = "knowledge.listen.plaintext", def = "false") boolean plaintext) {
+        return new Auth(iterations, init, consume, accept, plaintext);
     }
 
     /** Who each session logged in as, for {@link Sessions} to write and {@link Feeds} to read (G3). */
@@ -62,18 +65,59 @@ public final class SessionsStarter {
         return new Logins();
     }
 
-    /**
-     * The verifiers a login is checked against, over the shard's {@code $credential}.
-     */
+    /** The verifiers a login is checked against, over the shard's {@code $credential}. */
     @Provides
     public ShardVerifiers verifiers(Shard shard, SecretEntropy entropy) {
         return new ShardVerifiers(shard, entropy);
     }
 
-    /** Whether a role that may log in, unlocked, holds {@code ADMIN} itself. */
+    /**
+     * Refuses to start, saying why, a server that would accept clients that must log in with no role able to (A-11),
+     * or listen in clear beyond this machine without {@code knowledge.listen.plaintext=true} (G1). Called from
+     * {@link Sessions}' start hook, once the shard's daemons run, so a refusal stops them in order.
+     */
+    static void mayListen(Shard shard, Auth auth) {
+        String accept = auth.accept();
+        boolean plaintext = auth.plaintext();
+        if (!plaintext && !loopbackOrLocal(accept)) {
+            throw new IllegalStateException("this server would accept clients at " + accept + ", in clear: TCP links"
+                    + " are not encrypted yet, so rows would cross the network readable, though no password or token"
+                    + " does. Listen on UDS or loopback TCP, or set knowledge.listen.plaintext=true to accept that"
+                    + " (M6, G1)");
+        }
+        if (!accept.isEmpty() && !accept.startsWith("local:") && auth.initFile().isEmpty() && !hasAdmin(shard)) {
+            throw new IllegalStateException("no role that may log in holds ADMIN, and this server accepts clients at "
+                    + accept + ", where every client must log in: make one with --init-admin=<name>, which reads its"
+                    + " password from stdin, or with knowledge.auth.init.file (M6, A-11)");
+        }
+    }
+
+    /**
+     * Whether {@code address} keeps its links on this machine: in-VM, UDS, or TCP on a loopback host. A host that is
+     * not an address literal is resolved, and one that does not resolve is not loopback.
+     */
+    static boolean loopbackOrLocal(String address) {
+        if (!address.startsWith("tcp:")) {
+            return true;
+        }
+        String hostPort = address.substring("tcp:".length());
+        int colon = hostPort.lastIndexOf(':');
+        String host = colon < 0 ? hostPort : hostPort.substring(0, colon);
+        if (host.startsWith("[") && host.endsWith("]")) {
+            host = host.substring(1, host.length() - 1);
+        }
+        try {
+            return java.net.InetAddress.getByName(host).isLoopbackAddress();
+        } catch (java.net.UnknownHostException e) {
+            return false;
+        }
+    }
+
+    /** Whether a role that may log in, unlocked and with a password, holds {@code ADMIN} itself. */
     static boolean hasAdmin(Shard shard) {
         return shard.security().roles().values().stream()
-                .anyMatch(r -> r.login() && !r.locked() && r.privileges().contains(Privilege.ADMIN));
+                .anyMatch(r -> r.login() && !r.locked() && r.privileges().contains(Privilege.ADMIN)
+                        && shard.password(r.name()).isPresent());
     }
 
     /**
@@ -81,8 +125,9 @@ public final class SessionsStarter {
      * has no role that may log in with {@code ADMIN} (A-11). The file is read only then, and nothing of it is logged.
      * Called once the shard's daemons run, since it commits.
      */
-    static void initAdmin(Shard shard, Path file, SecretEntropy entropy, int iterations) {
+    static void initAdmin(Shard shard, Path file, SecretEntropy entropy, int iterations, boolean consume) {
         if (hasAdmin(shard)) {
+            consume(file, consume);
             return;
         }
         byte[] bytes;
@@ -101,14 +146,34 @@ public final class SessionsStarter {
             }
             String name = new String(text, 0, end).strip();
             char[] password = Arrays.copyOfRange(text, end + 1, pwEnd);
-            if (!shard.secure(new SecurityChange.CreateRole(Role.user(name).with(Privilege.ADMIN)), Role.OWNER)
-                    .committed()) {
+            dev.vexelray.knowledge.api.security.ScramVerifier v;
+            try {
+                v = Passwords.verifier(password, entropy, iterations);
+            } finally {
+                Arrays.fill(password, '\0');
+            }
+            Role existing = shard.security().roles().get(name);
+            Role admin = Role.user(name).with(Privilege.ADMIN);
+            SecurityChange make = existing == null ? new SecurityChange.CreateRole(admin)
+                    : new SecurityChange.AlterRole(new Role(name, true, false, existing.with(Privilege.ADMIN).privileges(),
+                    existing.streamInflight(), existing.sessionsMax()));
+            if (!shard.secure(make, Role.OWNER).committed()
+                    || !shard.secure(new SecurityChange.SetPassword(name, v), Role.OWNER).committed()) {
                 throw new EngineException("the first admin was not made: a concurrent change");
             }
-            shard.secure(new SecurityChange.SetPassword(name, Passwords.verifier(password, entropy, iterations)),
-                    Role.OWNER);
         } finally {
             Arrays.fill(text, '\0');
+        }
+        consume(file, consume);
+    }
+
+    private static void consume(Path file, boolean consume) {
+        if (consume) {
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException e) {
+                throw new UncheckedIOException("could not delete knowledge.auth.init.file once read", e);
+            }
         }
     }
 

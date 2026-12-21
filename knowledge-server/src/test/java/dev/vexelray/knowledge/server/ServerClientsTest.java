@@ -21,6 +21,7 @@ import java.time.Duration;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -65,6 +66,26 @@ final class ServerClientsTest {
                 }
             }
             assertEquals(0, server.stop(), "an orderly close, the shard first");
+        }
+    }
+
+    /** M6, A-11: a server clients must log in to does not start with no role able to; G1: nor in clear beyond loopback. */
+    @Test
+    void aServerWithNoAdminOrListeningInClearBeyondLoopbackDoesNotStart() {
+        try (Runtimes.Running server = Runtimes.of(new ServerWiring()).launch("--knowledge.dir=" + dir.resolve("a"),
+                "--spawn.shard.in=same", "--accept.clients.address=tcp:127.0.0.1:0")) {
+            assertFalse(server.started(), "no admin");
+        }
+        java.util.List<String> args = new java.util.ArrayList<>(java.util.List.of("--knowledge.dir=" + dir.resolve("b"),
+                "--spawn.shard.in=same", "--accept.clients.address=tcp:0.0.0.0:0"));
+        args.addAll(ClientHost.initAdmin());
+        try (Runtimes.Running server = Runtimes.of(new ServerWiring()).launch(args.toArray(String[]::new))) {
+            assertFalse(server.started(), "in clear on every interface");
+        }
+        try (Runtimes.Running server = Runtimes.of(new ServerWiring()).launch("--knowledge.dir=" + dir.resolve("c"),
+                "--spawn.shard.in=same", "--accept.clients.address=" + ClientHost.address("local"))) {
+            assertTrue(server.started(), "in-VM, the owner needs no admin");
+            assertEquals(0, server.stop());
         }
     }
 

@@ -157,6 +157,11 @@ final class Samples {
                 new Settle(1, 500, KEY),
                 new Hello(1, 500, "SCRAM-SHA-256", "n,,n=ada,r=rOprNGfwEbeRWgbNEkqO"),
                 new Proof(1, 500, "c=biws,r=rOprNGfwEbeRWgbNEkqOxyz,p=AAAA"),
+                new Secure(1, 500, "createRole", null, null, new RoleSpec("ada", true, false, List.of("ADMIN"), 10, 2),
+                        new GrantSpec("ada", "item", "name", "SELECT"),
+                        new PolicySpec("item", "own", "SELECT", "owner = session_role()", null, List.of("ada")), true,
+                        3_600_000_000L, new VerifierSpec(new byte[]{1, 2}, 4096, new byte[32], new byte[32])),
+                new Inspect(1, 500, "grants", "ada"),
                 new Challenge(1, "r=rOprNGfwEbeRWgbNEkqOxyz,s=AAAA,i=4096"),
                 new Welcome(1, "ada", "v=AAAA"),
                 new Done(1),
@@ -175,7 +180,10 @@ final class Samples {
                 new Changes(5, 4, s, List.of(new ChangeSpec("member", id(), rowBytes()),
                         new ChangeSpec("member", Specs.id(ID2), null))),
                 new Watermark(6, 4, s),
-                new FeedLost(7, 4, s));
+                new FeedLost(7, 4, s),
+                new Inspected(1, List.of(new RoleSpec("ada", true, false, List.of(), 0, 0)), List.of("staff"),
+                        List.of(new GrantSpec("ada", "item", null, "SELECT")), List.of(), true,
+                        List.of(new TokenSpec("00112233445566ff", "ada", 1, 2))));
     }
 
     /** Whether two values are the same, field by field, arrays by content: records compare arrays by identity. */

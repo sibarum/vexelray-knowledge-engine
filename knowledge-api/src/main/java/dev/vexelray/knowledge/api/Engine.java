@@ -41,6 +41,14 @@ public interface Engine extends AutoCloseable {
     Outcome register(Schema schema);
 
     /**
+     * Uses entity types registered already, by another session or role, without registering them: nothing in the
+     * store changes, so no ownership is needed (M6, A-22). For a role that may read and write the types' tables but
+     * not change them, as an application's limited role is. Each table is checked as it is used: one that is absent,
+     * or that the role may not see, is refused then, and a row that does not fit its table is refused as it is written.
+     */
+    void use(Schema schema);
+
+    /**
      * Registers definitions as data (slice 5 plan C-13): the same schema transaction as {@link #register(Schema)},
      * with the same checks and outcomes, but with no codecs, so it creates and changes tables, graphs and spaces and
      * lets no entity type be read or written through this engine. What a server runs for a client, which keeps the

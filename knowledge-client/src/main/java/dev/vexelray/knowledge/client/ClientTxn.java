@@ -135,7 +135,10 @@ final class ClientTxn implements Txn {
                 ClientLink.await(Record.class, within, p.reply());
             } catch (EngineException e) {
                 if (first == null) {
-                    first = new EngineException(p.what() + " failed: " + e.getMessage(), e);
+                    String why = p.what() + " failed: " + e.getMessage();
+                    first = e instanceof dev.vexelray.knowledge.api.security.AccessDenied
+                            ? new dev.vexelray.knowledge.api.security.AccessDenied(why) : new EngineException(why);
+                    first.initCause(e);
                 }
             }
         }
@@ -326,11 +329,7 @@ final class ClientTxn implements Txn {
         open();
         ExtensionType<?, ?> type = engine.entities.extensionTypeOf(extension);
         TableDef x = engine.tableNamed(type.table().name());
-        TableDef b = engine.tableOf(base.id().classifier());
-        if (!b.name().equals(x.extensionOf())) {
-            throw new EngineException(base.id() + " is not a " + x.extensionOf() + ", which " + x.name()
-                    + " extends");
-        }
+        // Whether the ID is the base's is the server's to check: a role may promote with no grant on the base (M6).
         Row row;
         try {
             row = engine.entities.mapping(x, type).toStored(rowOf(type, extension));

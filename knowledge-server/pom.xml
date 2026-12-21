@@ -86,6 +86,7 @@
                                 <include>dev/vexelray/knowledge/testkit/FeedTest</include>
                                 <include>dev/vexelray/knowledge/testkit/GraphFuzzTest</include>
                                 <include>dev/vexelray/knowledge/testkit/GraphTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GrantTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HistoryTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HopTest</include>
@@ -130,6 +131,7 @@
                                 <include>dev/vexelray/knowledge/testkit/FeedTest</include>
                                 <include>dev/vexelray/knowledge/testkit/GraphFuzzTest</include>
                                 <include>dev/vexelray/knowledge/testkit/GraphTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GrantTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HistoryTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HopTest</include>

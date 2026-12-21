@@ -77,7 +77,7 @@ final class GrantTest {
     final FaultyFileIO io = new FaultyFileIO();
     LocalDriver driver;
     Engine engine;
-    ShardEngine owner;
+    Engine owner;
     Security security;
     int roles;
 
@@ -95,7 +95,7 @@ final class GrantTest {
     void open() throws IOException {
         driver = new LocalDriver();
         engine = Hosts.open(io, EngineTest.SETTINGS, driver);
-        owner = Hosts.inProcess(engine);
+        owner = engine;
         security = owner.security();
         assertTrue(owner.register(TreeSchema.INSTANCE).committed());
         assertTrue(owner.ddl(Ddl.createTable(MEMO)).committed());
@@ -226,6 +226,16 @@ final class GrantTest {
         c.close();
     }
 
+    /**
+     * The engine as {@code role}, through the host, using the entity types {@code $owner} registered: across a link it
+     * is a new client, which knows them only so, since a role may not register tables it may not see.
+     */
+    Engine as(String role) {
+        Engine e = Hosts.as(owner, role);
+        e.use(TreeSchema.INSTANCE);
+        return e;
+    }
+
     /** A new login role holding {@code grants}. */
     String role(Set<Need> grants) {
         String name = "r" + roles++;
@@ -242,9 +252,10 @@ final class GrantTest {
 
     /** Runs {@code c} as a role holding {@code grants}; the exception it ended with, or null. */
     EngineException run(Case c, Set<Need> grants) {
-        ShardEngine as = owner.as(role(grants));
+        Engine as = as(role(grants));
         try (Txn t = as.begin(TxnOptions.snapshot())) {
             c.op().accept(this, t);
+            t.snapshot();       // across a link a write is pipelined, and a refusal of it comes at the next wait
             return null;
         } catch (EngineException e) {
             return e;
@@ -303,7 +314,7 @@ final class GrantTest {
     @Test
     void aColumnWithoutSelectRefusesTheQueryNamingItAndWholeRows() {
         Set<Need> some = Set.of(Need.of(Action.SELECT, "memo", "title"), Need.of(Action.SELECT, "memo", "n"));
-        ShardEngine as = owner.as(role(some));
+        Engine as = as(role(some));
         try (Txn t = as.begin(TxnOptions.snapshot())) {
             assertEquals(1, t.query(IrText.parseRel("(project (filter (scan memo m) (= m.n 1)) out (t m.title))"))
                     .rows().size());
@@ -322,7 +333,7 @@ final class GrantTest {
 
     @Test
     void aTableWithNoGrantIsAbsent() {
-        ShardEngine none = owner.as(role(Set.of()));
+        Engine none = as(role(Set.of()));
         assertTrue(none.table("memo").isEmpty());
         assertTrue(none.graph("g").isEmpty());
         try (Txn t = none.begin(TxnOptions.snapshot())) {
@@ -333,10 +344,10 @@ final class GrantTest {
                     () -> drain(t.scanIndex("memo_n", KeyRange.all()))).getMessage());
             assertFalse(assertThrows(EngineException.class, () -> t.get(doc1)) instanceof AccessDenied);
         }
-        ShardEngine some = owner.as(role(Set.of(Need.of(Action.INSERT, "memo"))));
+        Engine some = as(role(Set.of(Need.of(Action.INSERT, "memo"))));
         assertEquals(MEMO.name(), some.table("memo").orElseThrow().name());
         assertTrue(some.graph("g").isEmpty(), "a graph is seen only with every table it names");
-        ShardEngine both = owner.as(role(Set.of(Need.of(Action.SELECT, DOC, "title"),
+        Engine both = as(role(Set.of(Need.of(Action.SELECT, DOC, "title"),
                 Need.of(Action.SELECT, FOLDER, "name"))));
         assertTrue(both.graph("g").isPresent());
     }
@@ -346,7 +357,7 @@ final class GrantTest {
         String r = role(Set.of(Need.of(Action.SELECT, DOC)));
         ok(new SecurityChange.AddGrant(Grant.on(r, Action.SELECT, "memo")));
         ok(new SecurityChange.RemoveGrant(Grant.on(r, Action.SELECT, "memo")));
-        Security as = owner.as(r).security();
+        Security as = as(r).security();
         assertEquals(List.of(Grant.on(r, Action.SELECT, DOC)), as.grants(r));
         assertTrue(as.owner("memo").isEmpty());
         assertEquals(Role.OWNER, as.owner(DOC).orElseThrow());
@@ -357,7 +368,7 @@ final class GrantTest {
     @Test
     void aRoleOwnsWhatItCreatesAndChangesOnlyThat() {
         String r = role(Set.of(Need.of(Action.SELECT, "memo")));
-        ShardEngine as = owner.as(r);
+        Engine as = as(r);
         TableDef mine = TableDef.builder("mine").column("x", ColumnType.INT4).build();
         assertTrue(as.ddl(Ddl.createTable(mine)).committed());
         assertEquals(r, security.owner("mine").orElseThrow());
@@ -386,7 +397,7 @@ final class GrantTest {
 
     @Test
     void registeringAsARoleNeedsOwnershipOfWhatItChanges() {
-        ShardEngine as = owner.as(role(Set.of(Need.of(Action.SELECT, DOC))));
+        Engine as = as(role(Set.of(Need.of(Action.SELECT, DOC))));
         EngineException e = assertThrows(EngineException.class, () -> as.register(TreeSchema.INSTANCE));
         assertTrue(e.getMessage().startsWith("cannot register: table "), e.getMessage());
         assertTrue(e.getMessage().endsWith(" exists"), e.getMessage());
@@ -397,8 +408,10 @@ final class GrantTest {
     @Test
     void aRevokeAppliesToTransactionsBegunAfterIt() {
         String r = role(Set.of(Need.of(Action.SELECT, "memo")));
-        ShardEngine as = owner.as(r);
+        Engine as = as(r);
         try (Txn before = as.begin(TxnOptions.snapshot())) {
+            // Read once first: a client describes a table as its session sees it now, not as of the snapshot.
+            assertTrue(before.get("memo", memo).isPresent());
             ok(new SecurityChange.RemoveGrant(Grant.on(r, Action.SELECT, "memo")));
             assertTrue(before.get("memo", memo).isPresent(), "a transaction keeps the access it began with");
             try (Txn after = as.begin(TxnOptions.snapshot())) {
@@ -410,14 +423,15 @@ final class GrantTest {
     @Test
     void aFeedNeedsSelectOnEveryColumn() {
         FeedOptions memos = new FeedOptions(Set.of("memo"), null, false);
-        assertThrows(EngineException.class, () -> owner.as(role(Set.of())).feed(memos));
-        assertThrows(AccessDenied.class, () -> owner.as(role(Set.of(Need.of(Action.SELECT, "memo", "title"))))
+        assertThrows(EngineException.class, () -> as(role(Set.of())).feed(memos));
+        assertThrows(AccessDenied.class, () -> as(role(Set.of(Need.of(Action.SELECT, "memo", "title"))))
                 .feed(memos));
-        assertDoesNotThrow(() -> owner.as(role(Set.of(Need.of(Action.SELECT, "memo")))).feed(memos).close());
+        assertDoesNotThrow(() -> as(role(Set.of(Need.of(Action.SELECT, "memo")))).feed(memos).close());
     }
 
     @Test
     void aRoleThatDoesNotExistBeginsNothing() {
-        assertEquals("no role nobody", assertThrows(EngineException.class, () -> owner.as("nobody")).getMessage());
+        ShardEngine in = Hosts.inProcess(owner);
+        assertEquals("no role nobody", assertThrows(EngineException.class, () -> in.as("nobody")).getMessage());
     }
 }

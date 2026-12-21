@@ -20,6 +20,14 @@ import dev.vexelray.knowledge.shard.ShardVerifiers;
 import dev.vexelray.knowledge.time.SecretEntropy;
 import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.wire.Challenge;
+import dev.vexelray.knowledge.wire.GrantSpec;
+import dev.vexelray.knowledge.wire.Inspect;
+import dev.vexelray.knowledge.wire.Inspected;
+import dev.vexelray.knowledge.wire.PolicySpec;
+import dev.vexelray.knowledge.wire.RoleSpec;
+import dev.vexelray.knowledge.wire.Secure;
+import dev.vexelray.knowledge.wire.SecuritySpecs;
+import dev.vexelray.knowledge.wire.TokenSpec;
 import dev.vexelray.knowledge.wire.Hello;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
@@ -69,6 +77,7 @@ import dev.vexelray.knowledge.wire.Wire;
 import dev.vexelray.knowledge.wire.WriteSpec;
 import dev.vexelray.runtime.api.Daemon;
 import dev.vexelray.runtime.api.Local;
+import dev.vexelray.runtime.api.Started;
 import dev.vexelray.runtime.api.Subscribe;
 import dev.vexelray.runtime.link.LinkState;
 import dev.vexelray.runtime.link.Peer;
@@ -164,6 +173,7 @@ public final class Sessions {
     private final PeerSender<VectorFound> vectors;
     private final PeerSender<Ended> ended;
     private final PeerSender<Described> described;
+    private final PeerSender<Inspected> inspected;
     private final PeerSender<IdBlock> blocks;
     private final PeerSender<Refused> refused;
     private final PeerSender<Streamed> streamed;
@@ -185,7 +195,7 @@ public final class Sessions {
     public Sessions(@Local Engine engine, @Local Shard shard, PeerSender<Done> done, PeerSender<Began> began,
                     PeerSender<Got> got, PeerSender<Inserted> inserted, PeerSender<Page> pages,
                     PeerSender<Planned> planned, PeerSender<VectorFound> vectors, PeerSender<Ended> ended,
-                    PeerSender<Described> described, PeerSender<IdBlock> blocks, PeerSender<Refused> refused,
+                    PeerSender<Described> described, PeerSender<Inspected> inspected, PeerSender<IdBlock> blocks, PeerSender<Refused> refused,
                     PeerSender<Streamed> streamed, @Local SessionLimits limits, Sender<RunQuery> queries,
                     PeerSender<Challenge> challenges, PeerSender<Welcome> welcomes, @Local Logins logins,
                     @Local ShardVerifiers verifiers, @Local SecretEntropy entropy, @Local Auth auth,
@@ -210,6 +220,7 @@ public final class Sessions {
         this.vectors = vectors;
         this.ended = ended;
         this.described = described;
+        this.inspected = inspected;
         this.blocks = blocks;
         this.refused = refused;
         this.streamed = streamed;
@@ -264,14 +275,29 @@ public final class Sessions {
     private boolean initDone;
 
     /**
-     * Makes the first admin from {@code knowledge.auth.init.file}, if given, at the first {@code Hello} (A-11): not
-     * while starting, since it commits, and the shard's daemons commit only once every daemon has started.
+     * Has the first admin made from {@code knowledge.auth.init.file}, if given (A-11), as soon as the shard's daemons
+     * run: not in this hook, since it commits, and the shard's daemons commit only once every daemon has started. A
+     * {@code Hello} heard first makes it then.
      */
+    @Started
+    public void started() {
+        SessionsStarter.mayListen(shard, auth);
+        if (!auth.initFile().isEmpty()) {
+            timer.after(java.time.Duration.ofMillis(1), AdminDue.TOPIC, new AdminDue(0));
+        }
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void adminDue(AdminDue d) {
+        initAdmin();
+    }
+
     private void initAdmin() {
         if (!initDone) {
             initDone = true;
             if (!auth.initFile().isEmpty()) {
-                SessionsStarter.initAdmin(shard, java.nio.file.Path.of(auth.initFile()), entropy, auth.iterations());
+                SessionsStarter.initAdmin(shard, java.nio.file.Path.of(auth.initFile()), entropy, auth.iterations(),
+                        auth.consume());
             }
         }
     }
@@ -665,6 +691,15 @@ public final class Sessions {
                 .orElseThrow(() -> new EngineException("table " + table + " does not exist"));
     }
 
+    /**
+     * The types of {@code table} as stored, for a row a transaction has read: it checked the read at its snapshot,
+     * which a revoke since does not change (A-15), so the session's view now is not asked.
+     */
+    private List<ColumnType> stored(String table) {
+        return shard.table(table).map(TableDef::types)
+                .orElseThrow(() -> new EngineException("table " + table + " does not exist"));
+    }
+
     private List<ColumnType> typesOf(Id id) {
         return shard.tableOf(id.classifier()).map(TableDef::types)
                 .orElseThrow(() -> new EngineException("no table has classifier " + id.classifier()));
@@ -686,7 +721,7 @@ public final class Sessions {
             return;
         }
         answer(from, g.id(), got, () -> new Got(g.id(), txn(from, g.txn()).get(g.table(), Specs.id(g.rowId()))
-                .map(r -> Specs.row(types(from, g.table()), r)).orElse(null)));
+                .map(r -> Specs.row(stored(g.table()), r)).orElse(null)));
     }
 
     @Subscribe(capacity = MAILBOX)
@@ -725,9 +760,27 @@ public final class Sessions {
             return;
         }
         answer(from, u.id(), done, () -> {
-            txn(from, u.txn()).update(u.table(), Specs.id(u.rowId()), row(from, u.table(), u.row()));
+            Id id = Specs.id(u.rowId());
+            extends_(u.table(), id);
+            txn(from, u.txn()).update(u.table(), id, row(from, u.table(), u.row()));
             return new Done(u.id());
         });
+    }
+
+    /**
+     * An extension's row is written by its base's ID (a promote, over the wire): the ID must be of the base's table,
+     * checked as a promote in process checks it, against the stored tables, since a role may promote with no grant on
+     * the base (M6).
+     */
+    private void extends_(String table, Id id) {
+        TableDef x = shard.table(table).orElse(null);
+        if (x == null || x.extensionOf() == null) {
+            return;
+        }
+        TableDef base = shard.table(x.extensionOf()).orElseThrow();
+        if (shard.tableOf(id.classifier()).map(t -> !t.name().equals(base.name())).orElse(true)) {
+            throw new EngineException(id + " is not a " + base.name() + ", which " + x.name() + " extends");
+        }
     }
 
     @Subscribe(capacity = MAILBOX)
@@ -876,7 +929,7 @@ public final class Sessions {
             return;
         }
         answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(),
-                () -> new RowsCursor(txn(from, sc.txn()).scan(sc.table()), types(from, sc.table()))));
+                () -> new RowsCursor(txn(from, sc.txn()).scan(sc.table()), stored(sc.table()))));
     }
 
     @Subscribe(capacity = MAILBOX)
@@ -898,7 +951,7 @@ public final class Sessions {
         }
         answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(),
                 () -> new RowsCursor(txn(from, sc.txn()).scanUnder(sc.table(), Specs.id(sc.ancestor())),
-                        types(from, sc.table()))));
+                        stored(sc.table()))));
     }
 
     /** Hands the query to the job pool, with its transaction, which is busy until the reply ({@link #ran}). */
@@ -1003,6 +1056,49 @@ public final class Sessions {
             Outcome o = engine(from).register(Specs.definitions(r));
             return new Ended(r.id(), Specs.outcome(o));
         });
+    }
+
+    /**
+     * A change to roles, grants, policies or credentials, made as the session's role, which the catalog checks
+     * (M6 plan §6.3): a credential arrives as its verifier only.
+     */
+    @Subscribe(capacity = MAILBOX)
+    public void secure(Secure s, Peer from) {
+        if (later(from, () -> secure(s, from))) {
+            return;
+        }
+        answer(from, s.id(), ended, () -> new Ended(s.id(),
+                Specs.outcome(engine(from).security().change(SecuritySpecs.change(s)))));
+    }
+
+    /** A read of roles, grants, policies or tokens, as the session's role sees them (A-20). */
+    @Subscribe(capacity = MAILBOX)
+    public void inspect(Inspect i, Peer from) {
+        if (later(from, () -> inspect(i, from))) {
+            return;
+        }
+        answer(from, i.id(), inspected, () -> inspected(i, engine(from).security()));
+    }
+
+    static Inspected inspected(Inspect i, dev.vexelray.knowledge.api.security.Security s) {
+        List<RoleSpec> roles = List.of();
+        List<String> names = List.of();
+        List<GrantSpec> grants = List.of();
+        List<PolicySpec> policies = List.of();
+        List<TokenSpec> tokens = List.of();
+        boolean on = false;
+        switch (i.kind()) {
+            case "role" -> roles = s.role(i.name()).map(SecuritySpecs::role).stream().toList();
+            case "roles" -> roles = s.roles().stream().map(SecuritySpecs::role).toList();
+            case "memberOf" -> names = s.memberOf(i.name());
+            case "grants" -> grants = s.grants(i.name()).stream().map(SecuritySpecs::grant).toList();
+            case "tokens" -> tokens = s.tokens(i.name()).stream().map(SecuritySpecs::token).toList();
+            case "policies" -> policies = s.policies(i.name()).stream().map(SecuritySpecs::policy).toList();
+            case "rowSecurity" -> on = s.rowSecurity(i.name());
+            case "owner" -> names = s.owner(i.name()).stream().toList();
+            default -> throw new EngineException("no security read of kind " + i.kind());
+        }
+        return new Inspected(i.id(), roles, names, grants, policies, on, tokens);
     }
 
     @Subscribe(capacity = MAILBOX)

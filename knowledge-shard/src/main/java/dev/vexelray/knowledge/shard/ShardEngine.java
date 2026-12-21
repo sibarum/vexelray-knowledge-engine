@@ -125,6 +125,11 @@ public final class ShardEngine implements Engine {
     }
 
     @Override
+    public void use(Schema schema) {
+        shard.use(schema);
+    }
+
+    @Override
     public Txn begin(TxnOptions options) {
         return begin(options, Planner.Chooser.CHEAPEST);
     }
