@@ -1,6 +1,14 @@
 package dev.vexelray.knowledge.shard;
 
+import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Outcome;
+import dev.vexelray.knowledge.api.security.ScramVerifier;
+import dev.vexelray.knowledge.api.security.TokenInfo;
+import dev.vexelray.knowledge.auth.Crypto;
+import dev.vexelray.knowledge.auth.Passwords;
+import dev.vexelray.knowledge.auth.Tokens;
+import dev.vexelray.knowledge.time.SecretEntropy;
+import dev.vexelray.knowledge.txn.CredentialCatalog;
 import dev.vexelray.knowledge.api.security.Grant;
 import dev.vexelray.knowledge.api.security.Policy;
 import dev.vexelray.knowledge.api.security.Role;
@@ -23,9 +31,18 @@ final class ShardSecurity implements Security {
     private final Shard shard;
     private final String role;
 
+    private final SecretEntropy entropy;
+    private final int iterations;
+
     ShardSecurity(Shard shard, String role) {
+        this(shard, role, Crypto.secretEntropy(), Passwords.ITERATIONS);
+    }
+
+    ShardSecurity(Shard shard, String role, SecretEntropy entropy, int iterations) {
         this.shard = shard;
         this.role = role;
+        this.entropy = entropy;
+        this.iterations = iterations;
     }
 
     /** Whether its role sees {@code table} now (A-20): {@code $owner} sees every table. */
@@ -80,5 +97,34 @@ final class ShardSecurity implements Security {
     @Override
     public Optional<String> owner(String table) {
         return sees(table) ? shard.catalogTable(table).map(Catalog.Table::owner) : Optional.empty();
+    }
+
+    @Override
+    public Outcome setPassword(String name, char[] password) {
+        ScramVerifier v;
+        try {
+            v = Passwords.verifier(password, entropy, iterations);
+        } finally {
+            java.util.Arrays.fill(password, '\0');
+        }
+        return change(new SecurityChange.SetPassword(name, v));
+    }
+
+    @Override
+    public String createToken(String name, long lifeMicros) {
+        Tokens.Made made = Tokens.create(name, 0, 0, entropy);
+        Outcome o = change(new SecurityChange.CreateToken(made.info().id(), name, lifeMicros, made.verifier()));
+        if (!o.committed()) {
+            throw new EngineException("the token was not made: " + o);
+        }
+        return made.text();
+    }
+
+    @Override
+    public List<TokenInfo> tokens(String name) {
+        if (!role.equals(name) && !role.equals(Role.OWNER) && !shard.access(role).admin()) {
+            throw new EngineException(role + " may not list the tokens of " + name + ": it needs ADMIN");
+        }
+        return shard.tokens().stream().map(CredentialCatalog.Token::info).filter(t -> t.role().equals(name)).toList();
     }
 }

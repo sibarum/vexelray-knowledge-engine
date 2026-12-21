@@ -113,30 +113,31 @@ final class GuardsTest {
             new Module("knowledge-exec", Executor.class,
                     Set.of("exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-shard", ShardEngine.class,
-                    Set.of("shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time", "api")),
+                    Set.of("shard", "auth", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time",
+                            "api")),
             // The protocol (slice 5 plan §6.1): the API, the row and IR codecs, and the runtime only for its annotations.
             new Module("knowledge-wire", Wire.class, Set.of("wire", "expr", "encoding", "api")),
             // The client (slice 5 plan §6.3): the protocol and the API, and no server code (slice 5 guard 2).
-            new Module("knowledge-client", ClientEngine.class, Set.of("client", "wire", "expr", "encoding", "api")),
+            new Module("knowledge-client", ClientEngine.class, Set.of("client", "auth", "wire", "expr", "encoding", "time", "api")),
             new Module("knowledge-testkit", LocalDriver.class,
-                    Set.of("testkit", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time",
+                    Set.of("testkit", "auth", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time",
                             "api")),
             new Module("knowledge-shard-runtime", ShardStarter.class,
-                    Set.of("runtime", "wire", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
+                    Set.of("runtime", "auth", "wire", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
                             "encoding", "time", "api")),
             new Module("knowledge-shard-replica", ShardReplica.class,
-                    Set.of("replica", "runtime", "wire", "shard", "exec", "query", "txn", "vector", "index", "expr",
+                    Set.of("replica", "runtime", "auth", "wire", "shard", "exec", "query", "txn", "vector", "index", "expr",
                             "storage", "encoding", "time", "api")),
             new Module("knowledge-server", Server.class,
-                    Set.of("server", "replica", "runtime", "wire", "shard", "exec", "query", "txn", "vector", "index",
+                    Set.of("server", "replica", "runtime", "auth", "wire", "shard", "exec", "query", "txn", "vector", "index",
                             "expr", "storage", "encoding", "time", "api")),
             // A server and its client in one JVM (slice 5 plan §6.6): those two and the API, nothing beneath them.
             new Module("knowledge-embedded", KnowledgeEmbedded.class, Set.of("embedded", "server", "client", "api")),
             new Module("knowledge-acceptance", Workload.class,
-                    Set.of("acceptance", "runtime", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
+                    Set.of("acceptance", "runtime", "auth", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
                             "encoding", "time", "api")),
             new Module("knowledge-workload", WorkloadServer.class,
-                    Set.of("workload", "acceptance", "embedded", "client", "server", "replica", "runtime", "wire",
+                    Set.of("workload", "acceptance", "embedded", "client", "server", "replica", "runtime", "auth", "wire",
                             "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time", "api")));
 
     static final String ENGINE = "dev/vexelray/knowledge/";
@@ -170,6 +171,17 @@ final class GuardsTest {
         for (String m : pool.members()) {
             if (m.equals("java/lang/Class.forName")) {
                 found.add(m);
+            }
+        }
+        return found;
+    }
+
+    /** M6 guard 1: the JDK's crypto, which only knowledge-auth may name (A-10). */
+    static List<String> crypto(ConstantPool pool) {
+        List<String> found = new ArrayList<>();
+        for (String c : pool.classes()) {
+            if (c.startsWith("java/security/") || c.startsWith("javax/crypto/")) {
+                found.add(c);
             }
         }
         return found;
@@ -365,6 +377,13 @@ final class GuardsTest {
     }
 
     @Test
+    void onlyTheAuthModuleNamesTheJdksCrypto() {
+        List<Module> others = MODULES.stream().filter(m -> !m.name().equals("knowledge-auth")).toList();
+        List<String> v = scan(others, m -> GuardsTest::crypto);
+        assertTrue(v.isEmpty(), String.join("\n", v));
+    }
+
+    @Test
     void onlyTheTestkitConstructsThreads() {
         List<Module> libraries = MODULES.stream().filter(m -> !m.name().equals("knowledge-testkit")).toList();
         List<String> v = scan(libraries, m -> GuardsTest::threads);
@@ -478,6 +497,14 @@ final class GuardsTest {
 
         static Object proxy() {
             return java.lang.reflect.Proxy.class;
+        }
+
+        static Object digest() throws java.security.GeneralSecurityException {
+            return java.security.MessageDigest.getInstance("SHA-256");
+        }
+
+        static Object mac() {
+            return javax.crypto.Mac.class;
         }
 
         static Object loader() {
@@ -637,6 +664,14 @@ final class GuardsTest {
         Module shard = MODULES.stream().filter(m -> m.name().equals("knowledge-shard")).findFirst().orElseThrow();
         assertTrue(layering(shard, ConstantPool.of(LookAlikes.class)).stream()
                 .noneMatch(c -> c.startsWith(ENGINE + "api/")), "a downward reference is allowed");
+    }
+
+    @Test
+    void m6Guard1SeesTheJdksCryptoNamed() {
+        List<String> v = crypto(ConstantPool.of(Planted.class));
+        assertTrue(v.contains("java/security/MessageDigest"), v.toString());
+        assertTrue(v.contains("javax/crypto/Mac"), v.toString());
+        assertEquals(List.of(), crypto(ConstantPool.of(LookAlikes.class)));
     }
 
     @Test

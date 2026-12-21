@@ -49,4 +49,26 @@ public interface Security {
 
     /** The role that owns {@code table}, if it exists. */
     Optional<String> owner(String table);
+
+    /**
+     * Sets {@code role}'s password: its verifier is made here, with a new salt and the engine's iteration count, and
+     * stored by {@link SecurityChange.SetPassword}. The password is wiped. Over a link, it is made by the client, so
+     * the password never crosses it.
+     *
+     * @throws dev.vexelray.knowledge.api.EngineException as {@link #change} does
+     */
+    Outcome setPassword(String role, char[] password);
+
+    /**
+     * Makes a token that logs in as {@code role}, and answers its text, {@code kvt_<id>_<secret>}, which is shown
+     * this once: the engine keeps only its verifier. Made where this is called, so over a link the secret never
+     * crosses it.
+     *
+     * @param lifeMicros how long it logs in for, in microseconds; 0 for no end
+     * @throws dev.vexelray.knowledge.api.EngineException as {@link #change} does, or if the change conflicts
+     */
+    String createToken(String role, long lifeMicros);
+
+    /** The tokens that log in as {@code role}, by id: the role's own, or every role's with {@code ADMIN}. */
+    List<TokenInfo> tokens(String role);
 }

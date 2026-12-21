@@ -167,6 +167,7 @@ Found while drafting.
 | **G1** | **Encryption of TCP links.** elektro-Q's TCP transport is plain. Its netcode-design plans AEAD for its own UDP transport (phase 5), not TLS for TCP. The runtime's clean-slate.md (Q23, "What it leaves open") leaves TLS to elektro-Q. | **Raise with elektro-Q.** Until it is built, A-8 keeps secrets off the link, but rows cross in clear. So the server listens on UDS and loopback TCP by default, and refuses any other TCP address unless `knowledge.listen.plaintext=true` is set. It says why when it refuses. **Raised 2026-12-20** as elektro-Q's open question 6 (its netcode-design.md §10). |
 | **G2** | **A peer's address.** A-19 throttles per address, and the audit records it. Whether an accepted link exposes its remote address to the runtime's parts is not checked. | Check in W0. If it does not, raise it with the runtime as slice 5's G8 was. Until then, throttle per role only, and record no address. **Checked in W0: it does not.** The runtime's `Peer` is its end, its number and the runtime name it gave. elektro-Q's `TcpTransport` accepts a `Socket` that knows the address, but nothing above it learns it. **Raised 2026-12-20** as elektro-Q's open question 7, which comes first, since the runtime can only add the address to `Peer` once elektro-Q exposes it. Until then, throttle per role only, as above. |
 | **G3** | **The session's role in two daemons.** `Sessions` and `Feeds` are both keyed by `Peer`. The handshake is done in `Sessions`, and `Feeds` must know its result. | Probably nothing for the runtime: `Sessions` publishes a keyed state `Authenticated(peer, role)` on a `@Local` topic, and `Feeds` refuses a subscription from a peer without one. Shown in W4. |
+| **G4** | **Closing one peer's link.** A-8 ends the link of a request sent before the handshake, or a failed proof. *Found in W4.* A daemon answers a peer through `PeerSender`, but nothing in the runtime lets it close one peer's link: only the end closes, with all its peers. | Until the runtime has it, a session that has not logged in, or failed to, refuses every request and runs none (W4, part 2), which keeps A-8's rule that nothing runs before a login. The link stays up until the client goes. To raise with the runtime. |
 
 ---
 
@@ -478,6 +479,54 @@ As built in W3 (2026-12-20), which is done:
     ones by the flat-space, flat-input and HNSW paths alike.
   - **Not covered here:** `under` (it filters through the same `seenRows` as `scan`), and HNSW's recall against flat at
     scale under a policy (§1 item 3's bar). Both go to W6's runs with the suites.
+
+As built in W4, part 1 of 3 (2026-12-20): the mechanisms and the stored credentials. W4 is built in three commits,
+each with `mvn verify` green: this one; the handshake on the wire and the sessions' states; then embedded,
+`--init-admin`, the plain-TCP refusal and the grant matrix over the wire.
+
+- **`knowledge-auth`** has both ends of SCRAM-SHA-256 as messages (RFC 5802 §5.1, §7):
+  - `ScramClient` and its `Exchange`: the first message, the proof, and the check of the server's signature.
+  - `ScramServer`: one exchange, from the client's first message to its proof.
+  - `Passwords` and `Tokens` make verifiers. `Verifiers` is the SPI the server reads them through. `Secret` hides its
+    bytes from `toString`, and `Crypto.secretEntropy()` is `SecretEntropy` (`knowledge-time`) over `SecureRandom`.
+  - Only channel binding `n,,` is accepted, with no authorisation identity.
+- **Tokens are SCRAM too** (mechanism `TOKEN-SHA-256`). The token's 256-bit secret is the salted password, with no
+  salt and no count. So the stored verifier is SCRAM's `StoredKey` and `ServerKey`, not A-9's SHA-256 of the secret.
+  The difference matters: a stored SHA-256 of the secret would be the HMAC's key, so anyone who read the row could
+  log in. From a verifier, no one can. A token is `kvt_<id>_<secret>`: a 16-hex-digit id, and the secret in base64url.
+- **What each end refuses:**
+  - The client refuses a count under 4,096 (RFC 7677 §4), since a proof under a small count is cheap to guess the
+    password from. It also refuses a server whose signature is wrong.
+  - The client keeps the salted password, not the password, which it wipes once salted (A-8). A server that asks with
+    another salt, the password having changed, is refused: connecting again needs the password.
+  - The server refuses a proof whose nonce is not its exchange's, so a recorded proof fails under a new server nonce.
+  - A name with no login that may succeed is answered with a salt derived from the server's secret, the engine's count,
+    and a refusal at the proof (A-19). That covers an unknown role, a locked one, one that cannot log in, one without a
+    password, and a token revoked or expired. A token's is answered as a token's, with no salt.
+- **`$credential` (12)** holds rows keyed by kind and name, each format 1:
+  - a role's password verifier;
+  - a token's id, role, when it was made and when it expires, with its verifier;
+  - the server's secret, made from `SecretEntropy` and committed the first time it is asked for.
+
+  Four changes write them: `SetPassword`, `ClearPassword`, `CreateToken` (an id, a role, a life, a verifier; made at
+  the commit's time) and `RevokeToken`. Dropping a role deletes its password and tokens. `Shard.password`, `token`,
+  `tokens` and `serverSecret` are its readers, and `ShardVerifiers` (`knowledge-shard`) is theirs. A login that may
+  succeed is of a role that may log in and is not locked.
+- **`Security`** gains `setPassword`, which makes the verifier where it is called, with 600,000 iterations, and wipes
+  the password; `createToken`, which answers the token's text once; and `tokens`.
+- **A-23, found here, for the author:** a role may set its own password and make and revoke its own tokens; `ADMIN`
+  may for any role. §6.3 said every `Security` request needs `ADMIN`, which would leave a user unable to change its
+  own password, as Postgres lets it. *As built, to be ruled.*
+- **§9 guard 1 is built:** no module but `knowledge-auth` names `java.security` or `javax.crypto`. It is shown red on
+  a planted `MessageDigest` and `Mac`. `ClientEngine`'s key prefix now comes from `Crypto.secretEntropy()`.
+- **Tests:**
+  - `ScramExchangeTest` replays RFC 7677's exchange message for message, at both ends. It also checks a replayed
+    proof, a wrong password against an unknown role (the same count, a salt of the same length, and one salt per
+    name), a token whose secret appears in no message in any encoding, and what each end refuses.
+  - `CredentialTest` (in process) logs in through `ShardVerifiers` by password and by token, across a restart. Locking,
+    `login` off, a revoke, an expiry, clearing the password and dropping the role each stop a login, and who may change
+    whose credentials is checked.
+- **Not yet:** SASLprep (RFC 4013) is still not decided: a password is its UTF-8, unnormalised.
 
 ---
 

@@ -74,7 +74,8 @@ public final class ClientEngine implements Engine {
     private final AtomicLong cursors = new AtomicLong();
     private final AtomicLong feeds = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean();
-    private final long keyPrefix = new java.security.SecureRandom().nextLong();
+    private final long keyPrefix =
+            java.nio.ByteBuffer.wrap(dev.vexelray.knowledge.auth.Crypto.secretEntropy().bytes(8)).getLong();
     private final AtomicLong keys = new AtomicLong();
     /** The blocks inserts, new references and streams take new IDs from (C-11). */
     final IdBlocks ids;

@@ -3,6 +3,8 @@ package dev.vexelray.knowledge.auth;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import dev.vexelray.knowledge.time.SecretEntropy;
+
 import java.util.Arrays;
 import javax.crypto.Mac;
 import javax.crypto.SecretKeyFactory;
@@ -83,5 +85,12 @@ public final class Crypto {
      */
     public static SecureRandom secureRandom() {
         return new SecureRandom();
+    }
+
+    /** Secret entropy from the operating system's {@link SecureRandom}: what production draws nonces, salts and tokens
+     * from. */
+    public static SecretEntropy secretEntropy() {
+        SecureRandom random = new SecureRandom();
+        return random::nextBytes;
     }
 }

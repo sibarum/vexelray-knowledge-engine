@@ -25,6 +25,10 @@
             <artifactId>knowledge-wire</artifactId>
         </dependency>
         <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-auth</artifactId>
+        </dependency>
+        <dependency>
             <groupId>dev.vexelray.runtime</groupId>
             <artifactId>vexelray-runtime-api</artifactId>
         </dependency>

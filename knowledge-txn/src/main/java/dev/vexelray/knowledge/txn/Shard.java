@@ -1150,12 +1150,101 @@ public final class Shard implements AutoCloseable {
      */
     public Outcome secure(dev.vexelray.knowledge.api.security.SecurityChange change, String role) {
         Timestamp at = hlc.now();
-        SecurityChanges.Planned p = SecurityChanges.plan(change, access(role, at), schema(at), security(at));
+        SecurityChanges.Credentials credentials = new SecurityChanges.Credentials() {
+            @Override
+            public List<CredentialCatalog.Token> tokens() {
+                return Shard.this.tokens(at);
+            }
+
+            @Override
+            public boolean hasPassword(String r) {
+                return password(r, at).isPresent();
+            }
+        };
+        SecurityChanges.Planned p = SecurityChanges.plan(change, access(role, at), schema(at), security(at),
+                credentials, at.wallMicros());
         if (p.writes() == null || p.writes().isEmpty()) {
             return new Outcome.Committed(at);
         }
         return await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
                 p.writes(), p.guards(), List.of(), List.of())));
+    }
+
+    // ---- credentials (M6 plan §6.1, A-9): read only by knowledge-shard's verifiers ----
+
+    /** {@code role}'s password verifier now, if it has one. */
+    public Optional<dev.vexelray.knowledge.api.security.ScramVerifier> password(String role) {
+        return password(role, hlc.now());
+    }
+
+    Optional<dev.vexelray.knowledge.api.security.ScramVerifier> password(String role, Timestamp at) {
+        serve(new CommitRequest.KeyRead(SystemObjects.CREDENTIAL, CredentialCatalog.passwordKey(role)), at);
+        try {
+            return CredentialCatalog.password(store, role, at);
+        } catch (IOException e) {
+            throw new EngineException("reading a password at " + at, e);
+        }
+    }
+
+    /** The token {@code id} now, if it exists, expired or not. */
+    public Optional<CredentialCatalog.Token> token(String id) {
+        Timestamp at = hlc.now();
+        serve(new CommitRequest.KeyRead(SystemObjects.CREDENTIAL, CredentialCatalog.tokenKey(id)), at);
+        try {
+            return CredentialCatalog.token(store, id, at);
+        } catch (IOException e) {
+            throw new EngineException("reading a token at " + at, e);
+        }
+    }
+
+    /** Every token now, by id. */
+    public List<CredentialCatalog.Token> tokens() {
+        return tokens(hlc.now());
+    }
+
+    List<CredentialCatalog.Token> tokens(Timestamp at) {
+        byte[][] range = CredentialCatalog.tokens();
+        serve(new CommitRequest.RangeRead(SystemObjects.CREDENTIAL, range[0], range[1]), at);
+        try {
+            return CredentialCatalog.allTokens(store, at);
+        } catch (IOException e) {
+            throw new EngineException("reading tokens at " + at, e);
+        }
+    }
+
+    /**
+     * The server's secret (A-19), made from {@code entropy} and committed the first time it is asked for, and the same
+     * ever after. Two first asks at once: one commits, the other reads what it committed.
+     */
+    public byte[] serverSecret(dev.vexelray.knowledge.time.SecretEntropy entropy) {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            Timestamp at = hlc.now();
+            serve(new CommitRequest.KeyRead(SystemObjects.CREDENTIAL, CredentialCatalog.secretKey()), at);
+            Optional<byte[]> found;
+            try {
+                found = CredentialCatalog.secret(store, at);
+            } catch (IOException e) {
+                throw new EngineException("reading the server's secret", e);
+            }
+            if (found.isPresent()) {
+                return found.get();
+            }
+            byte[] fresh = entropy.bytes(32);
+            Outcome o = await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
+                    List.of(new CommitRecord.Write(SystemObjects.CREDENTIAL, CredentialCatalog.secretKey(),
+                            CredentialCatalog.encodeSecret(fresh))),
+                    List.of(new CommitRequest.KeyRead(SystemObjects.CREDENTIAL, CredentialCatalog.secretKey())),
+                    List.of(), List.of())));
+            if (o.committed()) {
+                return fresh;
+            }
+        }
+        throw new EngineException("could not make the server's secret: three commits conflicted");
+    }
+
+    /** The shard's clock now, in microseconds since the epoch: what a token's expiry is compared with. */
+    public long nowMicros() {
+        return hlc.now().wallMicros();
     }
 
     /** Roles, memberships, grants and policies now. */

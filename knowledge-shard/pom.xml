@@ -22,5 +22,9 @@
             <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-exec</artifactId>
         </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-auth</artifactId>
+        </dependency>
     </dependencies>
 </project>

@@ -7,6 +7,8 @@ import dev.vexelray.knowledge.api.security.Grant;
 import dev.vexelray.knowledge.api.security.Policy;
 import dev.vexelray.knowledge.api.security.Privilege;
 import dev.vexelray.knowledge.api.security.Role;
+import dev.vexelray.knowledge.api.security.ScramVerifier;
+import dev.vexelray.knowledge.api.security.TokenInfo;
 import dev.vexelray.knowledge.api.security.SecurityChange;
 import dev.vexelray.knowledge.expr.Compiler;
 import dev.vexelray.knowledge.expr.ExprException;
@@ -54,6 +56,39 @@ final class SecurityChanges {
      * @throws EngineException if it is not allowed or not valid
      */
     static Planned plan(SecurityChange change, Access by, Catalog.Schema schema, SecurityCatalog.State state) {
+        return plan(change, by, schema, state, Credentials.NONE, 0);
+    }
+
+    /**
+     * What {@link #plan} reads of {@code $credential} at the change's snapshot: only the changes to credentials, and a
+     * role's drop, read it.
+     */
+    interface Credentials {
+        /** Every token. */
+        List<CredentialCatalog.Token> tokens();
+
+        /** Whether {@code role} has a password. */
+        boolean hasPassword(String role);
+
+        Credentials NONE = new Credentials() {
+            @Override
+            public List<CredentialCatalog.Token> tokens() {
+                return List.of();
+            }
+
+            @Override
+            public boolean hasPassword(String role) {
+                return false;
+            }
+        };
+    }
+
+    /**
+     * {@link #plan}, with the credentials at the change's snapshot, and its wall time in microseconds, which a token is
+     * made at.
+     */
+    static Planned plan(SecurityChange change, Access by, Catalog.Schema schema, SecurityCatalog.State state,
+                        Credentials credentials, long nowMicros) {
         List<CommitRecord.Write> writes = new ArrayList<>();
         List<CommitRequest.ReadItem> guards = new ArrayList<>();
         guards.add(new CommitRequest.RangeRead(SystemObjects.ROLE, new byte[0], null));
@@ -110,6 +145,16 @@ final class SecurityChanges {
                 for (Grant g : state.grants()) {
                     if (g.role().equals(name)) {
                         writes.add(CommitRecord.Write.delete(SystemObjects.GRANT, SecurityCatalog.grantKey(g)));
+                    }
+                }
+                guards.add(new CommitRequest.RangeRead(SystemObjects.CREDENTIAL, new byte[0], null));
+                if (credentials.hasPassword(name)) {
+                    writes.add(CommitRecord.Write.delete(SystemObjects.CREDENTIAL, CredentialCatalog.passwordKey(name)));
+                }
+                for (CredentialCatalog.Token t : credentials.tokens()) {
+                    if (t.info().role().equals(name)) {
+                        writes.add(CommitRecord.Write.delete(SystemObjects.CREDENTIAL,
+                                CredentialCatalog.tokenKey(t.info().id())));
                     }
                 }
                 lastAdmin(state, with(state, null, name, null));
@@ -191,6 +236,43 @@ final class SecurityChanges {
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
                         Catalog.encode(t.withRowSecurity(on))));
             }
+            case SecurityChange.SetPassword(String role, ScramVerifier v) -> {
+                self(by, role, "set the password of " + role);
+                existing(state, role);
+                if (v.iterations() == 0) {
+                    throw new EngineException("a password's verifier has a salt and a count");
+                }
+                writes.add(new CommitRecord.Write(SystemObjects.CREDENTIAL, CredentialCatalog.passwordKey(role),
+                        CredentialCatalog.encodePassword(v)));
+            }
+            case SecurityChange.ClearPassword(String role) -> {
+                self(by, role, "clear the password of " + role);
+                existing(state, role);
+                if (!credentials.hasPassword(role)) {
+                    return new Planned(null, guards);
+                }
+                writes.add(CommitRecord.Write.delete(SystemObjects.CREDENTIAL, CredentialCatalog.passwordKey(role)));
+            }
+            case SecurityChange.CreateToken(String id, String role, long life, ScramVerifier v) -> {
+                self(by, role, "make a token for " + role);
+                existing(state, role);
+                if (credentials.tokens().stream().anyMatch(t -> t.info().id().equals(id))) {
+                    throw new EngineException("token " + id + " exists");
+                }
+                long expires = life == 0 ? 0 : Math.addExact(nowMicros, life);
+                guards.add(new CommitRequest.KeyRead(SystemObjects.CREDENTIAL, CredentialCatalog.tokenKey(id)));
+                writes.add(new CommitRecord.Write(SystemObjects.CREDENTIAL, CredentialCatalog.tokenKey(id),
+                        CredentialCatalog.encodeToken(new TokenInfo(id, role, nowMicros, expires), v)));
+            }
+            case SecurityChange.RevokeToken(String id) -> {
+                CredentialCatalog.Token t = credentials.tokens().stream().filter(x -> x.info().id().equals(id))
+                        .findFirst().orElse(null);
+                if (t == null) {
+                    return new Planned(null, guards);
+                }
+                self(by, t.info().role(), "revoke a token of " + t.info().role());
+                writes.add(CommitRecord.Write.delete(SystemObjects.CREDENTIAL, CredentialCatalog.tokenKey(id)));
+            }
         }
         return new Planned(writes, guards);
     }
@@ -264,6 +346,14 @@ final class SecurityChanges {
     private static void admin(Access by, String what) {
         if (!by.admin()) {
             throw new EngineException(by.role() + " may not " + what + ": it needs ADMIN");
+        }
+    }
+
+    /** {@code role} itself, or one with {@code ADMIN}: who may change a role's credentials. */
+    private static void self(Access by, String role, String what) {
+        userRole(role);
+        if (!by.role().equals(role)) {
+            admin(by, what);
         }
     }
 
