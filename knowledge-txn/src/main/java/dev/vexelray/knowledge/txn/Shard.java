@@ -79,6 +79,8 @@ public final class Shard implements AutoCloseable {
     /** Where changefeeds come from: the log kept for the feed window, and each published batch (slice 5 plan C-8). */
     final FeedLog feeds;
     final Wakeup wakeup;
+    /** The security audit (M6 plan A-14). */
+    final SecurityAudit audit;
     private final Map<TableDef, List<NamedCheck>> compiledChecks = new ConcurrentHashMap<>();
     private final AtomicLong txnIds;
     /** The applied watermark as the shard opened: what its recovery reached. */
@@ -104,6 +106,9 @@ public final class Shard implements AutoCloseable {
         sequencer.wakeups(() -> wakeup.wake(Step.SEQUENCER), this::published);
         store.wakeups(() -> wakeup.wake(Step.FLUSHER), () -> wakeup.wake(Step.COMPACTOR));
         generator.renewal(() -> wakeup.wake(Step.SEQUENCER));
+        this.audit = new SecurityAudit(store, hlc, settings.securityAudit());
+        audit.wake(() -> wakeup.wake(Step.SEQUENCER));
+        sequencer.systemWriter(Sequencer.both(generator, audit));
     }
 
     /**
@@ -148,7 +153,6 @@ public final class Shard implements AutoCloseable {
                     (o, k) -> self[0] == null ? Sequencer.describeRaw(o, k) : self[0].describe(o, k));
             IdGenerator generator = IdGenerator.open(store, settings.clock(), settings.generatorId(), hlc.now(),
                     settings.waitMillis());
-            sequencer.systemWriter(generator);
             self[0] = new Shard(store, sequencer, generator, hlc, settings, wakeup);
             self[0].builder.recover();
             for (String step : Step.NAMES) {
@@ -166,7 +170,7 @@ public final class Shard implements AutoCloseable {
         return List.of(
                 new Step(Step.SEQUENCER, sequencer::step),
                 new Step(Step.FLUSHER, store::flushStep),
-                new Step(Step.COMPACTOR, () -> store.compactStep(horizon())),
+                new Step(Step.COMPACTOR, () -> store.compactStep(horizon()) | audit.prune()),
                 new Step(Step.BUILDER, builder::step),
                 new Step(Step.VECTORS, vectors::step));
     }
@@ -244,6 +248,12 @@ public final class Shard implements AutoCloseable {
                 Catalog.Table t = a.visible().table(name).orElseThrow(() -> new EngineException("no table " + name));
                 a.require(dev.vexelray.knowledge.api.security.Action.SELECT, name,
                         t.def().columns().stream().map(dev.vexelray.knowledge.api.ColumnDef::name).toList());
+                if (a.rowSecured(name)) {
+                    // A feed sends the row after a change; filtering by it alone would never send the delete of a row
+                    // that moved out of the role's view, which needs the row before (A-16, architecture.md §17).
+                    throw a.denied("subscribe to " + name + ": row security on feeds is not built, and " + name
+                            + "'s policies apply to it");
+                }
             }
         }
         return feed(options);
@@ -274,12 +284,32 @@ public final class Shard implements AutoCloseable {
     }
 
     /**
+     * Refuses what {@code options} claims that the role does not hold (A-13): a trusted transaction or its own snapshot
+     * needs {@code TRUSTED_CLOCK}. Priority is refused to every role whatever it holds, since the protocol change it
+     * needs is slice 6's: {@code COMMIT_PRIORITY} may be granted now, and is honoured then.
+     */
+    static void privileged(TxnOptions options, Access access) {
+        if ((options.trusted() || options.trustedSnapshot() != null)
+                && !access.holds(dev.vexelray.knowledge.api.security.Privilege.TRUSTED_CLOCK)) {
+            throw access.denied("begin a trusted transaction: it needs TRUSTED_CLOCK, without which it reads and"
+                    + " commits at the engine's timestamps");
+        }
+        if (options.priority()) {
+            throw new EngineException("priority transactions are not built (slice 6): COMMIT_PRIORITY may be"
+                    + " granted, and is honoured once they are");
+        }
+    }
+
+    /**
      * Begins a transaction acting as {@code role} (M6 plan §6.4): its reads, writes and queries are checked against
      * the role's grants at its snapshot.
      *
      * @throws EngineException if there is no such role
      */
     public Txn begin(TxnOptions options, String role) {
+        if (!role.equals(Role.OWNER)) {
+            privileged(options, access(role));
+        }
         Timestamp snapshot;
         if (options.trustedSnapshot() != null) {
             Timestamp now = hlc.now();
@@ -1015,6 +1045,23 @@ public final class Shard implements AutoCloseable {
     }
 
     /**
+     * An idempotency key widened with the role that commits under it (A-17, §6.8): a role's key is its name, a 0 byte,
+     * then the client's key, so one role's key is never another's, and none can learn another's outcome or block its
+     * resends. A name holds no 0 byte. {@code $owner}'s keys stay as they were before M6, so a resend across the
+     * upgrade is still known; the owner holds {@code ADMIN}, and is not kept from anything.
+     */
+    static byte[] widen(String role, byte[] key) {
+        if (key == null || role.equals(Role.OWNER)) {
+            return key;
+        }
+        byte[] name = role.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] wide = new byte[name.length + 1 + key.length];
+        System.arraycopy(name, 0, wide, 0, name.length);
+        System.arraycopy(key, 0, wide, name.length + 1, key.length);
+        return wide;
+    }
+
+    /**
      * Settles the idempotency key {@code key} (slice 5 plan C-6): the first outcome decided under it, or none, in
      * which case the key is now decided, as not applied. A client resends a commit whose outcome a lost link took this
      * way, since the transaction itself went with the link's session.
@@ -1032,10 +1079,19 @@ public final class Shard implements AutoCloseable {
      * @throws EngineException if the key is empty
      */
     public CompletableFuture<Optional<Outcome>> settle(byte[] key) {
+        return settle(key, Role.OWNER);
+    }
+
+    /**
+     * {@link #settle(byte[])} of a key {@code role} committed under: another role's key of the same bytes is another
+     * key, so this answers nothing of it (A-17).
+     */
+    public CompletableFuture<Optional<Outcome>> settle(byte[] key, String role) {
         if (key == null || key.length == 0) {
             throw new EngineException("only a commit with an idempotency key can be settled");
         }
-        CommitRequest nothing = new CommitRequest(nextTxnId(), key, Timestamp.ZERO, hlc.current(), false, false,
+        CommitRequest nothing = new CommitRequest(nextTxnId(), widen(role, key), Timestamp.ZERO, hlc.current(), false,
+                false,
                 List.of(), List.of(), List.of(), List.of());
         return sequencer.submit(nothing).thenApply(o -> o instanceof Outcome.Duplicate d
                 ? Optional.of(d.original()) : Optional.<Outcome>empty());
@@ -1166,13 +1222,28 @@ public final class Shard implements AutoCloseable {
                 return password(r, at).isPresent();
             }
         };
-        SecurityChanges.Planned p = SecurityChanges.plan(change, access(role, at), schema(at), security(at),
-                credentials, at.wallMicros());
+        SecurityChanges.Planned p;
+        try {
+            p = SecurityChanges.plan(change, access(role, at), schema(at), security(at), credentials, at.wallMicros());
+        } catch (EngineException e) {
+            audit.record(role, null, dev.vexelray.knowledge.api.security.SecurityEvent.CHANGE_REFUSED,
+                    SecurityAudit.describe(change) + ": " + e.getMessage());
+            throw e;
+        }
         if (p.writes() == null || p.writes().isEmpty()) {
             return new Outcome.Committed(at);
         }
+        // The change's record in its own commit, so the two are durable together (A-14).
+        List<CommitRecord.Write> writes = new ArrayList<>(p.writes());
+        writes.add(audit.row(role, null, dev.vexelray.knowledge.api.security.SecurityEvent.CHANGE,
+                SecurityAudit.describe(change)));
         return await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
-                p.writes(), p.guards(), List.of(), List.of())));
+                writes, p.guards(), List.of(), List.of())));
+    }
+
+    /** The security audit (A-14): where logins and uses of privileges are recorded, and what reads it. */
+    public SecurityAudit audit() {
+        return audit;
     }
 
     // ---- credentials (M6 plan §6.1, A-9): read only by knowledge-shard's verifiers ----

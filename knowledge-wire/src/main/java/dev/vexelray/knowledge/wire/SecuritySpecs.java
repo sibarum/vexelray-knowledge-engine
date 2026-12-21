@@ -65,6 +65,15 @@ public final class SecuritySpecs {
         return new ScramVerifier(v.salt(), v.iterations(), v.storedKey(), v.serverKey());
     }
 
+    public static SecurityEventSpec event(dev.vexelray.knowledge.api.security.SecurityEvent e) {
+        return new SecurityEventSpec(Specs.stamp(e.at()), e.role(), e.peer(), e.event(), e.detail());
+    }
+
+    public static dev.vexelray.knowledge.api.security.SecurityEvent event(SecurityEventSpec e) {
+        return new dev.vexelray.knowledge.api.security.SecurityEvent(Specs.timestamp(e.at()), e.role(), e.peer(),
+                e.event(), e.detail());
+    }
+
     public static TokenSpec token(TokenInfo t) {
         return new TokenSpec(t.id(), t.role(), t.createdMicros(), t.expiresMicros());
     }

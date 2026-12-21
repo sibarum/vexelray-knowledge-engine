@@ -346,16 +346,16 @@ final class EngineTest {
             now = t.snapshot();
         }
         if (!(e instanceof ShardEngine)) {
-            // Over a link, a session is untrusted until M6 (slice 5, C-12), whatever its client says.
-            EngineException refused = assertThrows(EngineException.class,
-                    () -> e.begin(TxnOptions.trustedAt(now.plusMicros(-1_000_000))));
-            assertTrue(refused.getMessage().contains("TRUSTED_CLOCK"), refused.getMessage());
+            // Over a link the session is the owner, or an admin, so it holds TRUSTED_CLOCK (M6, A-13). Priority is not
+            // built for any session (slice 6); in process the owner is unrestricted (A-12).
             assertThrows(EngineException.class, () -> e.begin(new TxnOptions(TxnOptions.snapshot().isolation(), null,
-                    false, true)), "nor COMMIT_PRIORITY");
-            return;
+                    false, true)), "no priority over a link");
         }
-        try (Txn t = e.begin(TxnOptions.trustedAt(now.plusMicros(-1_000_000)))) {
-            assertEquals(now.plusMicros(-1_000_000), t.snapshot());
+        // A role reads at its snapshot what it may do, so over a link the snapshot is after its role was made: the
+        // suites' admin is made as the server starts, within the second before.
+        Timestamp past = e instanceof ShardEngine ? now.plusMicros(-1_000_000) : now;
+        try (Txn t = e.begin(TxnOptions.trustedAt(past))) {
+            assertEquals(past, t.snapshot());
         }
         assertThrows(EngineException.class, () -> e.begin(TxnOptions.trustedAt(now.plusMicros(-60_000_000))),
                 "more than X in the past");

@@ -23,6 +23,8 @@ import dev.vexelray.knowledge.wire.Challenge;
 import dev.vexelray.knowledge.wire.GrantSpec;
 import dev.vexelray.knowledge.wire.Inspect;
 import dev.vexelray.knowledge.wire.Inspected;
+import dev.vexelray.knowledge.wire.ReadAudit;
+import dev.vexelray.knowledge.wire.Audited;
 import dev.vexelray.knowledge.wire.PolicySpec;
 import dev.vexelray.knowledge.wire.RoleSpec;
 import dev.vexelray.knowledge.wire.Secure;
@@ -174,6 +176,7 @@ public final class Sessions {
     private final PeerSender<Ended> ended;
     private final PeerSender<Described> described;
     private final PeerSender<Inspected> inspected;
+    private final PeerSender<Audited> audited;
     private final PeerSender<IdBlock> blocks;
     private final PeerSender<Refused> refused;
     private final PeerSender<Streamed> streamed;
@@ -199,7 +202,8 @@ public final class Sessions {
                     PeerSender<Streamed> streamed, @Local SessionLimits limits, Sender<RunQuery> queries,
                     PeerSender<Challenge> challenges, PeerSender<Welcome> welcomes, @Local Logins logins,
                     @Local ShardVerifiers verifiers, @Local SecretEntropy entropy, @Local Auth auth,
-                    @Local Timer timer, Sender<Wake> wakes) {
+                    @Local Timer timer, Sender<Wake> wakes, PeerSender<Audited> audited) {
+        this.audited = audited;
         this.wakes = wakes;
         this.queries = queries;
         this.challenges = challenges;
@@ -312,11 +316,45 @@ public final class Sessions {
     static final String FAILED = "authentication failed";
 
     private void refuseLogin(Peer from, Session s, long id) {
+        refuseLogin(from, s, id, FAILED);
+    }
+
+    /** The mechanism a session's login began with, from its {@code mechanism:name}. */
+    private static String mechanism(Session s) {
+        return s.name.substring(0, Math.max(0, s.name.indexOf(':')));
+    }
+
+    /** Ends the session for {@code why}: {@link #FAILED} for any failed proof, so it tells a guesser nothing. */
+    private void refuseLogin(Peer from, Session s, long id, String why) {
+        String claimed = s.name == null ? "" : s.name.substring(s.name.indexOf(':') + 1);
+        shard.audit().record(claimed.isEmpty() ? "?" : claimed, null,
+                dev.vexelray.knowledge.api.security.SecurityEvent.LOGIN_REFUSED,
+                (s.name == null ? "" : mechanism(s) + ": ") + why);
         s.state = State.ENDED;
         s.waiting.clear();
         s.exchange = null;
-        s.ended = "the session ended: " + FAILED;
-        refused.send(from, new Refused(id, Specs.REFUSED, FAILED));
+        s.ended = "the session ended: " + why;
+        refused.send(from, new Refused(id, Specs.REFUSED, why));
+    }
+
+    /**
+     * Why {@code role} may not open one more session, or null: it has its {@code sessions.max} open, the tightest of
+     * its own and its roles' (A-18). Said only once its proof has passed, so it tells a guesser nothing.
+     */
+    private String full(String role) {
+        if (role.equals(Role.OWNER)) {
+            return null;
+        }
+        int max = shard.access(role).sessionsMax();
+        return max > 0 && logins.count(role) >= max
+                ? "role " + role + " has " + max + " sessions open, its most (sessions.max)" : null;
+    }
+
+    /** The most micro-commits in flight a session may have: its role's, or the engine's default (A-18). */
+    private int streamInflight(Session s) {
+        String role = s.login == null ? Role.OWNER : s.login.role();
+        int own = role.equals(Role.OWNER) ? 0 : shard.access(role).streamInflight();
+        return own > 0 ? own : limits.streamInflight();
     }
 
     /**
@@ -341,7 +379,7 @@ public final class Sessions {
                 refuseLogin(from, s, h.id());
                 return;
             }
-            in(from, s, new Logins.Login(Role.OWNER, null, base().as(Role.OWNER)));
+            in(from, s, new Logins.Login(Role.OWNER, null, base().as(Role.OWNER)), OWNER);
             welcomes.send(from, new Welcome(h.id(), Role.OWNER, ""));
             drain(s);
             return;
@@ -387,7 +425,12 @@ public final class Sessions {
             throttle.succeeded(s.name);
             ScramServer.Success yes = ok.get();
             s.held = () -> {
-                in(from, s, new Logins.Login(yes.role(), yes.token(), base().as(yes.role())));
+                String full = full(yes.role());
+                if (full != null) {
+                    refuseLogin(from, s, p.id(), full);
+                    return;
+                }
+                in(from, s, new Logins.Login(yes.role(), yes.token(), base().as(yes.role())), mechanism(s));
                 welcomes.send(from, new Welcome(p.id(), yes.role(), yes.serverFinal()));
                 drain(s);
             };
@@ -419,7 +462,8 @@ public final class Sessions {
         }
     }
 
-    private void in(Peer from, Session s, Logins.Login login) {
+    private void in(Peer from, Session s, Logins.Login login, String mechanism) {
+        shard.audit().record(login.role(), null, dev.vexelray.knowledge.api.security.SecurityEvent.LOGIN, mechanism);
         s.login = login;
         s.state = State.IN;
         logins.put(from, login);
@@ -529,13 +573,11 @@ public final class Sessions {
             if (s.txns.containsKey(b.txn())) {
                 throw new EngineException("transaction " + b.txn() + " is already open in this session");
             }
-            // Every session is untrusted until M6 (slice 5, C-12): what its client claims is not a privilege.
-            if (b.trusted() || b.trustedSnapshot() != null) {
-                throw new EngineException("a session holds no TRUSTED_CLOCK: it reads and commits at the server's"
-                        + " timestamps");
-            }
+            // What the client claims is checked against its role's privileges where the transaction begins (A-13):
+            // TRUSTED_CLOCK for a trusted one. Priority is not built (slice 6), for any session, the owner's too.
             if (b.priority()) {
-                throw new EngineException("a session holds no COMMIT_PRIORITY");
+                throw new EngineException("priority transactions are not built (slice 6): COMMIT_PRIORITY may be"
+                        + " granted, and is honoured once they are");
             }
             Txn t = engine(from).begin(Specs.options(b));
             Timestamp floor = Specs.timestamp(b.floor());
@@ -596,7 +638,7 @@ public final class Sessions {
         }
         try {
             session(from);
-            shard.settle(s.key()).whenComplete((o, x) -> {
+            shard.settle(s.key(), engine(from).role()).whenComplete((o, x) -> {
                 if (x != null) {
                     Throwable cause = x instanceof java.util.concurrent.CompletionException && x.getCause() != null
                             ? x.getCause() : x;
@@ -634,9 +676,10 @@ public final class Sessions {
             if (s.writes().isEmpty()) {
                 throw new EngineException("a micro-commit of no writes");
             }
-            if (session.streaming.get() >= limits.streamInflight()) {
-                throw new EngineException("more than " + limits.streamInflight()
-                        + " micro-commits in flight in this session (knowledge.stream.inflight)");
+            int most = streamInflight(session);
+            if (session.streaming.get() >= most) {
+                throw new EngineException("more than " + most + " micro-commits in flight in this session"
+                        + " (its role's stream.inflight, or knowledge.stream.inflight)");
             }
             Timestamp at = Specs.timestamp(s.snapshot());
             ShardEngine as = engine(from);
@@ -1078,6 +1121,17 @@ public final class Sessions {
             return;
         }
         answer(from, i.id(), inspected, () -> inspected(i, engine(from).security()));
+    }
+
+    /** A read of the security audit, which needs AUDIT_READ (A-14). */
+    @Subscribe(capacity = MAILBOX)
+    public void readAudit(ReadAudit r, Peer from) {
+        if (later(from, () -> readAudit(r, from))) {
+            return;
+        }
+        answer(from, r.id(), audited, () -> new Audited(r.id(), engine(from).security()
+                .audit(Specs.timestamp(r.from()), Specs.timestamp(r.to())).stream()
+                .map(SecuritySpecs::event).toList()));
     }
 
     static Inspected inspected(Inspect i, dev.vexelray.knowledge.api.security.Security s) {

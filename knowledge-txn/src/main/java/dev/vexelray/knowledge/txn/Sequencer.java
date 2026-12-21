@@ -94,6 +94,31 @@ public final class Sequencer {
         this.systemWriter = writer;
     }
 
+    /** Several writers as one: each's rows in order, and each told when they are durable. */
+    public static SystemWriter both(SystemWriter... writers) {
+        List<SystemWriter> all = List.of(writers);
+        return new SystemWriter() {
+            @Override
+            public boolean wants() {
+                return all.stream().anyMatch(SystemWriter::wants);
+            }
+
+            @Override
+            public List<CommitRecord.Write> take() {
+                List<CommitRecord.Write> rows = new ArrayList<>();
+                for (SystemWriter w : all) {
+                    rows.addAll(w.take());
+                }
+                return rows;
+            }
+
+            @Override
+            public void durable() {
+                all.forEach(SystemWriter::durable);
+            }
+        };
+    }
+
     /**
      * Sets what is told each published batch, in commit order, with each record's log position, after it is applied
      * and before reads at it.

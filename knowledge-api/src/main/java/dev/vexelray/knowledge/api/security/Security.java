@@ -71,4 +71,12 @@ public interface Security {
 
     /** The tokens that log in as {@code role}, by id: the role's own, or every role's with {@code ADMIN}. */
     List<TokenInfo> tokens(String role);
+
+    /**
+     * The security audit's records from {@code from} up to but not including {@code to}, oldest first (A-14): what
+     * is kept, {@code knowledge.audit.retention} long. Reading it is itself a use of {@code AUDIT_READ}.
+     *
+     * @throws AccessDenied if the role holds no {@link Privilege#AUDIT_READ}
+     */
+    List<SecurityEvent> audit(dev.vexelray.knowledge.api.Timestamp from, dev.vexelray.knowledge.api.Timestamp to);
 }

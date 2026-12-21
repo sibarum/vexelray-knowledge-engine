@@ -11,6 +11,7 @@ import dev.vexelray.knowledge.storage.store.StoreConfig;
 import dev.vexelray.knowledge.txn.SequencerConfig;
 import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.txn.FeedSettings;
+import dev.vexelray.knowledge.txn.SecurityAuditSettings;
 import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.knowledge.txn.Wakeup;
 import dev.vexelray.runtime.api.All;
@@ -75,6 +76,8 @@ public final class ShardStarter {
                                   @Setting(value = "knowledge.sequencer.maxBatch", def = "1000") int maxBatch,
                                   @Setting(value = "knowledge.feed.window", def = "5m") String feedWindow,
                                   @Setting(value = "knowledge.feed.buffer", def = "10000") int feedBuffer,
+                                  @Setting(value = "knowledge.audit.retention", def = "30d") String auditRetention,
+                                  @Setting(value = "knowledge.audit.privileges", def = "first") String auditPrivileges,
                                   All<IndexPlugin> indexes) {
         ShardSettings d = ShardSettings.defaults();
         LogConfig log = new LogConfig(logBytes, StoreConfig.DEFAULT.log().maxRecordBytes());
@@ -84,8 +87,19 @@ public final class ShardStarter {
                 s.rankClampMicros(), maxBatch, s.cacheCapacity());
         return new ShardSettings(d.clock(), store, sequencer, Durations.micros(maxOffset), Durations.micros(retention),
                 generator, d.waitMillis(), d.audit(), d.maxRows(), d.indexes(), d.vectorIndexes(), d.checkpoints(),
-                new FeedSettings(Durations.micros(feedWindow), feedBuffer))
+                new FeedSettings(Durations.micros(feedWindow), feedBuffer), auditSettings(auditRetention, auditPrivileges))
                 .withIndexes(indexes.list());
+    }
+
+    /** The security audit's settings (M6 plan A-14): {@code knowledge.audit.privileges} is {@code first} or {@code all}. */
+    static SecurityAuditSettings auditSettings(String retention, String privileges) {
+        boolean all = switch (privileges.strip()) {
+            case "first" -> false;
+            case "all" -> true;
+            default -> throw new IllegalArgumentException("knowledge.audit.privileges is first or all, not '"
+                    + privileges + "'");
+        };
+        return new SecurityAuditSettings(Durations.micros(retention), all);
     }
 
     /**

@@ -38,13 +38,13 @@ public final class Wire {
             Unembed.class, Vector.class, SpaceAt.class, Query.class, Explain.class, NextPage.class, CloseCursor.class, Commit.class,
             Abandon.class, Alter.class, Register.class, Describe.class, Ids.class, Subscribe.class, Unsubscribe.class,
             Stream.class, Reparent.class, Snapshot.class, Settle.class, Hello.class, Proof.class, Secure.class,
-            Inspect.class);
+            Inspect.class, ReadAudit.class);
 
     /** What a server sends: replies, each naming its request, and feed records. FULL (C-15). */
     public static final List<Class<? extends Record>> DOWN = List.of(Challenge.class, Welcome.class, Done.class,
             Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class, Ended.class,
             Described.class, IdBlock.class, Streamed.class, Refused.class, Changes.class, Watermark.class, FeedLost.class,
-            Inspected.class);
+            Inspected.class, Audited.class);
 
     private Wire() {
     }

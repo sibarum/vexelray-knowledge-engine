@@ -90,6 +90,8 @@
                                 <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HistoryTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HopTest</include>
+                                <include>dev/vexelray/knowledge/testkit/PrivilegeTest</include>
+                                <include>dev/vexelray/knowledge/testkit/AuditTest</include>
                                 <include>dev/vexelray/knowledge/testkit/IndexTest</include>
                                 <include>dev/vexelray/knowledge/testkit/IntegrityTest</include>
                                 <include>dev/vexelray/knowledge/testkit/QueryFuzzTest</include>
@@ -135,6 +137,8 @@
                                 <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HistoryTest</include>
                                 <include>dev/vexelray/knowledge/testkit/HopTest</include>
+                                <include>dev/vexelray/knowledge/testkit/PrivilegeTest</include>
+                                <include>dev/vexelray/knowledge/testkit/AuditTest</include>
                                 <include>dev/vexelray/knowledge/testkit/IndexTest</include>
                                 <include>dev/vexelray/knowledge/testkit/IntegrityTest</include>
                                 <include>dev/vexelray/knowledge/testkit/QueryFuzzTest</include>

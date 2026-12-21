@@ -18,13 +18,14 @@ final class DurationsTest {
         assertEquals(Duration.ofSeconds(10), Durations.parse(" 10s "));
         assertEquals(Duration.ofMinutes(5), Durations.parse("5m"));
         assertEquals(Duration.ofHours(1), Durations.parse("1h"));
+        assertEquals(Duration.ofDays(30), Durations.parse("30d"));
         assertEquals(300_000_000L, Durations.micros("5m"));
         assertEquals(500_000L, Durations.micros("500ms"));
     }
 
     @Test
     void refusesWhatIsNotADuration() {
-        for (String bad : new String[]{"", "10", "s", "-1s", "10 s", "10d", "1.5s", "99999999999999999999s"}) {
+        for (String bad : new String[]{"", "10", "s", "-1s", "10 s", "10w", "1.5s", "99999999999999999999s"}) {
             assertThrows(IllegalArgumentException.class, () -> Durations.parse(bad), bad);
         }
     }

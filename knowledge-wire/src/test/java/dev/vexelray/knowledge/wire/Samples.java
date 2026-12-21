@@ -162,6 +162,7 @@ final class Samples {
                         new PolicySpec("item", "own", "SELECT", "owner = session_role()", null, List.of("ada")), true,
                         3_600_000_000L, new VerifierSpec(new byte[]{1, 2}, 4096, new byte[32], new byte[32])),
                 new Inspect(1, 500, "grants", "ada"),
+                new ReadAudit(1, 500, new Stamp(0, 0), new Stamp(Long.MAX_VALUE, Integer.MAX_VALUE)),
                 new Challenge(1, "r=rOprNGfwEbeRWgbNEkqOxyz,s=AAAA,i=4096"),
                 new Welcome(1, "ada", "v=AAAA"),
                 new Done(1),
@@ -183,7 +184,9 @@ final class Samples {
                 new FeedLost(7, 4, s),
                 new Inspected(1, List.of(new RoleSpec("ada", true, false, List.of(), 0, 0)), List.of("staff"),
                         List.of(new GrantSpec("ada", "item", null, "SELECT")), List.of(), true,
-                        List.of(new TokenSpec("00112233445566ff", "ada", 1, 2))));
+                        List.of(new TokenSpec("00112233445566ff", "ada", 1, 2))),
+                new Audited(1, List.of(new SecurityEventSpec(new Stamp(1_000, 2), "ada", null, "login", "SCRAM-SHA-256"),
+                        new SecurityEventSpec(new Stamp(1_001, 0), "bob", "10.0.0.1", "change", "drop role eve"))));
     }
 
     /** Whether two values are the same, field by field, arrays by content: records compare arrays by identity. */

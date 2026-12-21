@@ -33,14 +33,18 @@ final class ShardSecurity implements Security {
 
     private final SecretEntropy entropy;
     private final int iterations;
+    /** Told each use of a privilege, for the audit (A-14): its engine's, which records a session's first. */
+    private final java.util.function.Consumer<dev.vexelray.knowledge.api.security.Privilege> uses;
 
-    ShardSecurity(Shard shard, String role) {
-        this(shard, role, Crypto.secretEntropy(), Passwords.ITERATIONS);
+    ShardSecurity(Shard shard, String role, java.util.function.Consumer<dev.vexelray.knowledge.api.security.Privilege> uses) {
+        this(shard, role, uses, Crypto.secretEntropy(), Passwords.ITERATIONS);
     }
 
-    ShardSecurity(Shard shard, String role, SecretEntropy entropy, int iterations) {
+    ShardSecurity(Shard shard, String role, java.util.function.Consumer<dev.vexelray.knowledge.api.security.Privilege> uses,
+                  SecretEntropy entropy, int iterations) {
         this.shard = shard;
         this.role = role;
+        this.uses = uses;
         this.entropy = entropy;
         this.iterations = iterations;
     }
@@ -126,5 +130,16 @@ final class ShardSecurity implements Security {
             throw new EngineException(role + " may not list the tokens of " + name + ": it needs ADMIN");
         }
         return shard.tokens().stream().map(CredentialCatalog.Token::info).filter(t -> t.role().equals(name)).toList();
+    }
+
+    @Override
+    public List<dev.vexelray.knowledge.api.security.SecurityEvent> audit(dev.vexelray.knowledge.api.Timestamp from,
+                                                                        dev.vexelray.knowledge.api.Timestamp to) {
+        if (!role.equals(Role.OWNER)
+                && !shard.access(role).holds(dev.vexelray.knowledge.api.security.Privilege.AUDIT_READ)) {
+            throw shard.access(role).denied("read the security audit: it needs AUDIT_READ");
+        }
+        uses.accept(dev.vexelray.knowledge.api.security.Privilege.AUDIT_READ);
+        return shard.audit().read(from, to);
     }
 }

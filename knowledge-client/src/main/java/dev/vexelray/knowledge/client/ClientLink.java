@@ -10,6 +10,8 @@ import dev.vexelray.knowledge.wire.Challenge;
 import dev.vexelray.knowledge.wire.Hello;
 import dev.vexelray.knowledge.wire.Inspect;
 import dev.vexelray.knowledge.wire.Inspected;
+import dev.vexelray.knowledge.wire.ReadAudit;
+import dev.vexelray.knowledge.wire.Audited;
 import dev.vexelray.knowledge.wire.Secure;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
@@ -135,6 +137,7 @@ public final class ClientLink {
     private final Sender<Describe> describe;
     private final Sender<Secure> secure;
     private final Sender<Inspect> inspect;
+    private final Sender<ReadAudit> readAudit;
     private final Sender<Ids> ids;
     private final Sender<Settle> settle;
     private final Sender<Stream> stream;
@@ -191,7 +194,9 @@ public final class ClientLink {
                       Sender<Register> register, Sender<Describe> describe, Sender<Ids> ids,
                       Sender<Settle> settle, Sender<Stream> stream,
                       Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe, Sender<Unsubscribe> unsubscribe,
-                      Sender<Hello> hello, Sender<Proof> proof, Sender<Secure> secure, Sender<Inspect> inspect) {
+                      Sender<Hello> hello, Sender<Proof> proof, Sender<Secure> secure, Sender<Inspect> inspect,
+                      Sender<ReadAudit> readAudit) {
+        this.readAudit = readAudit;
         this.secure = secure;
         this.inspect = inspect;
         this.hello = hello;
@@ -423,6 +428,7 @@ public final class ClientLink {
             case Describe d -> "link lost before the server answered";
             case Secure s -> "link lost: whether the security change was applied is unknown";
             case Inspect i -> "link lost before the server answered";
+            case ReadAudit r -> "link lost before the server answered";
             case Ids i -> "link lost before the server answered";
             default -> LINK_LOST;
         };
@@ -478,6 +484,7 @@ public final class ClientLink {
             case Ids r -> ids.send(r);
             case Secure r -> secure.send(r);
             case Inspect r -> inspect.send(r);
+            case ReadAudit r -> readAudit.send(r);
             default -> throw new IllegalArgumentException("not a request this client sends: " + request);
         }
     }
@@ -595,6 +602,11 @@ public final class ClientLink {
 
     @Subscribe(capacity = MAILBOX)
     public void inspected(Inspected r) {
+        complete(r.id(), r);
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void audited(Audited r) {
         complete(r.id(), r);
     }
 

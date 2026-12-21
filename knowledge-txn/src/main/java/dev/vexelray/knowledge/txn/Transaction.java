@@ -1125,7 +1125,8 @@ final class Transaction implements Txn {
                 }
             }
         }
-        CommitRequest request = new CommitRequest(shard.nextTxnId(), commit.idempotencyKey(), snapshot, stamp,
+        CommitRequest request = new CommitRequest(shard.nextTxnId(), Shard.widen(role, commit.idempotencyKey()),
+                snapshot, stamp,
                 options.trusted(), options.priority(), List.copyOf(writes.values()), List.copyOf(guardItems.values()),
                 reads, unique);
         return shard.sequencer.submit(request).whenComplete((o, e) -> shard.closed(begun));

@@ -4,7 +4,7 @@ import java.time.Duration;
 
 /**
  * A setting's duration, spelled as the runtime spells a daemon's frame: a whole number and a unit, {@code ns},
- * {@code us}, {@code ms}, {@code s}, {@code m} or {@code h} ({@code "10s"}, {@code "500ms"}).
+ * {@code us}, {@code ms}, {@code s}, {@code m}, {@code h} or {@code d} ({@code "10s"}, {@code "500ms"}).
  */
 public final class Durations {
 
@@ -34,8 +34,9 @@ public final class Durations {
             case "s" -> Duration.ofSeconds(n);
             case "m" -> Duration.ofMinutes(n);
             case "h" -> Duration.ofHours(n);
+            case "d" -> Duration.ofDays(n);
             default -> throw new IllegalArgumentException("no duration unit '" + t.substring(i) + "' in '" + text
-                    + "': ns, us, ms, s, m or h");
+                    + "': ns, us, ms, s, m, h or d");
         };
     }
 

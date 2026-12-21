@@ -30,6 +30,17 @@ public final class Logins {
     }
 
     /** The login of {@code peer}, or null if it has not logged in, or its session has ended. */
+    /** How many sessions are logged in as {@code role} (A-18's {@code sessions.max}). */
+    public int count(String role) {
+        int n = 0;
+        for (Login l : byPeer.values()) {
+            if (l.role().equals(role)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
     public Login get(Peer peer) {
         return byPeer.get(peer);
     }

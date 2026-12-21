@@ -19,7 +19,7 @@ Distribution (M8 on) is designed in throughout, and switched on afterwards.
 | [R](plans/slice-R-runtime.md) | — | The shard on `vexelray-runtime` daemons; the server runtime | ✅ Done |
 | [5](plans/slice-5-server.md) | M7, first half | The wire, sessions, the client, embedded mode, changefeeds, micro-commits | ✅ Done |
 | 6 | M7, second half | Priority transactions, asynchronous embedding versions | Not planned yet |
-| [M6](plans/slice-M6-auth.md) | M6 | Authentication and authorisation | Ruled 2026-12-20; W0 to W4 done, W5 next |
+| [M6](plans/slice-M6-auth.md) | M6 | Authentication and authorisation | Ruled 2026-12-20; W0 to W5 done, W6 next |
 
 ## Next: finishing the MVP
 

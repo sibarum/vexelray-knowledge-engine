@@ -142,6 +142,42 @@ final class LoginTest {
         }
     }
 
+    /** A-14: a login and a refused one each leave a record, which the admin reads over the wire. */
+    @Test
+    void loginsAndRefusedLoginsAreAudited() {
+        dev.vexelray.knowledge.api.Timestamp from = dev.vexelray.knowledge.api.Timestamp.ZERO;
+        ok(new SecurityChange.CreateRole(Role.user("dan")));
+        ok(new SecurityChange.SetPassword("dan",
+                Passwords.verifier("pw".toCharArray(), entropy, Passwords.MIN_ITERATIONS)));
+        try (ClientEngine dan = connect(Credentials.password("dan", "pw".toCharArray()))) {
+            reads(dan);
+        }
+        refusal(Credentials.password("dan", "wrong".toCharArray()));
+        java.util.List<dev.vexelray.knowledge.api.security.SecurityEvent> dans = admin.engine().security()
+                .audit(from, dev.vexelray.knowledge.api.Timestamp.MAX).stream()
+                .filter(e -> e.role().equals("dan")).toList();
+        assertEquals(java.util.List.of("login", "login refused"),
+                dans.stream().map(dev.vexelray.knowledge.api.security.SecurityEvent::event).toList(), dans.toString());
+        assertEquals("SCRAM-SHA-256", dans.get(0).detail(), "the mechanism");
+    }
+
+    /** A-18: a role's sessions.max, the tightest of the roles it is, refuses one more login past it. */
+    @Test
+    void aRolesSessionsMaxRefusesOneMoreLogin() {
+        ok(new SecurityChange.CreateRole(Role.group("pair").limits(0, 2)));
+        ok(new SecurityChange.CreateRole(Role.user("eve")));
+        ok(new SecurityChange.AddMember("eve", "pair"));
+        ok(new SecurityChange.SetPassword("eve",
+                Passwords.verifier("pw".toCharArray(), entropy, Passwords.MIN_ITERATIONS)));
+        try (ClientEngine one = connect(Credentials.password("eve", "pw".toCharArray()));
+             ClientEngine two = connect(Credentials.password("eve", "pw".toCharArray()))) {
+            reads(one);
+            reads(two);
+            String third = refusal(Credentials.password("eve", "pw".toCharArray()));
+            assertTrue(third.contains("sessions.max"), third);
+        }
+    }
+
     @Test
     void aDroppedRolesSessionEndsAtItsNextRequest() {
         ok(new SecurityChange.CreateRole(Role.user("bob")));

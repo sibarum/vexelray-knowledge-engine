@@ -1,7 +1,7 @@
 # Slice M6: authentication and authorisation
 
 Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 to
-W4 are done (§10); next is W5. A-22, found in W2, is ruled as built. This is M6 in
+W5 are done (§10); next is W6. A-22, found in W2, is ruled as built. This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -634,6 +634,79 @@ refusals. W4 is done.
 - **§1 item 5, "any request before the handshake ends the link"**, holds as part 2 built it: nothing runs before a
   login. A request heard first waits for the login and runs only once it succeeds, and the link ends when the client
   closes it (G4).
+
+As built in W5 (2026-12-20): privileges, limits, keys and feeds. The audit follows.
+
+- **Privileges honoured (A-13)** where a transaction begins, in `Shard.begin(options, role)`, so the engine in
+  process and a session over a link are held to one rule:
+  - A trusted transaction, or one at its own snapshot, needs `TRUSTED_CLOCK`. Without it, the refusal is
+    `AccessDenied`.
+  - `priority` is refused to every role whatever it holds, as not built (slice 6). `Sessions` refuses it to every
+    session, the owner's in-VM one too. `$owner` in process is unrestricted (A-12), as `VectorTest` uses it.
+  - The blanket refusal of trust in `Sessions` (slice 5, C-12) is gone: a session is its role now.
+  - `READ_UNCOMMITTED` may be granted, and has no isolation to use it on yet.
+- **Per-role limits (A-18):** `Access.streamInflight()` and `sessionsMax()` are the tightest set on the role or any role
+  it is a member of; 0 means none set.
+  - A session's micro-commits in flight are bounded by its role's `stream.inflight`, or
+    `knowledge.stream.inflight` if no role it is sets one.
+  - A login past its role's `sessions.max` is refused, once its proof has passed and naming the limit, since it
+    then tells a guesser nothing.
+- **Idempotency keys by role (A-17), as §6.8 has it:** the key is widened with its role, so the commit protocol and its
+  proof do not change. A role's key is its name, a 0 byte, then the client's bytes. `$owner`'s keys stay as they were,
+  so a resend across the upgrade is still known; the owner holds `ADMIN`, and nothing is kept from it.
+  - **Not as A-17 says it:** the same bytes from another role are *another key*, decided anew, rather than refused as
+    unknown. Neither can learn the other's outcome or block its resends, which is what A-17 is for, and a settle of
+    another role's key answers unknown. *As built, to be ruled.*
+- **Feeds (A-16):** a subscription to a table whose row security applies to the role is refused, as `AccessDenied`:
+  "row security on feeds is not built". The owner, and a role that owns the table or holds `ADMIN`, bypass it.
+- **Tests:**
+  - `PrivilegeTest` runs in process, on daemons, and over an in-VM client. It covers trust and priority, the
+    tightest limits, keys by role and feeds. What reads the shard (limits, settles) is skipped across a link.
+  - `LoginTest` covers `sessions.max` over TCP.
+  - `EngineTest`'s trust case now expects a session to hold `TRUSTED_CLOCK`, since over a link it is the owner or
+    an admin.
+
+The audit, also in W5 (2026-12-20). W5 is done, as one commit: the two parts share `Shard` and `Sessions`.
+
+- **`$audit` rows (A-14).**
+  - Keyed by the record's time and a sequence number, so they sort as time does.
+  - Row format 1: role, an optional peer (always absent: G2), the event and its detail.
+  - `SecurityEvent` (API) has `at`, `role`, `peer`, `event`, `detail`. The events are `login`, `login refused`,
+    `change`, `change refused` and `privilege`. A record's role is the actor's: who logged in or tried to, who made
+    the change, who used the privilege.
+- **Durability:**
+  - **A committed change's record is in the change's own commit,** so the two are durable together. A change that
+    changes nothing is not recorded.
+  - **Every other record** (a login, a refusal, a privilege's use) is queued in `SecurityAudit` and rides in the
+    sequencer's next force, as the ID generator's renewals do. A crash before that force loses it, and nothing else
+    of the event was made durable since. `Security.audit` reads the queued records too, so a record is read at once.
+- **What is recorded:**
+  - Every login, with its mechanism.
+  - Every refused login, under the role it claimed, with why as the client was told it (a failed proof stays
+    `authentication failed`; `sessions.max` says so).
+  - Every change, and every refused change with why.
+  - Each session's first use of `TRUSTED_CLOCK` (a trusted begin) and of `AUDIT_READ` (a read of the audit);
+    with `knowledge.audit.privileges=all`, every use.
+  - A use of `ADMIN` is its change's record.
+  - A session in process is an engine made by `ShardEngine.as`; the owner's engine is one session.
+- **Pruning:** `SecurityAudit.prune` is a step method, run with the compactor's step, which runs periodically.
+  - Each call queues the deletion of up to 1,000 records older than `knowledge.audit.retention` (default `30d`) on
+    the physical clock.
+  - `Durations` gains the unit `d`.
+- **Reading:** `Security.audit(from, to)` needs `AUDIT_READ`, held directly or through a role; the owner holds it.
+  - Over the wire it is `ReadAudit` (`BACKWARD`), answered with `Audited` (`FULL`) of `SecurityEventSpec`s, as §6.3
+    names it.
+  - `Requests.PRIVILEGE` names it `AUDIT_READ`.
+  - Goldens are written for the two records.
+- **Not done here:**
+  - Query `AuditRecord`s do not gain the role yet.
+  - A login to an embedded engine with credentials is not recorded.
+  - Both are W6's to pick up or the author's to drop.
+- **Tests:**
+  - `AuditTest` runs in process, on daemons and over the in-VM client. It covers one record per change in order, a
+    refused change, a first use recorded once, `AUDIT_READ` alone reading (directly or by membership), and pruning
+    and durability across restarts on a manual clock (in process).
+  - `LoginTest` checks a login and a refused one, read by the admin over TCP.
 
 ---
 

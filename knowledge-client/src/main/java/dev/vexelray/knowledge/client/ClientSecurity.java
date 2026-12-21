@@ -116,4 +116,13 @@ final class ClientSecurity implements Security {
     public List<TokenInfo> tokens(String role) {
         return read("tokens", role).tokens().stream().map(SecuritySpecs::token).toList();
     }
+
+    @Override
+    public List<dev.vexelray.knowledge.api.security.SecurityEvent> audit(dev.vexelray.knowledge.api.Timestamp from,
+                                                                        dev.vexelray.knowledge.api.Timestamp to) {
+        dev.vexelray.knowledge.wire.Audited a = link.ask(dev.vexelray.knowledge.wire.Audited.class, within,
+                id -> new dev.vexelray.knowledge.wire.ReadAudit(id, within, dev.vexelray.knowledge.wire.Specs.stamp(from),
+                        dev.vexelray.knowledge.wire.Specs.stamp(to)));
+        return a.events().stream().map(SecuritySpecs::event).toList();
+    }
 }

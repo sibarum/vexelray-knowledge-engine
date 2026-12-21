@@ -14,6 +14,7 @@ import dev.vexelray.knowledge.wire.Hello;
 import dev.vexelray.knowledge.wire.Ids;
 import dev.vexelray.knowledge.wire.Insert;
 import dev.vexelray.knowledge.wire.Inspect;
+import dev.vexelray.knowledge.wire.ReadAudit;
 import dev.vexelray.knowledge.wire.NextPage;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Query;
@@ -82,5 +83,6 @@ public final class Requests {
             Map.entry(Stream.class, "INSERT, UPDATE or DELETE by write, and CHECK (the transaction)"),
             Map.entry(Secure.class, "ADMIN, or for its own password and tokens the role itself (A-23, the catalog)"),
             Map.entry(Inspect.class, "nothing: what the role may not see is answered as absent (A-20); others'"
-                    + " tokens need ADMIN"));
+                    + " tokens need ADMIN"),
+            Map.entry(ReadAudit.class, "AUDIT_READ (A-14)"));
 }

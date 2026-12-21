@@ -138,6 +138,31 @@ public final class Access {
         return holds(Privilege.ADMIN);
     }
 
+    /**
+     * The most micro-commits a session of it may have without an outcome: the tightest set on its role or any role it
+     * is a member of, or 0 if none sets one, for the engine's default (A-18).
+     */
+    public int streamInflight() {
+        return tightest(Role::streamInflight);
+    }
+
+    /** The most sessions it may have open at once, the tightest as {@link #streamInflight()}; 0 for no limit. */
+    public int sessionsMax() {
+        return tightest(Role::sessionsMax);
+    }
+
+    private int tightest(java.util.function.ToIntFunction<Role> limit) {
+        int least = 0;
+        for (String r : roles) {
+            Role def = state.roles().get(r);
+            int l = def == null ? 0 : limit.applyAsInt(def);
+            if (l > 0 && (least == 0 || l < least)) {
+                least = l;
+            }
+        }
+        return least;
+    }
+
     /** Its role's definition, or {@code null} for {@link Role#OWNER}. */
     public Role definition() {
         return state.roles().get(role);

@@ -38,6 +38,9 @@ public final class ShardEngine implements Engine {
     private final long maxRows;
     /** The role it acts as (M6): {@code $owner}, unless made by {@link #as(String)}. */
     private final String role;
+    /** The privileges its session has used, so the audit records each one's first use (A-14). */
+    private final java.util.Set<dev.vexelray.knowledge.api.security.Privilege> used =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private ShardEngine(Shard shard, Driver driver, AutoCloseable owner) {
         this(shard, driver, owner, Role.OWNER);
@@ -139,7 +142,21 @@ public final class ShardEngine implements Engine {
      * for tests that check every path gives the same rows (slice 2 plan §8.4).
      */
     public Txn begin(TxnOptions options, Planner.Chooser chooser) {
-        return new QueryTxn(shard.begin(options, role), chooser, audit, maxRows);
+        QueryTxn t = new QueryTxn(shard.begin(options, role), chooser, audit, maxRows);
+        if (options.trusted() || options.trustedSnapshot() != null) {
+            used(dev.vexelray.knowledge.api.security.Privilege.TRUSTED_CLOCK);
+        }
+        return t;
+    }
+
+    /**
+     * Records a use of {@code p} by this engine's session (A-14): its first, or each with
+     * {@code knowledge.audit.privileges=all}. An engine made by {@link #as(String)} is one session's.
+     */
+    void used(dev.vexelray.knowledge.api.security.Privilege p) {
+        if (used.add(p) || shard.audit().settings().everyUse()) {
+            shard.audit().record(role, null, dev.vexelray.knowledge.api.security.SecurityEvent.PRIVILEGE, p.name());
+        }
     }
 
     /** A transaction at {@code snapshot}, which the shard has applied, as this engine's role: a micro-commit's. */
@@ -163,7 +180,7 @@ public final class ShardEngine implements Engine {
      */
     @Override
     public dev.vexelray.knowledge.api.security.Security security() {
-        return new ShardSecurity(shard, role);
+        return new ShardSecurity(shard, role, this::used);
     }
 
     @Override
