@@ -38,6 +38,13 @@ public final class ClientHost implements Hosts.Host {
     /** The link's transport for the suites: {@code local}, {@code tcp} or {@code uds}. */
     static final String OVER = System.getProperty("knowledge.client.over", "local");
 
+    /**
+     * Who the suites act as (M6 plan §1 item 2): {@code admin}, the admin or owner the server is made with; {@code granted},
+     * a role without {@code ADMIN} granted every table, with a permissive policy on each ({@link GrantedEngine}); or
+     * {@code granted-grants}, granted every table with row security off, for the feeds (A-16).
+     */
+    static final String AS = System.getProperty("knowledge.client.as", "admin");
+
     private static final AtomicLong NEXT = new AtomicLong();
 
     public ClientHost() {
@@ -84,6 +91,9 @@ public final class ClientHost implements Hosts.Host {
      */
     @Override
     public Engine as(Engine owner, String role) {
+        if (owner instanceof GrantedEngine g) {
+            owner = g.admin();
+        }
         Others o = OTHERS.get(owner);
         if (o == null) {
             throw new IllegalStateException("not an engine this host opened");
@@ -116,7 +126,14 @@ public final class ClientHost implements Hosts.Host {
     @Override
     public Engine open(FileIO io, ShardSettings settings) throws IOException {
         String at = address(OVER);
-        return open(io, settings, at, at).engine();
+        Engine admin = open(io, settings, at, at).engine();
+        return switch (AS) {
+            case "admin" -> admin;
+            case "granted" -> GrantedEngine.over(this, admin, true);
+            case "granted-grants" -> GrantedEngine.over(this, admin, false);
+            default -> throw new IllegalArgumentException("knowledge.client.as is admin, granted or granted-grants, not "
+                    + AS);
+        };
     }
 
     /** A new address over {@code over}, nobody's yet. */

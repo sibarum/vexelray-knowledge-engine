@@ -176,6 +176,69 @@
                             </includes>
                         </configuration>
                     </execution>
+                    <!-- M6 plan W6, §1 item 2: the suites through the client once more, as a role without ADMIN granted
+                         every table, with a permissive policy on each (GrantedEngine). The suites of roles themselves
+                         need the admin, and the feeds' are refused on a table under a policy (A-16), so they run
+                         next with the grants alone. -->
+                    <execution>
+                        <id>suites-as-a-granted-role</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <knowledge.host>ClientHost</knowledge.host>
+                                <knowledge.client.as>granted</knowledge.client.as>
+                            </systemPropertyVariables>
+                            <dependenciesToScan>
+                                <dependency>dev.vexelray.knowledge:knowledge-testkit:test-jar:tests</dependency>
+                            </dependenciesToScan>
+                            <includes>
+                                <include>dev/vexelray/knowledge/testkit/AnomalyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/BuildTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EdgeTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EngineTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EntityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GraphFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GraphTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HistoryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HopTest</include>
+                                <include>dev/vexelray/knowledge/testkit/IndexTest</include>
+                                <include>dev/vexelray/knowledge/testkit/IntegrityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/QueryFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/QueryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/ReachTest</include>
+                                <include>dev/vexelray/knowledge/testkit/RegistrationTest</include>
+                                <include>dev/vexelray/knowledge/testkit/TypedTraversalTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorIndexPluginTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorQueryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorTest</include>
+                            </includes>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>feeds-as-a-granted-role</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <knowledge.host>ClientHost</knowledge.host>
+                                <knowledge.client.as>granted-grants</knowledge.client.as>
+                            </systemPropertyVariables>
+                            <dependenciesToScan>
+                                <dependency>dev.vexelray.knowledge:knowledge-testkit:test-jar:tests</dependency>
+                            </dependenciesToScan>
+                            <includes>
+                                <include>dev/vexelray/knowledge/testkit/FeedTest</include>
+                            </includes>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
             <plugin>

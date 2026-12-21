@@ -95,14 +95,30 @@ final class Clients {
     static String run(List<String> client, String engine, String part, String phase) throws Exception {
         List<String> command = new ArrayList<>(client);
         command.addAll(List.of(engine, part, phase));
-        Process p = loggingIn(command).start();
+        return run(loggingIn(command), engine, part, phase);
+    }
+
+    /** Runs one phase as {@code b} starts it. */
+    static String run(ProcessBuilder b, String engine, String part, String phase) throws Exception {
+        Process p = b.start();
         String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        noPassword("the client", out);
         assertTrue(p.waitFor(2, TimeUnit.MINUTES), "the client did not finish");
         assertEquals(0, p.exitValue(), part + " " + phase + " on " + engine + ":\n" + out);
         String prefix = "ok " + part + " " + phase + " ";
         return out.lines().filter(l -> l.startsWith(prefix)).findFirst()
                 .orElseThrow(() -> new AssertionError("no result line for " + part + " " + phase + ":\n" + out))
                 .substring(prefix.length());
+    }
+
+    /** M6 plan §1 item 6, on the binaries: the password the server is made with, and the client logs in with, is in
+     * nothing either prints, nor in hex or base64. */
+    static void noPassword(String who, String printed) {
+        byte[] p = PASSWORD.getBytes(StandardCharsets.UTF_8);
+        for (String form : List.of(PASSWORD, java.util.HexFormat.of().formatHex(p),
+                java.util.Base64.getEncoder().withoutPadding().encodeToString(p))) {
+            assertTrue(!printed.contains(form), () -> who + " printed the password:\n" + printed);
+        }
     }
 
     /** Every part's three phases, each part on its own shard, each phase on a server started since the last. */
@@ -112,6 +128,7 @@ final class Clients {
                 try (Server s = Server.start(server, dir.resolve(part.getKey()), address(over))) {
                     assertEquals(part.getValue().get(phase - 1),
                             run(client, s.at(), part.getKey(), Integer.toString(phase)));
+                    noPassword("the server", s.output().printed());
                 }
             }
         }
@@ -171,5 +188,33 @@ final class Clients {
     private static void verify(List<String> client, String at, long lastAcked) throws Exception {
         long rows = Long.parseLong(run(client, at, "kill", "verify"));
         assertTrue(rows >= lastAcked + 1, rows + " rows, but " + (lastAcked + 1) + " were acknowledged");
+    }
+    /** The role the client binary logs in as by a token (M6 plan §1 item 9): not the admin, and with no password. */
+    static final String BY_TOKEN = "workload_service";
+
+    /**
+     * M6 plan §1 item 9: the client binary logs in by a token. The admin, from this JVM, makes a role with no password
+     * and a token for it; the binary, given only the token in its environment, runs a part's first phase as that role,
+     * which creates and owns its tables (A-22). Neither prints the token.
+     */
+    static void logsInByToken(List<String> server, List<String> client, Path dir, String over) throws Exception {
+        String part = "entities";
+        try (Server s = Server.start(server, dir.resolve("token"), address(over))) {
+            String token;
+            try (dev.vexelray.knowledge.api.Engine admin = dev.vexelray.knowledge.client.KnowledgeClient.connect(
+                    s.at(), dev.vexelray.knowledge.api.security.Credentials.password(ADMIN, PASSWORD.toCharArray()))) {
+                var security = admin.security();
+                assertTrue(security.change(new dev.vexelray.knowledge.api.security.SecurityChange.CreateRole(
+                        dev.vexelray.knowledge.api.security.Role.user(BY_TOKEN))).committed());
+                token = security.createToken(BY_TOKEN, 3_600_000_000L);
+            }
+            List<String> command = new ArrayList<>(client);
+            command.addAll(List.of(s.at(), part, "1"));
+            ProcessBuilder b = new ProcessBuilder(command).redirectErrorStream(true);
+            b.environment().put(ClientWorkload.TOKEN, token);
+            assertEquals(WorkloadTest.FOUND.get(part).getFirst(), run(b, s.at(), part, "1"));
+            String secret = token.substring(token.lastIndexOf('_') + 1);
+            assertTrue(!s.output().printed().contains(secret), "the server printed the token");
+        }
     }
 }

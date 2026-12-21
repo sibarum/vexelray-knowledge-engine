@@ -191,6 +191,15 @@ public final class ClientEngine implements Engine {
 
     // ---- the schema ----
 
+    /**
+     * Forgets the table definitions this client has read, so the next use reads them again (M6 plan W6). They are kept
+     * until this client changes the schema; an application whose schema another client changes, as a limited role
+     * whose tables an admin alters, calls this after each such change.
+     */
+    public void forgetSchema() {
+        changed();
+    }
+
     private void changed() {
         tables.clear();
         classifiers.clear();

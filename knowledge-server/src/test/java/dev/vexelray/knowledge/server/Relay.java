@@ -26,9 +26,20 @@ final class Relay implements AutoCloseable {
     private final Set<Socket> open = ConcurrentHashMap.newKeySet();
     private final AtomicInteger accepted = new AtomicInteger();
     private volatile boolean closed;
+    private final java.util.List<java.io.ByteArrayOutputStream> recorded = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final boolean recording;
 
     /** A relay to the server listening on loopback at {@code port}. */
     Relay(int port) throws IOException {
+        this(port, false);
+    }
+
+    /**
+     * A relay that, if {@code recording}, keeps every byte it carries (M6 plan §1 item 6): each connection's each
+     * direction as one stream, so what one frame holds is contiguous in it.
+     */
+    Relay(int port, boolean recording) throws IOException {
+        this.recording = recording;
         InetAddress loopback = InetAddress.getLoopbackAddress();
         listening = new ServerSocket(0, 50, loopback);
         target = new InetSocketAddress(loopback, port);
@@ -76,7 +87,16 @@ final class Relay implements AutoCloseable {
         }
     }
 
+    /** Every stream of bytes it has carried: one per connection and direction. */
+    List<byte[]> recorded() {
+        return recorded.stream().map(s -> { synchronized (s) { return s.toByteArray(); } }).toList();
+    }
+
     private void pump(Socket from, Socket to) {
+        java.io.ByteArrayOutputStream log = recording ? new java.io.ByteArrayOutputStream() : null;
+        if (log != null) {
+            recorded.add(log);
+        }
         Thread.ofPlatform().daemon().name("relay-pump").start(() -> {
             byte[] buffer = new byte[64 << 10];
             try {
@@ -84,6 +104,11 @@ final class Relay implements AutoCloseable {
                 OutputStream o = to.getOutputStream();
                 for (int n; (n = i.read(buffer)) >= 0; ) {
                     o.write(buffer, 0, n);
+                    if (log != null) {
+                        synchronized (log) {
+                            log.write(buffer, 0, n);
+                        }
+                    }
                     o.flush();
                 }
             } catch (IOException e) {

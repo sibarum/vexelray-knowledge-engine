@@ -29,6 +29,13 @@ final class ClientWorkloadTest {
     }
 
     @Test
+    void theClientLogsInByATokenOverUdsAndTcp() throws Exception {
+        for (String over : List.of("uds", "tcp")) {
+            Clients.logsInByToken(java(Server.class), java(ClientWorkload.class), dir.resolve(over), over);
+        }
+    }
+
+    @Test
     void theWorkloadPassesEmbedded() throws Exception {
         Clients.runsTheWorkloadEmbedded(java(ClientWorkload.class), dir);
     }

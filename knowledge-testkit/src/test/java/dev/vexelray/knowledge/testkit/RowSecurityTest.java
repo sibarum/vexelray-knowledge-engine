@@ -484,6 +484,94 @@ final class RowSecurityTest {
         }
     }
 
+    /**
+     * W3's deferral, run in W6: HNSW's recall against brute force over the visible rows, by selectivity, at 2,000
+     * chunks. A policy leaves half, a tenth or a hundredth visible; each of 20 queries on the index's path finds k = 10
+     * rows, and together at least 95% of the true top 10 (slice 4's bar, as {@code VectorFuzzTest} holds it).
+     */
+    @Test
+    void hnswRecallUnderAPolicyHoldsAtEachSelectivity() {
+        assertTrue(owner.register(KbSchema.INSTANCE).committed());
+        String chunk = Chunk_.TYPE.table().name();
+        ok(new SecurityChange.AddGrant(Grant.on("carol", Action.SELECT, chunk)));
+        ok(new SecurityChange.SetRowSecurity(chunk, true));
+        int n = 2_000;
+        Random rnd = new Random(11);
+        Map<Id, float[]> vectors = new HashMap<>();
+        Map<Id, Integer> seqs = new HashMap<>();
+        assertTrue(EntityTest.commit(owner, t -> {
+            Ref<Doc> d = t.newRef(Doc_.TYPE);
+            t.put(new Doc(d, "doc", null));
+            for (int seq = 0; seq < n; seq++) {
+                Ref<Chunk> c = t.newRef(Chunk_.TYPE);
+                t.put(new Chunk(c, d, "c" + seq, seq));
+                float[] v = {rnd.nextFloat() - 0.5f, rnd.nextFloat() - 0.5f, rnd.nextFloat() - 0.5f,
+                        rnd.nextFloat() - 0.5f};
+                t.embed(DocV1_.SPACE, c, Vec.float32(v), null);
+                vectors.put(c.id(), v);
+                seqs.put(c.id(), seq);
+            }
+        }).committed());
+        StringBuilder report = new StringBuilder();
+        String policy = null;
+        for (int visible : new int[]{n / 2, n / 10, n / 100}) {
+            if (policy != null) {
+                ok(new SecurityChange.DropPolicy(chunk, policy));
+            }
+            policy = "first_" + visible;
+            ok(new SecurityChange.CreatePolicy(Policy.of(chunk, policy, Action.SELECT, "(< seq " + visible + ")",
+                    null)));
+            long wanted = 0;
+            long found = 0;
+            for (int q = 0; q < 20; q++) {
+                float[] query = {rnd.nextFloat() - 0.5f, rnd.nextFloat() - 0.5f, rnd.nextFloat() - 0.5f,
+                        rnd.nextFloat() - 0.5f};
+                List<Id> best = new ArrayList<>();
+                for (Id id : vectors.keySet()) {
+                    if (seqs.get(id) < visible) {
+                        best.add(id);
+                    }
+                }
+                best.sort(Comparator.comparingDouble((Id id) -> -cosine(vectors.get(id), query)));
+                Set<String> top = new TreeSet<>();
+                best.subList(0, 10).forEach(id -> top.add(id.toString()));
+                String rel = "(project (nearest (scan " + chunk + " c) c doc@v1 cosine " + literal(query)
+                        + " 10 -) out (id c.id))";
+                try (Txn t = owner.as("carol").begin(TxnOptions.snapshot(), preferring(Physical.IndexSearch.class))) {
+                    String plan = t.explain(IrText.parseRel(rel)).toString();
+                    assertTrue(plan.contains("by hnsw"), "the index's path: " + plan);
+                    Set<String> got = cells(t.query(IrText.parseRel(rel)));
+                    assertEquals(10, got.size(), "k rows where k are visible: " + plan);
+                    assertTrue(got.stream().allMatch(id -> seqOf(id, seqs) < visible), "only visible rows: " + got);
+                    wanted += top.size();
+                    found += got.stream().filter(top::contains).count();
+                }
+            }
+            report.append(visible).append(" visible: ").append(found).append(" of ").append(wanted).append("; ");
+            assertTrue(found >= 0.95 * wanted, "HNSW recall with " + visible + " of " + n + " visible: " + found
+                    + " of " + wanted);
+        }
+        System.out.println("[row security] HNSW recall by selectivity: " + report);
+    }
+
+    private static int seqOf(String id, Map<Id, Integer> seqs) {
+        for (Map.Entry<Id, Integer> e : seqs.entrySet()) {
+            if (e.getKey().toString().equals(id)) {
+                return e.getValue();
+            }
+        }
+        return Integer.MAX_VALUE;
+    }
+
+    /** A query vector as the plan IR writes one: float32, little-endian, in base64. */
+    static String literal(float[] v) {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(v.length * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (float f : v) {
+            b.putFloat(f);
+        }
+        return "(vec float32 " + v.length + " \"" + java.util.Base64.getEncoder().encodeToString(b.array()) + "\")";
+    }
+
     @Test
     void anOutcomeIsNotChangedForTheOwner() {
         assertTrue(owner.ddl(Ddl.createTable(ITEM)).committed());

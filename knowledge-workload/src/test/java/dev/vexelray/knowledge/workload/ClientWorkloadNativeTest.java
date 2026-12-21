@@ -33,6 +33,14 @@ final class ClientWorkloadNativeTest {
         Clients.runsTheWorkload(server(), client(), dir, "tcp");
     }
 
+    /** M6 plan §1 item 9: the client binary logs in by a token, as by a password above. */
+    @Test
+    void theClientLogsInByATokenOverUdsAndTcp() throws Exception {
+        for (String over : List.of("uds", "tcp")) {
+            Clients.logsInByToken(server(), client(), dir.resolve(over), over);
+        }
+    }
+
     @Test
     void theWorkloadPassesEmbedded() throws Exception {
         Clients.runsTheWorkloadEmbedded(client(), dir);

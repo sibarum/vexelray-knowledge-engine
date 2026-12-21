@@ -1,7 +1,7 @@
 # Slice M6: authentication and authorisation
 
 Status: **ruled 2026-12-20:** drafted and its decisions ruled as recommended by the author the same day (§4). W0 to
-W5 are done (§10); next is W6. A-22, found in W2, is ruled as built. This is M6 in
+W6 are done (§10); next is W7. A-22, found in W2, is ruled as built. This is M6 in
 [architecture.md](../architecture.md) §15: built-in authentication, roles, grants, row-level security across
 queries, graph and vector, and the engine privileges (§12). It covers what is built, the decisions it needs, the order
 to build it in, and how each step is shown to be done.
@@ -707,6 +707,75 @@ The audit, also in W5 (2026-12-20). W5 is done, as one commit: the two parts sha
     refused change, a first use recorded once, `AUDIT_READ` alone reading (directly or by membership), and pruning
     and durability across restarts on a manual clock (in process).
   - `LoginTest` checks a login and a refused one, read by the admin over TCP.
+
+As built in W6 (2026-12-21): the suites as a granted role, the leak scan, latency and native. W6 is done.
+
+- **The suites as a granted role (§1 item 2).** `knowledge-server` runs the suites through the in-VM client once
+  more, as `suite_user`: a role without `ADMIN` that owns nothing and holds `TRUSTED_CLOCK` (`GrantedEngine`,
+  `-Dknowledge.client.as=granted`).
+  - The admin makes the schema. Each table a suite creates is then granted whole to the role, its row security turned
+    on, and a permissive policy made for each action (`$role.suite_user`, one comparison per row). Every read and
+    write a suite makes goes through the role, past the grant and policy checks.
+  - 22 suites give the same answers as the admin's run, the history checkers (`AnomalyTest`, `HistoryTest`) among
+    them.
+  - **Left out:** the suites of roles themselves (`GrantTest`, `PrivilegeTest`, `AuditTest`), which need `ADMIN`. And
+    `FeedTest`, since A-16 refuses a feed of a table under a policy. It runs next as the same role with the grants
+    alone (`granted-grants`).
+  - **Found, for the author: the client's table cache.** A client keeps the definitions it has read until it changes
+    the schema itself (slice 5, as built). So a role whose tables an admin alters from another client reads stale
+    definitions. Here 5 suite cases failed on it. `ClientEngine.forgetSchema()` is added, which such an
+    application calls after each change, and `GrantedEngine` calls it after each of the admin's. A client that
+    notices for itself would need the catalog's version on the wire, for example in each `Began`. That is a wire
+    change, so it is the author's call: as built, `forgetSchema`; *to be ruled*.
+- **W3's deferrals, run here:** `under` runs under the permissive policy in `HierarchyTest` above. HNSW's recall under
+  a policy at scale is `RowSecurityTest.hnswRecallUnderAPolicyHoldsAtEachSelectivity`. With 2,000 chunks and a policy
+  leaving half, a tenth and a hundredth visible, 20 queries each on the index's path return k = 10 visible rows. Recall
+  against brute force over the visible rows must be at least 95%; it was 200 of 200 at each selectivity.
+- **The leak scan (§1 item 6): `LeakTest`.**
+  - A server over loopback TCP, reached through a `Relay` that now records every byte each connection carries each
+    way. Captured as well: standard output and error, the JDK's log, the security audit, and every exception's text
+    a client is given.
+  - Over it go logins by password and by token, right and wrong, by known and unknown roles. Also a revoked token,
+    reads and writes, the security reads, a password set and a token made over the wire, and logins with those.
+  - Each of 14 secrets is searched for as its bytes, as hex in either case, and as base64 and base64url at each of
+    the three alignments. The secrets are passwords, salted passwords, tokens' secrets, and the stored verifiers'
+    `StoredKey` and `ServerKey`.
+  - 20 streams, 73,760 bytes, 21 audit records and 11 exceptions: none found. A second case checks the scan finds a
+    planted secret in every form.
+  - The server in the JVM prints nothing, so its log is also checked on the binaries: `Clients` checks every
+    workload run for the admin's password, in what the server and the client print. The token run checks for the
+    token's secret.
+  - **Found, for the author: a verifier crosses when set over the wire.** `Security.setPassword` and `createToken`
+    make the verifier at the client and send it (A-23, as built in W4), so `StoredKey` and `ServerKey` cross the
+    link. With `StoredKey` and one observed login, an eavesdropper recovers the `ClientKey` and can log in. So
+    `LeakTest` holds verifiers made in process to "never appears", and those made over the wire to "the password,
+    salted password and secret never appear". On a plain link that matters until G1 encrypts it. The default refuses
+    plain TCP off loopback, as §1 item 6 needs. §1 item 6 names the stored verifier without that exception: *as
+    built, to be ruled*. The other choice is to set a password in process or embedded only.
+- **Latency (§1 item 8, A-21): `AccessLatencyTest`, measured and not yet bounded.**
+  - Setup: two tables of 10,000 rows, granted to a role. One has row security on and a one-comparison policy every
+    row passes. Medians over three alternating rounds, on this machine:
+
+    | | in process | through the client, in-VM |
+    |---|---|---|
+    | a point read | 0.002 ms | 0.048 ms |
+    | a point read under the policy | 0.002 ms | 0.049 ms |
+    | a scan of 10,000 rows | 3.24 ms | 11.5 ms |
+    | a scan under the policy | 3.55 ms | 10.6 ms |
+
+  - A login over loopback TCP, from the client runtime's start to its first transaction, is 62.2 ms at 600,000
+    iterations and 3.0 ms at 4,096. The client's PBKDF2 is most of it, as A-21 expected.
+  - Against A-21's first guess: a point read is within it (no difference to see). A scan costs about 10% more in
+    process under the policy. A login at the default count is over the 50 ms guessed.
+  - The bounds are the author's. The test prints the numbers and checks only the answers.
+- **Native (§1 item 9).** `mvn -Pnative verify` in `knowledge-workload` builds the server binary (26.2 MB) and the client
+  binary (26.8 MB) with no reachability config, nothing under `META-INF/native-image`. `ClientWorkloadNativeTest`
+  runs the client binary against the server binary over UDS and TCP, logging in by password, as since W4. It now also
+  logs in by token: the admin makes a role with no password and a token for it, and the binary, given only
+  `KNOWLEDGE_TOKEN`, runs the entity part's first phase as that role. 8 native tests pass, in 4 min 52 s with the
+  builds.
+- **Not picked up here, so the author's to drop or place:** query `AuditRecord`s gaining the role, and a login to an
+  embedded engine with credentials being recorded (both from W5).
 
 ---
 
