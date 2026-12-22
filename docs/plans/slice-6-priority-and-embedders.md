@@ -1,0 +1,369 @@
+# Slice 6: priority transactions and asynchronous embedding versions
+
+Status: **drafted 2026-12-21; its decisions (§4) wait for the author.** This is the second half of M7 in
+[architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
+needs, the order to build it in, and how each step is shown to be done.
+
+It holds two pieces that share little code:
+
+- **Priority transactions** (architecture.md §7.3): work that must be atomic and cannot fit in the deadline X. A
+  holder of `COMMIT_PRIORITY` claims what it will write, and nobody else can write it until the transaction ends.
+  **This changes the commit protocol, so it is proved in Lean before it is built** (W0).
+- **Asynchronous embedding versions** (§5.5): a version of a semantic index filled after the entities are written, by
+  an **embedder** outside the engine, while other versions keep serving.
+
+**Drafting found four places where architecture.md cannot be built as written.** Each has a decision in §4:
+
+1. **Waiting for coverage does not help a snapshot already taken (P-13).** §5.5 has a query at *T* wait until the
+   version's coverage reaches *T*. But a vector commits *after* the edit it is computed from. A read at *T* never sees
+   it, however long it waits. The wait has to come before the snapshot is taken.
+2. **The embedder's conditional write needs no sequencer change (P-10).** Slice 5 expected one. `embed` already guards
+   the entity's row, so comparing source digests at the server's snapshot is enough, and `guards_hold` already covers
+   the race.
+3. **The changefeed is the wrong work queue for a backfill (P-9).** A feed reaches back 5 minutes. Filling a new
+   version over a large table takes hours, and an embedder that restarts would have to compare every row again.
+4. **Claims never wait, so there is no lock order to prove (P-4).** §16.1 has priority transactions claim keys in one
+   fixed order. If a claim that meets another is refused at once, no transaction waits for another, and no cycle can
+   form.
+
+---
+
+## 1. Done when
+
+All of these are green, checked by tests, not by eye:
+
+1. **The bar.** `mvn verify` on `develop` passes, including the architecture guards with this slice's rules (§9),
+   each shown red on a planted violation.
+2. **Proved first.** The Lean model has claims and the deadline's exemption, and every earlier theorem still holds.
+   The new theorems of §6.1 and §6.6 are proved. No `sorry`, only the standard axioms. `DifferentialTest` runs
+   histories with claims through the Java sequencer and the model, and they agree.
+3. **A priority transaction outlives X and commits.** While 16 writers update the same table without pause, a priority
+   transaction claims rows of it, stays open for more than 3 × X, and commits. Every write to a claimed row in that
+   time is refused, naming the claim. Writes to other rows go on. The history checkers find no anomaly.
+4. **Claims are always released:** by commit, by abort, by a lost link, by an admin ending the transaction, by its
+   greatest age, and by going over budget. After each, a normal write to a row it had claimed succeeds. After a crash
+   there are no claims, and nothing of the transaction.
+5. **Nothing changes without claims.** A lone commit and a 10,000 micro-commit stream, with no claims held, take at
+   most 1.1 times as long as before the slice, by the medians of alternating rounds (P-16).
+6. **A vector never lands on text it was not computed from.** Embedders with random delays race random edits, deletes
+   and reverts. In every snapshot of the history, each vector's digest is that of a source state its entity had when
+   the vector was committed. A planted embedder that skips the check is caught.
+7. **Coverage is sound.** Whenever the engine reports a version covered to *C*, every entity changed at or before *C*
+   has its current vector, in any snapshot taken from then on. It is checked against a brute-force reading of the
+   rows. Within one run of the engine it never falls.
+8. **An upgrade, end to end.** On a populated table under steady writes: `doc@v2` is created asynchronous, backfilled
+   by an embedder that is killed and restarted midway, made active, then made the default. Queries on `doc` are
+   answered throughout, by `v1` before the switch's timestamp and by `v2` after it. Then `v1` is retired and dropped.
+9. **Over the wire, and as a role.** 3, 4, 6 and 8 pass in process, on daemons and through a client. The embedder
+   logs in as a role that can write vectors and cannot change the text (P-12).
+10. **Native.** `mvn -Pnative verify` passes with empty reachability config. The client binary runs a priority
+    transaction and an embedder with a deterministic test model against the server binary.
+
+---
+
+## 2. Scope
+
+**In:**
+
+- **Claims** in the sequencer, the lifetime and budget of a priority transaction, and an admin's view of them.
+- **`COMMIT_PRIORITY` honoured.** M6 made it grantable.
+- **Asynchronous spaces:** the tracker of what is not yet embedded, its coverage, and the life cycle's rules for them.
+- **Embedding work:** handing it out, and taking vectors back as conditional micro-commits.
+- **An `Embedder`** in the client library: a step object that an application gives its model and drives.
+- **The wire** for all of it, and the proofs.
+
+**Out, and where it goes:**
+
+| Not in slice 6 | Where |
+|---|---|
+| Running models in the engine | Not planned (P-8, §17 Q15) |
+| Escalating a client that keeps losing (§17 Q14) | Later. The claims built here are what it would use (P-7) |
+| `SERIALIZABLE` and `READ UNCOMMITTED` (§6.5) | Not placed. M9 names only `SERIALIZABLE` across shards. The roadmap lists both without a slice, so **the MVP closes without them** unless the author places them (P-1) |
+| A commit larger than one log record (16 MiB) | Later, if migrations need it (P-6). It changes the log format |
+| Dropping a retired version automatically | Slice 4's list. It stays manual here |
+| Row security on changefeeds (§17 Q27) | Later. P-9 means embedders do not need it |
+| Claims that survive a change of leader or owner | M8 and M9. Until then a failover ends a priority transaction |
+
+---
+
+## 3. Rules that hold for the whole slice
+
+The earlier slices' rules hold unchanged. In addition:
+
+- **Nothing acknowledged is ever revoked.** A claim stops commits that have not been decided. It never undoes one.
+- **Nothing waits for a claim.** A write or a claim that meets another's claim is refused at once.
+- **The sequencer alone grants, checks and releases claims,** in its step. An earlier check may refuse sooner, but only
+  the sequencer's counts.
+- **Claims and coverage are derived or in memory.** Neither adds a file format or a log record. A crash ends every
+  priority transaction, and coverage is worked out again from the rows.
+- **The engine runs no model and calls out to none.** An embedder connects to it.
+- **Foreground writes never wait for embedding.** Creating an asynchronous version adds no read or write to a
+  commit of its entities, and one conflict only: deleting an entity whose vector was written since the snapshot (P-15).
+
+---
+
+## 4. Decisions for this slice
+
+**To be ruled by the author.** The right-hand column is the recommendation.
+
+| | Question | Recommendation |
+|---|---|---|
+| **P-1** | What slice 6 holds, and whether it closes the MVP. | **Both pieces in one slice,** priority transactions first since they need proofs. Either could ship alone. The MVP then closes without `SERIALIZABLE` and `READ UNCOMMITTED`, which are written down as unplaced. *Alternative:* two slices. |
+| **P-2** | What a priority transaction claims, and when. | **It declares claims as it begins, and its later writes claim as they are made.** `begin` takes rows, whole tables, or subtrees. The sequencer grants them all or none, and the snapshot is taken *after* the grant, so no earlier commit can conflict with them. A write outside them claims its row at that call, and is refused there if the row changed after the snapshot or is claimed. *Rejected:* refusing undeclared writes, since a cascade reaches rows its caller cannot list. |
+| **P-3** | What else must be claimed for the commit to be safe from others. Its *guards* can fail it too: the rows its references name, the range of references to a row it deletes, its tables' definitions, and its unique values. | **Two kinds of claim.** A **write** claim is on what it writes; a **hold** is on what it only relies on. Both refuse other transactions' writes. Two holds may overlap, and a write claim overlaps nothing. The engine takes the holds itself, as the writes that need them are made. So a schema change to a table is refused while a priority transaction writes to it. |
+| **P-4** | Two priority transactions want the same thing. §7.3 falls back to §6.4's ranking; §16.1 plans a fixed claiming order. | **The first to claim has it; the other is refused at once,** naming the holder. Claims arriving in one batch are taken in rank order. With no waiting there is no deadlock, so §16.1's lock-order proof is not needed. *Rejected:* letting a higher rank take claims away, which throws away hours of the holder's work. |
+| **P-5** | What a normal transaction sees when it writes a claimed row. | **A new outcome, `Claimed`,** with the rows and when the claim was made. In an open transaction the write call throws it; for a commit or micro-commit it is the outcome. It is not `Conflict`, because retrying at once cannot help. The holder's role is shown only to `ADMIN`. Reads are never refused. |
+| **P-6** | How much, and for how long. | **A budget:** at most 100,000 rows claimed (`knowledge.priority.rows`), where a table or subtree counts the rows in it; one log record's 16 MiB of writes, as for any commit; 4 priority transactions at once (`knowledge.priority.max`); and an age of 1 hour (`knowledge.priority.age`). Going over any of them aborts the transaction with a reason. Old versions are kept from its snapshot on, so the age also bounds that cost. |
+| **P-7** | Who may use it, and escalation for starved clients (Q14). | **Only holders of `COMMIT_PRIORITY`,** and only by asking (`TxnOptions.withPriority()`). Holding it does not raise the rank of a role's normal commits. **Q14 stays open:** letting any client take claims after a few conflicts lets any client block rows. It should be decided with numbers from real contention. `SNAPSHOT` isolation only; no trusted snapshot; not on micro-commit streams. |
+| **P-8** | Where models run (Q15). | **Outside the engine, as provisional.** The client library gets `Embedder`, an object with a step method that the application gives its model and drives. It owns no thread. |
+| **P-9** | How an embedder learns what to embed. §5.5 has it tail the changefeed. | **It asks the engine for work.** The engine must know what is not yet embedded to compute coverage, so it hands that out: `take(space, n)` answers entities with their source fields and a token. Backfill, catching up and restarting are then one path, with no dependence on the feed's 5 minute window. Work taken is leased for 60 s (`knowledge.embed.lease`), so two embedders share it; a lost lease costs a repeat, never a wrong vector. *Rejected:* the feed plus a snapshot, for finding 3. |
+| **P-10** | How a stale vector is refused. §5.5 makes the write conditional on the entity's version. | **Conditional on the source digest,** which slice 4 already chose for staleness. The token is the digest of the sources as they were handed out. The server compares it with the entity's sources at its own snapshot, writes the vector, and guards the entity's row as `embed` does today. An edit before the snapshot is found by the digest, and one after it by the guard. An edit to another field does not waste the work, and a text changed and changed back accepts its vector. **No protocol change.** |
+| **P-11** | Where the list of entities not yet embedded is kept. | **In memory, by a step,** worked out from the rows and vectors on open and kept current from applied commits, as the vector indexes are. Bounded (`knowledge.embed.pending`, 100,000 entities): past that it goes back to scanning in key order, so a backfill of any size fits. The cost is a scan of each asynchronous version's tables after a restart. *Rejected:* stored rows, written with each entity. They would make a foreground edit conflict with the embedder's commit. |
+| **P-12** | What an embedder's role needs. `embed` needs `UPDATE` on the entity's table today, which would let it rewrite the text. | **A new table action, `EMBED`,** which allows `embed`, `unembed` and taking work. `UPDATE` on the table still allows them too. Taking work also needs `SELECT` on the source columns, and under row security gives only rows the role sees. Coverage counts every row, so a role that cannot see them all leaves the version uncovered. |
+| **P-13** | What a query on a partly covered version does (Q16). Provisional was: wait, with a hint to accept partial results. | **Answer at once, and say how covered it is; wait only when asked.** `TxnOptions.covering("doc@v2")` waits at `begin` until everything committed before the call has its vector, and only then takes the snapshot (finding 1). It fails after the engine's wait limit, naming the coverage. Without it, a search reads what is there. A stale vector still counts, so an edited document does not vanish from search until it is embedded again. The audit record gives the coverage and how many of the results were stale. *Why not wait by default:* every search would take as long as the model, and all would fail when the embedder is down. |
+| **P-14** | When an asynchronous version may become `active` or `default`. Slice 4's check wants every entity current at one instant, which steady writes never allow. | **Once its coverage has reached the timestamp the version was created at,** which means the backfill is done. The change takes no range guards, so it does not conflict with writers. A version stays synchronous or asynchronous for good, as now. |
+| **P-15** | Backfill's load on the engine. §5.5 calls the embedder's commits low priority. | **Bounded in number, not ranked lower.** At most 256 vectors per space are out for work or being written (`knowledge.embed.inflight`). A lower rank matters only inside one batch, and an embedder's commit writes only the vector's row, so it can cost a foreground commit nothing but the deletion of that entity or an `embed` of its own. |
+| **P-16** | Latency bounds. | **Ratios, as A-21 was ruled:** item 5's 1.1. Embedding throughput with a model that costs nothing, and the time from an edit to its coverage, are measured in W6 and then bounded by the author. |
+
+---
+
+## 5. What the outside does not have yet
+
+Nothing found. The slice needs nothing new from `vexelray-runtime`, elektro-Q or intrabuf. The runtime's missing
+per-peer close (M6's G4) does not matter here: a session whose link is lost already abandons its transactions, which
+releases their claims.
+
+---
+
+## 6. Design, by component
+
+### 6.1 The proofs of claims (`proofs/`)
+
+**The model.** A `Claim` is an owner, an item (a key or a range, as `ReadItem` is) and its kind, write or hold.
+`State` gains the list of claims. Two actions are added:
+
+- `claim` grants a transaction's claims, or refuses all of them;
+- `release` drops a transaction's claims.
+
+`Commit` gains the owner of the claims it holds, if any. `judge` then goes in this order:
+
+1. The idempotency key, before `judge` as today. So a resend of a commit already decided gets its first outcome,
+   whatever is claimed now.
+2. The deadline, unless the commit is a priority transaction's.
+3. **New:** `claimed`, if a key it writes is covered by another owner's claim.
+4. Conflicts, as today. A commit accepted releases its owner's claims.
+
+**What is proved:**
+
+| Theorem | It says |
+|---|---|
+| Every theorem of `Safety`, `Batch`, `Feed`, `References` | Still holds. A claim only refuses commits, which adds nothing to the log |
+| `claims_exclusive` | No two owners' claims overlap where either is a write claim |
+| `claimed_untouched` | From grant to release, nobody else's commit writes a claimed key |
+| `claimed_commit_wins` | A commit whose writes and guards are all claimed, each unchanged since its snapshot when granted, never ends in conflict, however long it took |
+| `claim_then_snapshot` | A snapshot at or above every timestamp in the log and in flight at the grant meets that condition for claims made as it begins |
+| `resent_priority_harmless` | The deadline is what stops a commit resent after the idempotency window from applying twice, and a priority transaction has none. If it wrote anything, its own first commit conflicts with it |
+| `deadline_still_bounds` | Every commit without priority is still refused at its deadline |
+
+**A counterexample to keep:** without holds, a priority transaction's commit is refused because a row it references was
+deleted (`unheld_guard_loses`).
+
+### 6.2 Claims in the engine (`knowledge-txn`)
+
+- **`Claims`** holds them in the sequencer, under its lock: a map by key, and a sorted list of ranges per object.
+  With none held, a commit pays one comparison.
+- **Grant.** A claim request is queued like a commit and answered from the step. It checks other owners' claims and,
+  for a transaction that already has its snapshot, versions newer than that snapshot: committed, in flight, or
+  accepted in this batch. Commits and claims of one batch are taken in rank order.
+- **Begin.** The claims are granted, the sequencer publishes what was in flight, and the snapshot is taken at the
+  applied watermark after that. The budget is then counted at that snapshot, on the caller's thread, not the
+  sequencer's. A transaction over it is aborted before it is handed out.
+- **Holds** are taken where `Transaction` adds guards today: a reference's target, the range of references to a
+  deleted row, and the `$table` row. A unique index's value is held as the range of its entries, and is checked to be
+  free as the claim is granted.
+- **Writes by others.** `Transaction`'s write calls look at the claims and throw early. The sequencer checks every
+  commit again.
+- **The engine's own writes** (`$idempotency`, reserved IDs, `$audit`, backfills of indexes) are not checked. An index
+  build stamps entries at its snapshot, below any claim. An online build's catalog change is a commit, and meets the
+  hold on `$table`.
+- **Old versions.** The horizon is already the oldest open snapshot, so a priority transaction keeps what it can read.
+  A deleted row's marker must also outlive it, or a conflict could be missed. That holds by the same rule, and a test
+  checks it at an age past R.
+- **`Priorities`,** a step method, ends those past their age. The daemon that runs the compactor's step runs it.
+
+### 6.3 The API and administration (`knowledge-api`)
+
+```java
+TxnOptions options = TxnOptions.snapshot()
+        .withPriority(Claim.rows("doc", ids), Claim.table("tag"), Claim.subtree("folder", root));
+try (Txn t = engine.begin(options)) {
+    ...
+    Outcome o = t.commit(CommitOptions.none());
+}
+```
+
+- `Security.priorities()` answers the open priority transactions to `ADMIN`: role, when begun, snapshot, rows claimed,
+  bytes written. `Security.end(id)` aborts one.
+- Each priority transaction's beginning and end is recorded in `$audit`, with how it ended. A-14 records only a
+  session's first use of a privilege. These are rare and block others, so all of them are recorded.
+
+### 6.4 The tracker and coverage (`knowledge-txn`)
+
+- **Pending.** An entity is pending in an asynchronous version if it has no vector there, or a stale one. It is
+  pending **since** the commit that made it so.
+- **`Coverage`,** a step object per version, follows applied commits as the vector step does. For each it compares the
+  entity's source digest with its vector's. The sequencer only appends to its list.
+- **Covered to *C*:** the largest timestamp, at most the tracker's position, below every pending entity's since. With
+  none pending, it is the position.
+- **Scanning.** On open, on a version's creation, and when more are pending than the bound, the tracker scans the
+  tables in key order at the applied watermark. Entities past the scan's place are left for it to reach. One the scan
+  finds pending counts as pending since the beginning, because its row does not say when its sources last changed.
+  Coverage stays where it was until those are done, so it never falls; after a restart it starts from nothing.
+- **Work.** `take` gives entities from the pending list that are not leased, oldest since first, and lets the scan
+  move on as they are done. The lease is in memory.
+
+### 6.5 Vectors back in, and queries (`knowledge-txn`, `knowledge-query`, `knowledge-exec`)
+
+- **`Write.embed(table, id, space, vec, instruction, token)`** joins a micro-commit's writes. The outcome of one whose
+  token no longer matches is a new `Outcome.Stale`. An edit that slips in after the check ends it as `Conflict`, by the
+  guard. Either way the entity is still pending and is handed out again with its new text. An
+  entity deleted meanwhile is `Stale` too.
+- **The digest** stored with the vector includes the instruction, as now. The token is the digest of the sources
+  alone, 8 opaque bytes to the client.
+- **The version's life cycle** follows P-14. Nothing is enforced on the writes of its entities in any state. Work is
+  handed out while it is `building`, `active` or `default`, and refused once it is `retired`.
+- **`covering`** is checked where `Shard.begin` picks its snapshot. It takes *T* as the clock at the call, waits for a
+  coverage of at least *T*, then takes the snapshot. The wait is told by the tracker's step, and never holds the
+  `Sessions` thread.
+- **Searches** need no new path. Vectors arrive by ordinary commits, and HNSW follows them as it does today. The audit
+  line gains `covered to <C>, <n> of <k> stale`, from comparing the digests of the results only.
+
+### 6.6 The proofs of coverage (`proofs/`)
+
+`Coverage.lean`, on the commit model, with bodies as `References.lean` has them:
+
+| Theorem | It says |
+|---|---|
+| `vector_matches` | A vector committed with a matching digest and a guard on its entity is, at its commit timestamp, computed from the entity's sources at that timestamp. From `guards_hold` |
+| `coverage_sound` | If the tracker at position *A* reports *C*, then in every snapshot at or above *A*, an entity without its current vector was changed after *C* |
+| `coverage_rises` | Between scans, coverage does not fall as the log grows |
+| `late_vector_unseen` | The counterexample of finding 1: a read at *T* misses the vector of an edit at or before *T*, whatever the coverage has since become |
+
+### 6.7 The embedder (`knowledge-client`)
+
+```java
+Embedder e = Embedder.of(engine, DocV2_.TYPE, texts -> model.embed(texts));
+while (running) {
+    if (!e.step()) { pause(); }       // took work, ran the model, or sent vectors
+}
+```
+
+- `step` takes a batch, calls the model on the caller's thread, and sends the vectors on a `CommitStream`. `Stale`
+  and `Conflict` need nothing: the work comes round again.
+- An error from the model leaves the work to its lease, so it is tried again. The entity's id and the count of
+  failures are given to the application, since one text the model always refuses holds coverage back for good. The
+  application's way out is to embed it itself, or change it.
+- It works on any `Engine`, in process or over a link.
+
+### 6.8 The wire (`knowledge-wire`)
+
+- `Begin` gains the claims and the version to cover. The `priority` flag is there already.
+- New requests: `TakeWork`, `Priorities`, `EndPriority`, each with its privilege in `Requests.PRIVILEGE`, and their
+  replies.
+- `WriteSpec` gains the vector write, and `OutcomeSpec` gains `Claimed` and `Stale`. Golden payloads are written for
+  the new records and rewritten for the changed ones. No release has fixed the older forms yet.
+- A lost link abandons a priority transaction as it does any other. Its commit, if sent, is settled by its key.
+
+---
+
+## 7. Modules
+
+No new module.
+
+| Module | Changes |
+|---|---|
+| `proofs/` | Claims in `Model.lean`, `Claims.lean`, `Coverage.lean`, and `Differential.lean`'s new lines |
+| `knowledge-api` | `Claim`, `TxnOptions`, `Outcome.Claimed` and `Stale`, `Write.embed`, `Action.EMBED`, work and coverage, `Security`'s two calls |
+| `knowledge-txn` | `Claims` in the sequencer, `Priorities`, `Coverage`, holds in `Transaction`, P-14's life cycle |
+| `knowledge-query`, `knowledge-exec` | Coverage and staleness in the audit record |
+| `knowledge-shard`, `knowledge-shard-runtime` | The two steps hosted; `Sessions`' new requests |
+| `knowledge-wire`, `knowledge-client`, `knowledge-embedded` | §6.8; `Embedder` |
+| `knowledge-processor` | `synchronous = false` checked and documented; it is generated already |
+| `knowledge-testkit`, `knowledge-workload` | The checkers of §8, the upgrade scenario, the native runs |
+
+---
+
+## 8. Tests
+
+- **`DifferentialTest`** with claims, releases and priority commits in its random histories.
+- **`ClaimTest`,** on a manual clock:
+  - each way a claim ends (§1 item 4), and each limit of P-6;
+  - each kind of hold, shown needed by removing it: a referenced row deleted, a reference added to a deleted row, a
+    unique value taken, a schema change;
+  - overlaps by row, table and subtree, of write claims and holds.
+- **`PriorityHistoryTest`:** §1 item 3's run, under the history checkers.
+- **`EmbedRaceTest`:** §1 item 6, with 3 embedders. Planted: the digest check removed, and the guard removed. Each
+  must be caught.
+- **`CoverageTest`:** after random steps, the reported coverage against a reading of every row (§1 item 7), across
+  restarts, going over the bound, and a scan in progress.
+- **`UpgradeTest`:** §1 item 8.
+- **Grants:** M6's grant matrix gains `EMBED`, taking work, and the priority requests.
+- **Latency:** `CommitLatencyTest` and the stream's throughput, before and after (§1 item 5).
+
+Long runs take a size by a system property and default to about a minute.
+
+---
+
+## 9. Architecture guards (`knowledge-architecture`)
+
+1. Only `Sequencer` changes `Claims`.
+2. Every `Wire.UP` record is in `Requests.PRIVILEGE` (M6's guard 4, which covers the new ones as it stands).
+3. `Embedder` constructs no thread, executor or timer: the existing rule, with `knowledge-client` shown covered.
+
+Each new one is shown red on a planted violation.
+
+---
+
+## 10. Work order
+
+Each step ends with `mvn verify` green and a commit on `develop`.
+
+| Step | What | Shown by |
+|---|---|---|
+| **W0** | The rulings on §4. Claims in the model, `Claims.lean`, `Coverage.lean` | `lake build`, no `sorry`, standard axioms only |
+| **W1** | `Claims` in the sequencer; the deadline's exemption; `Outcome.Claimed` | `DifferentialTest` with claims; §1 item 5 |
+| **W2** | Priority transactions: begin, holds, budget, age; administration; the audit | `ClaimTest`, `PriorityHistoryTest` in process |
+| **W3** | Priority over the wire and as a role | §1 items 3 and 4 on daemons and through a client |
+| **W4** | The tracker, coverage and work; `Write.embed`; P-14's life cycle | `EmbedRaceTest`, `CoverageTest` in process |
+| **W5** | `covering`; the audit record; `EMBED`; the wire; `Embedder` | The same through a client; `UpgradeTest`; the grant matrix |
+| **W6** | Native; the embedding numbers (P-16) | §1 items 8 to 10 |
+| **W7** | architecture.md says what was built (§5.5, §6.3, §6.4, §7.3, §12.2, §15, §16.1, §17 Q14 to Q16); the MVP is closed in the roadmap | The docs say what was built |
+
+W4 needs only W0, so the two halves can be reordered if embedding is wanted first.
+
+---
+
+## 11. Risks
+
+- **The proofs may cost more than the code.** `judge` is under every theorem of the commit model. The change only adds
+  refusals, so most proofs should gain one case, but `Safety.lean` splits on the outcomes in six places, and
+  `References` and `Feed` build on it. If it fights back, claims move to a layer before `prepare`, with the
+  idempotency check proved to come first.
+- **A priority transaction blocks people.** Claiming a table stops every write to it for up to an hour. The budget,
+  the age, the admin's view and the audit are the answer. The defaults of P-6 are guesses.
+- **16 MiB is small for a migration.** 100,000 rows of more than about 160 bytes do not fit in one commit. The error
+  must say so early, as writes are made, not at commit. If real migrations hit it, commits of several log records are
+  the next step, and change the log format.
+- **Old versions pile up** behind a priority transaction, on every table and not only those it claims.
+- **One text the model refuses holds coverage back for good,** and with it `covering` and P-14's activation. The
+  embedder reports it (§6.7). A way to mark an entity as not embeddable is left until it is needed.
+- **The scan after a restart** reads every entity of each asynchronous version. Until it ends, `covering` waits.
+  Saving the tracker with the vector index's checkpoint is the fix if it is too slow.
+
+---
+
+## 12. After this slice
+
+M7 and the MVP are done: one complete node, embedded and as a server. **M8** (replication) is next. It must decide
+what a priority transaction does when its leader is lost; the claims are in the leader's memory, so as built here it
+ends. Escalation for starved clients (Q14) can use claims once there are numbers to set it by.

@@ -1133,7 +1133,7 @@ with its own plan in `docs/plans/`:
 | **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md) |
 | **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06, built by 2026-12-17 (§7.2, §8, §11.0, §11.4 and §13, *As built in slice 5*). Its latency bounds (C-16) were set 2026-12-17, at twice the measured numbers. The gateway runtime moves to M9 (its C-2) |
 | **M6** | M6: built-in authentication, roles, grants, row security, the engine privileges, a stored security audit (its A-1). Before slice 6, which needs its `COMMIT_PRIORITY` | [slice-M6-auth.md](plans/slice-M6-auth.md); ruled 2026-12-20, built by 2026-12-21 (§1, §4.4, §5.3, §12, §13, *As built in M6*). Its latency bound (A-21) was set 2026-12-21: a policy costs at most 1.5 times its absence |
-| **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | Not planned yet |
+| **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); drafted 2026-12-21, its decisions not yet ruled |
 
 | # | Milestone | Done when |
 |---|---|---|
