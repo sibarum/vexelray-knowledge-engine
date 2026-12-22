@@ -38,8 +38,12 @@ try (Engine engine = KnowledgeEmbedded.start(Path.of("data"))) {
 process (the same binary with `--runtime=shard`) and restarts it up to three times if it fails.
 
 ```
-knowledge-server --knowledge.dir=data --accept.clients.address=tcp:0.0.0.0:7400
+knowledge-server --knowledge.dir=data --accept.clients.address=tcp:127.0.0.1:7400 --init-admin=admin
 ```
+
+Every client logs in, so a server that accepts them needs an admin first: `--init-admin=<name>`, given once, makes one
+from a password read from the console or stdin. Links are not encrypted, so any TCP address beyond loopback is refused
+unless `--knowledge.listen.plaintext=true` accepts that.
 
 `--spawn.shard.in=same` runs the shard in the server's JVM instead of a child process. Addresses are
 `tcp:<host>:<port>`, `uds:<path>` or `local:<name>` (in-VM).
@@ -47,13 +51,13 @@ knowledge-server --knowledge.dir=data --accept.clients.address=tcp:0.0.0.0:7400
 **As a client:**
 
 ```java
-try (Engine engine = KnowledgeClient.connect("tcp:db.example:7400")) {
+try (Engine engine = KnowledgeClient.connect("tcp:127.0.0.1:7400", Credentials.password("admin", password))) {
     ...
 }
 ```
 
-`KnowledgeEmbedded.start` and `KnowledgeClient.connect` answer the same `Engine`, so an application moves between
-the two by changing that one call.
+`Credentials.token(...)` logs in by token. `KnowledgeEmbedded.start` and `KnowledgeClient.connect` answer the same
+`Engine`, so an application moves between the two by changing that one call.
 
 ## Modules
 
@@ -119,8 +123,8 @@ over loopback TCP).
 ## Proofs
 
 [proofs/](../proofs/README.md) is a Lean 4 + Mathlib Lake project, outside the Maven build: an executable model of the
-commit protocol, with its safety, liveness, clock, changefeed and read-your-writes proofs. A protocol change is proved
-there before it is built. From `proofs/`:
+commit protocol, with its safety, liveness, clock, changefeed, read-your-writes, claim and coverage proofs. A protocol
+change is proved there before it is built. From `proofs/`:
 
 ```
 lake exe cache get

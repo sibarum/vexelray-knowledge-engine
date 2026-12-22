@@ -378,53 +378,63 @@ others keep serving.
   (§5.1), with their own indexes. Vectors from different spaces are not comparable, so the space is part of the type:
   a query names one version (or gets the default), its query vector carries that version's key, and a mismatch is
   refused.
-- **Declared sources.** A version declares the entity types it applies to and the fields it is computed from (and,
-  if any, the edges). A change to a source field, or to the vector's instruction, makes that entity's vector in that
-  version **stale**, and each vector records the entity version it was computed from. Deriving the sources from the
-  code instead of declaring them is close to `vexelray-runtime`'s Q21.
-- **Synchronous or asynchronous, per version.** A synchronous version must be supplied in the writing transaction,
-  which fails without it; §5.4's "one commit" guarantee is about these. An asynchronous version is filled by an
-  **embedder**: a client that tails the changefeed (§11.4), computes vectors and writes them back as low-priority
-  streamed micro-commits (§7.2). The engine runs no models.
+- **Declared sources.** A version declares the entity types it applies to and the fields it is computed from. A change
+  to a source field, or to the vector's instruction, makes that entity's vector in that version **stale**. Each vector
+  records a digest of the sources and the instruction it was computed from, so an edit to another field leaves it
+  current. Deriving the sources from the code instead of declaring them is close to `vexelray-runtime`'s Q21.
+- **Synchronous or asynchronous, per version,** for good. A synchronous version must be supplied in the writing
+  transaction, which fails without it; §5.4's "one commit" guarantee is about these. An asynchronous version is filled
+  by an **embedder**: a client that asks the engine for work, computes vectors and writes them back as streamed
+  micro-commits (§7.2). The engine runs no models (§17 Q15).
+- **The engine hands out the work.** It tracks, in memory and from the rows, which entities lack a current vector. It
+  gives them out with their source fields and a token, leased for a time so that several embedders share the work.
+  Backfill, catching up and restarting are one path. An embedder does not tail the changefeed, which reaches back only
+  its window (§11.4), too short for a backfill.
 - **Stale writes are refused.** A vector is its own row (§5.1), so an edit to the entity and a vector write do not
-  collide as writes. Instead an embedder's write is conditional on the entity version it was computed from still
-  being the newest, and the sequencer checks the condition like a write conflict (§6.4): if the entity was edited
-  meanwhile, the write is refused and the entity is queued again. A vector never lands on text it was not computed
-  from, and model inference need not fit inside X, since the condition is on a version, not on a snapshot the
-  embedder holds open.
-- **Coverage.** Each asynchronous version publishes a **coverage watermark**: the timestamp up to which every row has a
-  current vector. It is separate from the index's applied watermark (§10), which says only that the log has been
-  applied. A query on a version at snapshot *T* waits for coverage ≥ *T*, like a remote index (§11.3), or with a hint
-  accepts partial results, which then report their coverage. (§17 Q16.)
-- **Life cycle:** `building` (backfill from a snapshot, then tailing the changefeed) → `active` → `default` →
-  `retired` → dropped. Making a version the default is one catalog commit at a timestamp, so every query before it
-  sees the old default and every query after sees the new one. A retired version is dropped once no snapshot inside
-  the retention window R (§7.4) can still read it.
+  collide as writes. Instead an embedder's write is conditional on its token, a digest of the sources it was given.
+  The server compares it with the entity's sources at its own snapshot, and guards the entity's row against an edit
+  after that, so the commit protocol needs nothing new. If the sources changed, the outcome is `Stale` (or `Conflict`,
+  for an edit after the check) and the entity is handed out again. A vector never lands on text it was not computed
+  from (`vector_matches`, §16.1), and model inference need not fit inside X.
+- **Coverage.** Each asynchronous version has a **coverage watermark** *C*: an entity without its current vector had its
+  sources written, or its vector removed, after *C*. It is separate from the index's applied watermark (§10), which
+  says only that the log has been applied. A search answers at once, stale vectors included, and its audit record gives
+  the coverage and how many results are stale. A transaction may instead ask, as it begins, to wait until everything
+  committed before the call is covered. The wait comes *before* the snapshot is taken: a vector commits after the edit
+  it is computed from, so a read at *T* never sees it, however long it waits (`late_vector_unseen`). (§17 Q16.)
+- **Life cycle:** `building` → `active` → `default` → `retired` → dropped. An asynchronous version may become `active`
+  once its coverage has reached its creation, which means the backfill is done. Making a version the default is one
+  catalog commit at a timestamp, so every query before it sees the old default and every query after sees the new one.
+  A retired version is dropped by hand; nothing drops it automatically.
 - **Per-version settings.** Thresholds such as entity resolution's (§5.4) and HNSW parameters are set per version,
   because similarity distributions differ between models. The audit (§11.5) records the version every vector query
   used.
 - **Cost.** Each live version stores its own vectors and indexes, so an upgrade temporarily needs the storage of both.
-  The backfill runs at a throttled rate as low-priority work, so it does not starve foreground writes.
+  The backfill is bounded by how many vectors are out for work or being written, not by a lower rank: an embedder's
+  commit writes only the vector's row, so it can cost a foreground commit nothing but the deletion of that entity or
+  an `embed` of its own.
 
-**Decided for slice 6** ([slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md), ruled
-2026-12-21). Where these differ from the list above, these hold:
+**As built in slice 6** ([slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md) §6.4 to §6.10,
+ruled 2026-12-21, built 2026-12-22):
 
-- **An embedder asks the engine for work** (its P-9), rather than tailing the changefeed. A feed reaches back only its
-  window, too short for a backfill. The engine tracks which entities are not yet embedded, in memory, from the rows
-  (P-11), and hands them out with their sources and a token.
-- **A vector write is conditional on the source digest,** not the entity's version (P-10). The server compares the
-  token with the entity's sources at its own snapshot, and the guard `embed` already takes on the entity covers an edit
-  after that. The commit protocol does not change.
-- **Waiting for coverage comes before the snapshot** (P-13). A vector commits after the edit it is computed from, so a
-  read at *T* never sees it, however long it waits. A transaction may ask at `begin` to wait until everything committed
-  before the call is covered, and then takes its snapshot. Otherwise a search answers at once, stale vectors
-  included, and its audit record gives the coverage and the stale results.
-- **An asynchronous version may become `active`** once its coverage has reached its creation (P-14). Its backfill is
-  bounded by the number of vectors in flight, not by a lower rank (P-15).
-- *Built (2026-12-22, W4), in process:* the tracker, on a step of its own; `Engine.take` and `Engine.coverage`;
-  `Write.embed`, whose outcome is `Stale` once the sources have changed; and P-14's life cycle.
-- *Built (2026-12-22, W5), in process and over a link:* `TxnOptions.covering`, whose wait holds no thread of the server's;
-  the audit line's coverage, which is of the search's own snapshot; and the client's `Embedder`, which owns no thread.
+- **In the engine:** the tracker (`Coverage`, one per version) runs in a step and a daemon of its own. `Engine.take` and
+  `Engine.coverage` ask it, `Write.embed` carries a vector and its token, and `TxnOptions.covering` waits. Over a link
+  the wait holds no thread of the server's. A role needs only `EMBED`, not `UPDATE` (§12.2).
+- **In the client:** `Embedder` is an object with a `step`, given the application's model and driven by the
+  application. It owns no thread, and works on any `Engine`, in process or over a link.
+- **Limits,** by default: 100,000 entities remembered as pending for each version (`knowledge.embed.pending`), past
+  which it scans the tables again; a lease of 60 s (`knowledge.embed.lease`); 256 vectors in flight
+  (`knowledge.embed.inflight`).
+- **After a restart** the tracker reads every entity of each asynchronous version again. Until it is done, coverage
+  starts from nothing and a transaction that asked for it waits.
+- **One text the model always refuses holds coverage back for good.** The `Embedder` reports it to the application,
+  which must embed it itself or change it.
+- **Measured** (Windows, 768 dimensions, a model that costs nothing, 192 MiB of rows flushed, medians): 17,369 vectors/s
+  in process, 14,442 through the client over in-VM and 10,976 over loopback TCP. An edit is covered about 4 ms after its
+  acknowledgement. No bound is set.
+- **Shown by:** a populated table upgraded from one version to the next under steady writes, its embedder killed and
+  restarted midway; random edits, deletes and reverts raced against embedders, every vector checked against the
+  history; coverage checked against a reading of every row; and the same natively, against the server binary.
 
 ---
 
@@ -475,7 +485,17 @@ A normal write transaction must arrive at the server, ready to commit, before **
   `now − max(X, R)` can be garbage-collected promptly. Postgres's classic problem of one long transaction blocking
   cleanup cannot happen on the normal write path.
 
-Work that cannot fit in X uses one of the other write paths (§7).
+Work that cannot fit in X uses one of the other write paths (§7). A priority transaction is exempt while it holds
+claims, and only then (§7.3).
+
+**As built** (checked 2026-12-22, slice 6 W7), two parts of this are not there:
+
+- **The client does not abort locally.** Its clock is not synchronised with the server's (§6.2), so it predicts
+  nothing. The server refuses a late commit (`DeadlineExceeded`), which is what safety needs; the client learns so only
+  then.
+- **An open transaction holds back cleanup for as long as it is open,** past X too. The horizon is the oldest open
+  snapshot, and nothing ends a normal transaction whose deadline has passed. A lost link abandons its session's, but
+  one that a live client forgets, or that runs in process, stays. §17 Q33.
 
 ### 6.4 Conflict detection and ranking
 
@@ -485,19 +505,26 @@ leader checks each written row for a version committed after the transaction's s
 1. **A committed version always wins.** If a conflicting commit is already durable, the arriving transaction loses.
    Acknowledged commits are never revoked.
 2. **Among commits pending in the same validation batch** (group commit), the winner is chosen by rank:
-   1. `COMMIT_PRIORITY` holder (§7.3) over anyone without it;
+   1. a priority transaction (§7.3) over anyone else;
    2. newer snapshot over older (rewards short transactions);
    3. earlier commit timestamp over later;
    4. trusted client over untrusted;
    5. lowest transaction id, as a deterministic final tiebreak.
-3. **The loser aborts** with a conflict error naming the rows involved. Retrying is the client's job: the engine only
-   retries automatically when the whole transaction is a single statement it can re-run itself.
+3. **The loser aborts** with a conflict error naming the rows involved. Retrying is the client's job. The design lets
+   the engine retry by itself when the whole transaction is a single statement it can run again; that is not built.
+4. **A claimed row is refused before any of this.** A commit that writes a row a priority transaction has claimed ends
+   `Claimed`, not in conflict, whatever its rank (§7.3). Rule 1 is unchanged: a claim stops commits not yet decided,
+   and never undoes one.
+
+**What is checked is more than what is written.** A commit also carries **guards**: rows and ranges it relies on, such
+as the rows its references name, refused as conflicts like its writes (§16.1). The check asks only whether each was
+written *after the snapshot*, so data flushed to files before it is not read (slice 6 §6.11).
 
 **Progress is for the system, not each client.** The deadline bounds how long a transaction lives, not how often
 its client must retry. A client whose transactions take longer from snapshot to arrival than a competitor's can lose
 every round, for any X ≥ 2 ticks (proved, §16.1). Ranking can't fix this, because a competitor in an earlier batch wins
-by rule 1 whatever the rank. The proposed fix is escalation: after a few conflicts, a retry first places write
-intents on its write set, like a priority transaction (§7.3) but bounded by X (§17 Q14).
+by rule 1 whatever the rank. The proposed fix is escalation: after a few conflicts, a retry first claims its write
+set, like a priority transaction (§7.3) but bounded by X. The claims exist; escalation is not built (§17 Q14).
 
 ### 6.5 Isolation levels
 
@@ -512,6 +539,9 @@ Chosen **per transaction**.
 
 Read tracking (the record of which rows and ranges a transaction read) is part of the transaction structure from M2,
 even though `SERIALIZABLE` lands later, so adding it is not a redesign.
+
+**As built:** `SNAPSHOT` and `READ COMMITTED`. The MVP closes without the other two, which have no slice (slice 6,
+P-1).
 
 ---
 
@@ -569,45 +599,58 @@ A bidirectional stream on one session:
   over in-VM and 5,200 over TCP. A client's stream runs at about half an in-process one. The difference is the one `Sessions` thread, which
   decodes, checks and applies every micro-commit.
 
+  Slice 6 found and fixed two causes of slowness: a read that waited for commits it had nothing to do with (§6.2; slice
+  6 §6.9), and a scan of the catalog on every call once data was flushed (slice 6 §6.11). Since the first, the same
+  measure gives 64,000 to 76,000 in process, 35,000 to 49,000 over in-VM and 15,000 to 18,000 over TCP. C-16's bounds
+  are unchanged, and far below that.
+
 ### 7.3 Priority transaction
 
-For work that must be atomic but cannot fit in X. Requires the `COMMIT_PRIORITY` privilege, granted by an admin.
-It is **pessimistic**, so nothing already acknowledged is ever revoked:
+For work that must be atomic but cannot fit in X. A holder of the `COMMIT_PRIORITY` privilege asks for one; holding it
+does not raise a role's normal commits in rank. It is **pessimistic**, so nothing already acknowledged is ever revoked:
 
-- It **claims its write set up front** by placing write intents (locks) on the rows or key ranges it will change.
-- Normal transactions that write a claimed row **fail immediately** at write time with a clear error, instead of
-  losing later at commit.
-- It is exempt from X, and holds back version cleanup for its duration. Its age and pinned versions are visible to
-  admins.
-- A **lock budget** per transaction (rows, ranges, or bytes) stops one batch from freezing a whole table. Exceeding it
-  aborts the transaction.
-- Two priority transactions that conflict fall back to the ranking in §6.4.
+- **It claims as it begins:** rows, whole tables or subtrees, all granted or none. Its snapshot is taken after the
+  grant, so no earlier commit can conflict with them. A later write outside its claims claims its row when it is made,
+  and is refused there if the row has changed since the snapshot.
+- **It also holds what it relies on:** rows its references name, references to a row it deletes, unique values and its
+  tables' definitions. Without holds, another commit could still make it fail (`unheld_guard_loses`, §16.1).
+- **Others are refused at once.** A normal write to a claimed row ends `Claimed`, at the write call or as the commit's
+  outcome, instead of losing later in conflict. Reads are never refused.
+- **The first to claim wins,** among priority transactions too, whatever their rank. Ranking decides only between claims
+  in one batch. Nothing waits for a claim, so nothing can deadlock.
+- **It is exempt from X only while it holds claims.** Once it has committed or been ended, a commit of its that arrives
+  late or again is refused at its deadline like any other. While open it holds back version cleanup.
+- **A budget** stops one from freezing the engine: how many rows it claims, how much it writes, how many are open at
+  once, and how long each may stay open. One that goes over its rows, its writes or its age is ended; one too many is
+  refused as it begins.
 
-**Decided for slice 6** ([slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md), ruled
-2026-12-21). Where these differ from the list above, these hold:
+**As built in slice 6** ([slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md) §6.1 to §6.3 and
+§6.8, ruled and built 2026-12-21), in process and over a link:
 
-- **Claims are granted all or none as it begins, and its snapshot is taken after** (its P-2), so no earlier commit can
-  conflict with them. A later write outside them claims its row when it is made.
-- **It also holds what it relies on** (P-3): rows its references name, references to a row it deletes, unique values and
-  its tables' definitions. Without holds, another commit could still make it fail.
-- **The first to claim wins** (P-4). A claim or write that meets another's claim is refused at once, whatever its
-  rank, so nothing waits and nothing can deadlock. Ranking decides only between claims in one batch.
-- **A normal write to a claimed row ends `Claimed`,** not in conflict (P-5). Reads are never refused.
-- **The budget** (P-6) is 100,000 rows, one log record (16 MiB) of writes, 4 such transactions at once, and an age of
-  1 hour, by default. Going over aborts the transaction.
-- **It is asked for, by a holder of `COMMIT_PRIORITY`** (P-7), at `SNAPSHOT` isolation. Holding the privilege does not
-  raise a role's normal commits in rank.
-- **The exemption from X lasts only while it holds claims** (as proved in W0). Once it has committed or been ended, a
-  commit of its that arrives late or again is refused at its deadline like any other.
-- **Claiming a table needs a grant to write it.** A claim of rows or a table leaves out their extensions and vectors; one
-  of a subtree includes them.
-- *Built (2026-12-21, W1 to W3):* all of this, in process and over a link, with an admin's view and a record of each in
-  `$audit`. A lost link ends one.
+- **How it is asked for:** `TxnOptions.withPriority(Claim.rows(…), Claim.table(…), Claim.subtree(…))`, at `SNAPSHOT`
+  isolation, not at a snapshot of its own choosing and not on a stream of micro-commits. Claiming a table needs a grant
+  to write it. A claim of rows or of a table leaves out their extensions and vectors; one of a subtree includes them.
+- **The budget,** by default: 100,000 rows (`knowledge.priority.rows`, where a table or subtree counts the rows in it),
+  16 MiB of writes (one log record, as for any commit), 4 open at once (`knowledge.priority.max`) and an hour
+  (`knowledge.priority.age`). 16 MiB is little for a migration: 100,000 rows of more than about 160 bytes do not fit.
+- **What ends one:** its commit, its close, its age, its budget, a lost link, or an admin (`Security.endPriority`).
+  `Security.priorities()` shows an admin the open ones, with role, age, snapshot, rows and bytes. Each one's beginning
+  and end is recorded in `$audit`. A crash ends them all, since claims are only in memory.
+- **What it costs others:** nothing measurable without claims. A lone commit takes 1.00 of what it did before, and
+  10,000 micro-commits 0.96. A write that needs a claim of its own takes about 1.5 ms, against 0.05 ms over a link when
+  its table is claimed first, so a migration should claim what it will write as it begins.
+- **Shown by:** three at a time open longer than 3 × X beside 16 writers, with no anomaly; each kind of hold shown
+  needed by taking it out; every way of ending; a link cut while one begins, writes, is idle and commits; and one from
+  the native client against the native server.
 
 ### 7.4 Read-only snapshot
 
 Reads at a fixed timestamp, never conflicts, and may run on any copy whose watermark has reached it. Old versions
 are retained for **R**, with a hard cap; a query older than that fails with a "snapshot too old" error.
+
+**As built:** old versions are kept for R, and for as long as an open transaction can read them. There is no cap and no
+"snapshot too old": a transaction reads its snapshot until it is closed, and holds back cleanup meanwhile (§6.3,
+§17 Q33).
 
 ---
 
@@ -1029,9 +1072,17 @@ External authentication is M11.
 - `COMMIT_PRIORITY` (used since slice 6) and `READ_UNCOMMITTED` are grantable, the second with nothing to use it on until `READ
   UNCOMMITTED` isolation (A-13). A stored security audit records logins, changes to roles and grants, and each
   session's use of a privilege. Recording every check is not done, since that is one per row under row security (A-14).
-- **Decided for slice 6** (its P-12, ruled 2026-12-21): a table action `EMBED` allows writing an entity's vectors and
-  taking embedding work without `UPDATE`, so an embedder's role cannot change the text. *Built 2026-12-22 (W5):* it has
-  no row policies of its own, and under row security reaches the rows the role reads.
+
+**As built in slice 6** (its P-7 and P-12, 2026-12-21 and 2026-12-22):
+
+- **`EMBED`,** a table action, allows writing an entity's vectors and taking embedding work without `UPDATE`, so an
+  embedder's role cannot change the text. `UPDATE` on the table allows both too. Taking work also needs `SELECT` on the
+  source columns. It has no row policies of its own, and under row security reaches the rows the role reads. Coverage
+  counts every row, so a role that cannot see them all leaves a version uncovered.
+- **`COMMIT_PRIORITY`** allows a priority transaction (§7.3) and nothing else. Seeing and ending others' needs `ADMIN`.
+  A refused writer is told what is claimed and since when; who holds it is for `ADMIN`.
+- **`$audit` records the beginning and end of every priority transaction,** not only a session's first use of the
+  privilege, since each one blocks others.
 
 **As built in M6** ([slice-M6-auth.md](plans/slice-M6-auth.md) §10, W0 to W6, 2026-12-20 to 2026-12-21):
 
@@ -1175,14 +1226,22 @@ with its own plan in `docs/plans/`:
 
 | Slice | Milestones | Plan |
 |---|---|---|
-| **1** | M0–M2: the single-node core, as libraries | [slice-1-single-node-core.md](plans/slice-1-single-node-core.md) |
+| **1** | M0–M2: the single-node core, as libraries | [slice-1-single-node-core.md](plans/slice-1-single-node-core.md); done 2026-11-28 |
 | **R** | The shard hosted by `vexelray-runtime` daemons (the runtime's R6), as soon as the runtime reaches R3 to R5 | [slice-R-runtime.md](plans/slice-R-runtime.md); done 2026-12-06 (§11.0, *As built in slice R*). Cluster replication, R6's second half, is M8 |
-| **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md) |
-| **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md) |
-| **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md) |
+| **2** | M3, plus foreign keys, check constraints, online index builds, hierarchies, extensions, `decimal`, arrays, `json` | [slice-2-objects-and-queries.md](plans/slice-2-objects-and-queries.md); done 2026-11-30 |
+| **3** | M4: edge entities, graph declarations, traversals (hops and bounded reach) | [slice-3-graph.md](plans/slice-3-graph.md); done 2026-11-30 |
+| **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md); done 2026-12-04 |
 | **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06, built by 2026-12-17 (§7.2, §8, §11.0, §11.4 and §13, *As built in slice 5*). Its latency bounds (C-16) were set 2026-12-17, at twice the measured numbers. The gateway runtime moves to M9 (its C-2) |
 | **M6** | M6: built-in authentication, roles, grants, row security, the engine privileges, a stored security audit (its A-1). Before slice 6, which needs its `COMMIT_PRIORITY` | [slice-M6-auth.md](plans/slice-M6-auth.md); ruled 2026-12-20, built by 2026-12-21 (§1, §4.4, §5.3, §12, §13, *As built in M6*). Its latency bound (A-21) was set 2026-12-21: a policy costs at most 1.5 times its absence |
-| **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21. It closes the MVP; single-node `SERIALIZABLE` and `READ UNCOMMITTED` (§6.5) are left unplaced (its P-1) |
+| **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21, built by 2026-12-22 (§5.5, §6.4, §7.3 and §12.2, *As built in slice 6*). It closes the MVP. No bound is set on embedding (its P-16) |
+
+**The MVP is built (2026-12-22).** Of what §6 and §7 design for one node, it closes without these, none of which has a
+slice:
+
+- `SERIALIZABLE` and `READ UNCOMMITTED` (§6.5; slice 6, P-1);
+- a client clock synchronised with the server, and with it aborting locally at the deadline (§6.2, §6.3);
+- an end to transactions left open, and "snapshot too old" (§6.3, §7.4, §17 Q33);
+- the engine retrying a single statement by itself, and escalation for a client that keeps losing (§6.4, §17 Q14).
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -1259,15 +1318,17 @@ timestamp (`forget_closed_breaks_read`), are fixed in §11.1.4.
   backfilled at its creation timestamp, below the applied watermark, is exact from its publication on, and its
   reads are stable (`Backfill.lean`, `backfill_exact`); published before the backfill finishes, it misses rows
   (`early_publish_misses`).
-- **Slice 6's proof targets, before its W1 and W4:** *Done.* The commit model has claims. They are exclusive
-  (`Claims.lean`, `claims_exclusive`), nobody writes what is claimed (`claimed_untouched`), and a commit under its
-  claims wins however long it took (`claimed_commit_wins`). Whoever holds none is still bound by X
+- **Slice 6's proof targets, before its W1 and W4:** *Done, and built since.* The commit model has claims. They are
+  exclusive (`Claims.lean`, `claims_exclusive`), nobody writes what is claimed (`claimed_untouched`), and a commit under
+  its claims wins however long it took (`claimed_commit_wins`). Whoever holds none is still bound by X
   (`deadline_still_bounds`). Without holds a priority transaction can lose (`unheld_guard_loses`). For asynchronous
   embedding versions, a guarded vector matches its entity (`Coverage.lean`, `vector_matches`), what the tracker reports
   is sound and never falls (`coverage_sound`, `coverage_rises`), and a snapshot already taken never sees a later vector
-  (`late_vector_unseen`).
+  (`late_vector_unseen`). Two limits: the model takes a digest to be the sources themselves, so a collision is outside
+  the proof, and it follows one commit at a time, where the tracker follows batches. That difference hid a fault the
+  full build found (slice 6 §6.6).
 - **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
-  histories through both and compare.
+  histories through both and compare, with claims, releases and guards among them.
 - **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's
   processor already has the graph and can refuse such a cycle at compile time. Priority transactions' claims
   never wait, since one that meets another is refused at once, so they need no lock order (slice 6, P-4).
@@ -1342,14 +1403,17 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 14. **Per-client starvation (§6.4).** Escalate a repeatedly conflicting retry to a short pessimistic transaction
     with write intents? After how many conflicts, and does it need a privilege? *Left open by slice 6 (2026-12-21, its
     P-7):* its claims are the mechanism, but letting any client claim after a few conflicts lets any client block rows,
-    so it waits for numbers from real contention.
+    so it waits for numbers from real contention. The claims are built (2026-12-21); a client that keeps losing can be
+    given `COMMIT_PRIORITY` meanwhile.
 15. **Embedders (§5.5).** External clients only, or an engine-hosted runtime kind that runs models? *Provisional:
     external clients on the changefeed; the engine runs no models.* *Decided (2026-12-21, slice 6, its P-8 and P-9):*
-    external clients only. They ask the engine for work rather than tail the changefeed.
+    external clients only. They ask the engine for work rather than tail the changefeed. *Built in slice 6
+    (2026-12-22):* `Engine.take`, and the client library's `Embedder`, which runs the application's model.
 16. **Queries on a partly covered embedding version (§5.5).** Wait for coverage, return partial results with their
     coverage, or fall back to the default version? *Provisional: wait, with a hint to accept partial results.*
     *Decided (2026-12-21, slice 6, its P-13), the other way round:* answer at once and report the coverage, and wait
-    only when asked, before the snapshot is taken.
+    only when asked, before the snapshot is taken. *Built in slice 6 (2026-12-22):* `TxnOptions.covering`, and the audit
+    record's coverage and stale results.
 17. **Entity ID layout (§3.4).** *Decided:* 96 bits now, widened to 128 by zero-padding with existing IDs kept
     verbatim. *Provisional:* the bit allocation in §3.4's table; when to widen (a generator or classifier count
     nearing its limit), and whether a database widens all at once or reads both widths for a time.
@@ -1464,6 +1528,12 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
 32. **What the audit leaves out (§12.2).** M6's A-14 records logins, refusals, changes and privileges' first use in
     `$audit`. *Left open by M6 (2026-12-21):* query `AuditRecord`s do not carry the role yet, and a login to an
     embedded engine with credentials is not recorded.
+33. **Transactions left open (§6.3, §7.4).** An open transaction keeps every version its snapshot can read, on every
+    table, for as long as it is open. A priority transaction has its age, and a lost link abandons its session's, but
+    nothing ends a normal one that a live client forgot, though past X it can no longer commit a write. *Found by
+    slice 6 W7 (2026-12-22), by reading the code.* *Open:* end it at X, which would cut off long reads; keep it from
+    holding back cleanup past the cap on R and fail its reads with "snapshot too old", as §7.4 designs; or only show
+    open transactions to an admin.
 
 ---
 

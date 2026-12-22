@@ -1,10 +1,8 @@
 # Slice 6: priority transactions and asynchronous embedding versions
 
-Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0
-(the proofs), W1 (claims in the sequencer), W2 (priority transactions in process), W3 (over the wire, as a role), W4
-(coverage, embedding work and conditional vectors, in process), W5 (waiting for coverage, `EMBED`, the same over the
-wire, and the `Embedder`) and W6 (native, and the embedding numbers, §6.10) are done, and so is the fix of the slowdown W6 found (§6.11);
-next is W7. This is the second half of M7 in
+Status: **done 2026-12-22.** Drafted and its decisions ruled as recommended by the author on 2026-12-21 (§4); W0 to W7
+built by the next day (§10), with the fix of a slowdown W6 found (§6.11). The bounds P-16 leaves to the author, on
+embedding, are not set. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -632,6 +630,26 @@ Each step ends with `mvn verify` green and a commit on `develop`.
 
 W4 needs only W0, so the two halves can be reordered if embedding is wanted first.
 
+**As built in W7** (2026-12-22): the docs say what was built. Slice 6 is done, and with it the MVP.
+
+- **architecture.md** §5.5 and §7.3 now describe the design as it was ruled and built, where they had the older one with
+  corrections beneath. §6.3 to §6.5, §7.4, §12.2, §15, §16.1 and §17 Q14 to Q16 say what is there.
+- **§1, item by item:** 1 and 10 by `mvn -Pnative verify` on the commit before this step (1,100 run, 0 failed, 26
+  skipped), and §9's guards; 2 by `lake build`, `AxiomCheck` and `DifferentialTest`, run again for this step; 3 by
+  `PriorityHistoryTest`; 4 by `ClaimTest` and `PriorityLinkTest`; 5 by §6.2's figures; 6 by `EmbedRaceTest`; 7, as
+  §6.6 reworded it, by `CoverageTest`; 8 by `UpgradeTest`; 9 by those suites on daemons, through a client and as a role,
+  save that `ClaimTest` runs two of its tests in process only (§6.8).
+- **Found: four parts of §6 and §7 were never built,** and architecture.md did not say so: the client's own clock and
+  its local abort at the deadline; the engine's retry of a single statement; the cap on old versions with "snapshot too
+  old", which only the roadmap listed; and an end to a transaction left open. The last makes a sentence of §6.3 untrue
+  as built, since a forgotten transaction does hold back cleanup. Each is now written where it is designed, in §15 and
+  in the roadmap, and the last is §17 Q33.
+- **Found: `DifferentialTest` is skipped by `mvn verify`,** which has no Lean toolchain to give it, and CI only runs the
+  model on one history. So a change to the sequencer must run it by hand ([building.md](../building.md#proofs)). Run
+  for this step, on §6.11's sequencer, 2,000 histories agree.
+- **features.md, building.md and the README** gained what M6 and this slice built. The server and client commands in
+  building.md were from before logins, and would have been refused.
+
 ---
 
 ## 11. Risks
@@ -655,6 +673,7 @@ W4 needs only W0, so the two halves can be reordered if embedding is wanted firs
 
 ## 12. After this slice
 
-M7 and the MVP are done: one complete node, embedded and as a server. **M8** (replication) is next. It must decide
+M7 and the MVP are done: one node, embedded and as a server, without what architecture.md §15 lists. **M8**
+(replication) is next. It must decide
 what a priority transaction does when its leader is lost; the claims are in the leader's memory, so as built here it
 ends. Escalation for starved clients (Q14) can use claims once there are numbers to set it by.

@@ -15,9 +15,11 @@ JPA rather than JDBC, builds natively with no reflection, and runs embedded, as 
   every machine; flat search and HNSW; several embedding versions per space.
 - **Queries that mix all three.** Filter, join, group, traverse and rank by meaning in one query, at one snapshot.
 - **Real transactions.** Hybrid-logical-clock snapshots, optimistic commits with conflict ranking, a deadline that
-  stops long transactions starving, idempotent retries, synchronous or asynchronous commits.
-- **Embedded or remote, same API.** `KnowledgeEmbedded.start(dir)` or `KnowledgeClient.connect(address)`. A lost link
-  loses nothing.
+  stops long transactions starving, priority transactions for work that cannot meet it, idempotent retries, synchronous
+  or asynchronous commits.
+- **Secured by row.** Roles, grants and row policies hold for queries, graph hops and vector search alike.
+- **Embedded or remote, same API.** `KnowledgeEmbedded.start(dir)` or `KnowledgeClient.connect(address, credentials)`. A
+  lost link loses nothing.
 - **Streams.** Changefeeds with watermarks, and pipelined micro-commits for bulk and sync-heavy work.
 - **Native-image first.** Every deployable builds with GraalVM `native-image` and empty reachability config.
 - **Proved, then built.** The commit protocol is modelled and proved in Lean 4, and the Java is tested against the model.
@@ -51,9 +53,9 @@ More in [Queries](docs/queries.md).
 
 ## Status
 
-The single-node engine is built: storage, transactions, entities, queries, graph, vectors, the server, the client and
-embedded mode. Authentication and priority transactions finish the MVP; replication and sharding follow. See the
-[roadmap](docs/roadmap.md).
+The single-node engine, the MVP, is built: storage, transactions, entities, queries, graph, vectors, the server, the
+client, embedded mode, authentication and authorisation, priority transactions and asynchronous embeddings. Replication
+and sharding follow. See the [roadmap](docs/roadmap.md) for those, and for what the MVP leaves out.
 
 | Slice | What | |
 |---|---|---|
@@ -63,8 +65,9 @@ embedded mode. Authentication and priority transactions finish the MVP; replicat
 | 4 | Vectors | ✅ |
 | R | The shard on `vexelray-runtime` daemons | ✅ |
 | 5 | Server, client, embedded, changefeeds, micro-commits | ✅ |
-| M6, 6 | Auth; priority transactions and asynchronous embeddings | Next |
-| M8–M11 | Replication, sharding, index nodes, external auth | Later |
+| M6 | Authentication, roles, grants, row security | ✅ |
+| 6 | Priority transactions and asynchronous embeddings | ✅ |
+| M8–M11 | Replication, sharding, index nodes, external auth | Next |
 
 ## Documentation
 

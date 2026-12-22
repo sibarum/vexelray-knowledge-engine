@@ -8,6 +8,7 @@ the design and to the slice plan that built it. What is not built yet is in the 
 - [Graph](#graph)
 - [Vectors](#vectors)
 - [Transactions](#transactions)
+- [Authentication and authorisation](#authentication-and-authorisation)
 - [Storage](#storage)
 - [Deployment: embedded, server and client](#deployment-embedded-server-and-client)
 - [Streams: changefeeds and micro-commits](#streams-changefeeds-and-micro-commits)
@@ -108,7 +109,8 @@ interface DocV1 {}
 | Recall | At least 0.95 against flat search on embedding-like data, held by tests |
 
 Queries: `Nearest` (the *k* best) and `Similarity` (a score usable in filters and sorts), in the typed API and the IR.
-Design: [architecture.md §5](architecture.md#5-vector-model). Built in [slice 4](plans/slice-4-vectors.md).
+Design: [architecture.md §5](architecture.md#5-vector-model). Built in [slice 4](plans/slice-4-vectors.md), and the
+asynchronous versions in [slice 6](plans/slice-6-priority-and-embedders.md).
 
 ## Transactions
 
@@ -120,14 +122,31 @@ commit.
 | Isolation | `SNAPSHOT` (default) and `READ COMMITTED`, per transaction. Read sets are recorded for `SERIALIZABLE` later |
 | Commit modes | Synchronous (returns when durable) or asynchronous (a commit future that reports every failure) |
 | Conflicts | A committed version always wins; within a group commit, a fixed ranking picks the winner |
-| Deadline X | A write transaction must reach commit within X (10 s) of its snapshot, so none starves and old versions are cleaned promptly |
-| Read retention R | Old versions kept 5 min for snapshot reads |
+| Deadline X | A write transaction must reach commit within X (10 s) of its snapshot, so none starves |
+| Priority transactions | For atomic work that cannot fit in X, with the `COMMIT_PRIORITY` privilege: it claims rows, tables or subtrees as it begins (`TxnOptions.withPriority`), and other writes to them are refused at once as `Claimed`. Bounded in rows, bytes, number and age; an admin sees and can end them |
+| Read retention R | Old versions kept 5 min for snapshot reads, and for as long as an open transaction can read them |
 | Idempotency keys | A resent commit is applied once and answered with its first outcome |
 | Trusted timestamps | Honoured within `[now − X, now + max_offset]`, never rewriting what a read has already seen (the timestamp cache) |
 | Read-your-writes | A client's next read never sees below its own last commit |
 
-Design: [architecture.md §6–§8](architecture.md#6-time-versions-and-conflicts). The commit protocol is modelled and
+Design: [architecture.md §6–§8](architecture.md#6-time-versions-and-conflicts). Priority transactions were built in
+[slice 6](plans/slice-6-priority-and-embedders.md). The commit protocol is modelled and
 proved in [Lean](../proofs/README.md).
+
+## Authentication and authorisation
+
+| Feature | Notes |
+|---|---|
+| Logins | By password (SCRAM-SHA-256) or token, neither sent over the link. Every client logs in; an embedded engine acts as the owner unless given credentials |
+| Roles and grants | Roles, memberships, and grants on tables and columns. A table belongs to the role that created it. What a role may not see answers as absent |
+| Row security | Policies written as expressions over the row and the session, enforced under every query, hop and vector search alike |
+| Embedding | `EMBED` on a table lets a role write vectors and take embedding work without being able to change the text |
+| Privileges | `ADMIN`, `COMMIT_PRIORITY`, `TRUSTED_CLOCK`, `AUDIT_READ` |
+| Audit | Logins, changes to roles and grants, uses of privileges, and every priority transaction, stored and readable |
+
+Links are not encrypted yet, so the server refuses TCP beyond loopback unless told to accept it. Design:
+[architecture.md §12](architecture.md#12-authentication-and-authorisation). Built in
+[slice M6](plans/slice-M6-auth.md).
 
 ## Storage
 
@@ -147,7 +166,7 @@ compactor, index builder, vector step, coverage) is a daemon parked until work w
 |---|---|
 | Embedded | `KnowledgeEmbedded.start(dir)`: the server and its shard in the application's JVM, over the in-VM transport |
 | Server | The `knowledge-server` binary: a server runtime that spawns its shard (as a child process by default) and restarts it if it dies |
-| Client | `KnowledgeClient.connect("tcp:host:port")` (or `uds:<path>`): the same `Engine` interface as embedded |
+| Client | `KnowledgeClient.connect("tcp:host:port", credentials)` (or `uds:<path>`): the same `Engine` interface as embedded |
 
 An application cannot tell a client from the engine in process, except by latency. Over the client a read costs about
 0.04 ms more in-VM and 0.07 ms more over loopback TCP. A lost link loses nothing: the client settles each commit whose
@@ -162,8 +181,8 @@ outcome it missed by its idempotency key, so every commit applies at most once a
   window, then goes live with no gap or repeat at the seam.
 - **Streamed micro-commits** (`Engine.stream`): small independent commits, pipelined without waiting for each outcome,
   each with an idempotency key. Up to 1,000 in flight per session. New IDs come from blocks the session leases, so an
-  insert needs no round trip. One stream reaches about 22,000–31,000 commits/s in process and 9,000–18,000 through the
-  client.
+  insert needs no round trip. One stream reaches about 64,000–76,000 one-row commits/s in process, 35,000–49,000 through
+  the client in-VM and 15,000–18,000 over loopback TCP.
 
 Design: [architecture.md §7.2, §11.4](architecture.md#72-streamed-micro-commits-fast-progressive-commit).
 
@@ -179,9 +198,9 @@ An architecture-guard module enforces these, and each guard is shown red on a pl
 
 ## How it is checked
 
-- **Proofs:** a Lean 4 model of the commit protocol, with safety, liveness, clock, changefeed and read-your-writes
-  proofs, and no `sorry`. The Java sequencer and feed are checked against the model by differential tests. See
-  [proofs/](../proofs/README.md).
+- **Proofs:** a Lean 4 model of the commit protocol, with safety, liveness, clock, changefeed, read-your-writes, claim
+  and coverage proofs, and no `sorry`. The Java sequencer and feed are checked against the model by differential tests.
+  See [proofs/](../proofs/README.md).
 - **Crash suites:** faults injected into file operations through a fault-injecting `FileIO`, and real kills of native binaries mid-write.
 - **Anomaly suites:** concurrent workloads checked by history checkers for lost updates and inconsistent snapshots.
 - **Fuzzers:** query, graph and vector fuzzers check every plan against naive evaluators, under churn and across

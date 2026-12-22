@@ -5,8 +5,9 @@ Where the engine stands and what comes next. Milestones are defined in
 decisions, its work order and what it left for later. Open design questions are in
 [architecture.md §17](architecture.md#17-open-questions).
 
-The **MVP is M0–M7**: a complete single-node engine, embedded and as a server, with the full transaction model.
-Distribution (M8 on) is designed in throughout, and switched on afterwards.
+The **MVP is M0–M7**, a single-node engine, embedded and as a server, and it is **built (2026-12-22)**. What it closes
+without is in [architecture.md §15](architecture.md#15-milestones) and listed below. Distribution (M8 on) is designed in
+throughout, and switched on afterwards.
 
 ## Status
 
@@ -18,19 +19,13 @@ Distribution (M8 on) is designed in throughout, and switched on afterwards.
 | [4](plans/slice-4-vectors.md) | M5 | Embedding versions, scoring modes, flat search and HNSW | ✅ Done |
 | [R](plans/slice-R-runtime.md) | — | The shard on `vexelray-runtime` daemons; the server runtime | ✅ Done |
 | [5](plans/slice-5-server.md) | M7, first half | The wire, sessions, the client, embedded mode, changefeeds, micro-commits | ✅ Done |
-| [6](plans/slice-6-priority-and-embedders.md) | M7, second half | Priority transactions, asynchronous embedding versions | Ruled 2026-12-21; the proofs (W0), priority transactions (W1 to W3) and asynchronous versions with their embedders (W4, W5), native and the numbers (W6) are done, and so is the slowdown W6 found once data is flushed; next is W7 |
+| [6](plans/slice-6-priority-and-embedders.md) | M7, second half | Priority transactions, asynchronous embedding versions | ✅ Done |
 | [M6](plans/slice-M6-auth.md) | M6 | Authentication and authorisation | ✅ Done |
 
-## Next: finishing the MVP
+## Next: distribution
 
-**Slice 6: the rest of M7** (M6, whose `COMMIT_PRIORITY` it needs, is done)
-- **Priority transactions** ([§7.3](architecture.md#73-priority-transaction)): pessimistic write intents,
-  claimed as it begins; exempt from the deadline X, with a lock budget. A commit protocol change, so proved in Lean first (done).
-- **Asynchronous embedding versions** ([§5.5](architecture.md#55-embedding-versions-and-upgrades)): external embedders
-  that ask the engine for work and write vectors back with micro-commits; stale-refusing conditional writes; a
-  coverage watermark per version.
-
-## After the MVP: distribution
+M8 has no plan yet. It must decide, among other things, what a priority transaction does when its shard's leader is
+lost: its claims are in the leader's memory, so as built it ends.
 
 | # | Milestone | What |
 |---|---|---|
@@ -47,7 +42,11 @@ The rule that limits distribution: **never worse than a single shard**
 | Area | Item |
 |---|---|
 | Transactions | `SERIALIZABLE` (read sets are already recorded) and `READ UNCOMMITTED` |
-| Transactions | Escalating a repeatedly conflicting client to a short pessimistic transaction (§17 Q14) |
+| Transactions | Escalating a repeatedly conflicting client to a short pessimistic transaction (§17 Q14); its claims are built |
+| Transactions | An end to transactions left open, which hold back version cleanup (§17 Q33) |
+| Transactions | A client clock synchronised with the server, so a client aborts locally at the deadline (§6.2, §6.3) |
+| Transactions | The engine retrying a single statement by itself after a conflict (§6.4) |
+| Transactions | Commits larger than one log record (16 MiB), if migrations need them; a log format change |
 | Types | `int2`, `float4`, `date`, `time`, `timestamptz`, `interval`; binary (1-bit) vectors; custom types |
 | Queries | Typed grouping and tuple results; planner statistics; subqueries |
 | Queries | Explicit "snapshot too old" for snapshot reads past the retention R |
@@ -56,6 +55,9 @@ The rule that limits distribution: **never worse than a single shard**
 | Vectors | Similarity plugins and native element formats (§17 Q25, levels 2 and 3) |
 | Vectors | SIMD kernels, held to the fixed reduction order (§17 Q6, Q13) |
 | Vectors | Index builds and checkpoints in bounded pieces; streamed index files |
+| Vectors | Dropping a retired embedding version automatically; marking an entity as not embeddable |
+| Vectors | Saving how far an asynchronous version is covered, so a restart need not read every entity again |
+| Storage | A cache of decoded blocks, with a size; range scans that skip segments (slice 6 §6.11) |
 | Storage | Compaction that removes a dropped table's data; cleanup of expired idempotency keys |
 | Storage | A columnar in-memory layout for hot data (§17 Q12) |
 | Operations | Progress of online index builds; stored audit records |
