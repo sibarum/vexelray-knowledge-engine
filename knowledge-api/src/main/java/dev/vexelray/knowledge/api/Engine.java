@@ -100,6 +100,29 @@ public interface Engine extends AutoCloseable {
     /** The embedding space's definition now, in its state now, if it exists. */
     Optional<EmbeddingDef> embedding(String key);
 
+    /**
+     * Hands out at most {@code n} entities that lack their current vector in the asynchronous version {@code space}, the
+     * longest without first (architecture.md §5.5). The caller runs its model on their sources and sends each vector back
+     * with {@link Write#embed}, on a {@link #stream}. What is handed out is kept from other callers for 60 s
+     * ({@code knowledge.embed.lease}), and then handed out again; at most 256 per version are out at once
+     * ({@code knowledge.embed.inflight}). Empty if nothing is waiting: more may come with the next write.
+     *
+     * <p>It needs {@code SELECT} on the version's source columns and {@code UPDATE} on its tables. Under row security it
+     * gives only rows the role may read and write; the others stay without a vector until someone who may takes them.
+     *
+     * @param space the version's key, such as {@code doc@v2}
+     * @throws EngineException if there is no such version, it is synchronous or retired, or, until slice 6's W5, over a
+     *                         link
+     */
+    java.util.List<dev.vexelray.knowledge.api.vector.EmbedWork> take(String space, int n);
+
+    /**
+     * How far the asynchronous version {@code space} is filled.
+     *
+     * @throws EngineException as {@link #take} throws
+     */
+    dev.vexelray.knowledge.api.vector.CoverageInfo coverage(String space);
+
     @Override
     void close();
 }

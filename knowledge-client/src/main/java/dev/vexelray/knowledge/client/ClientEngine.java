@@ -304,6 +304,18 @@ public final class ClientEngine implements Engine {
         return Optional.ofNullable(Specs.space(describe("embedding", key).space()));
     }
 
+    /** @throws EngineException always: embedding work is not on the wire until slice 6's W5 */
+    @Override
+    public java.util.List<dev.vexelray.knowledge.api.vector.EmbedWork> take(String space, int n) {
+        throw new EngineException("embedding work is not handed out over a link yet");
+    }
+
+    /** @throws EngineException always: coverage is not on the wire until slice 6's W5 */
+    @Override
+    public dev.vexelray.knowledge.api.vector.CoverageInfo coverage(String space) {
+        throw new EngineException("coverage is not told over a link yet");
+    }
+
     // ---- transactions ----
 
     @Override

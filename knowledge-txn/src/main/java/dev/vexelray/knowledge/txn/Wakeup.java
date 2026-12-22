@@ -18,7 +18,7 @@ public interface Wakeup {
 
     /**
      * Work was queued for the step named {@code step}, one of {@link Step#SEQUENCER}, {@link Step#FLUSHER},
-     * {@link Step#COMPACTOR}, {@link Step#BUILDER} and {@link Step#VECTORS}.
+     * {@link Step#COMPACTOR}, {@link Step#BUILDER}, {@link Step#VECTORS} and {@link Step#COVERAGE}.
      */
     void wake(String step);
 }

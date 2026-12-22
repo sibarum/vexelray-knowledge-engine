@@ -421,6 +421,9 @@ others keep serving.
   included, and its audit record gives the coverage and the stale results.
 - **An asynchronous version may become `active`** once its coverage has reached its creation (P-14). Its backfill is
   bounded by the number of vectors in flight, not by a lower rank (P-15).
+- *Built (2026-12-22, W4), in process:* the tracker, on a step of its own; `Engine.take` and `Engine.coverage`;
+  `Write.embed`, whose outcome is `Stale` once the sources have changed; and P-14's life cycle. Over a link, waiting for
+  coverage at `begin` and the client's `Embedder` are W5's.
 
 ---
 
@@ -723,7 +726,7 @@ hooks, portability rules, spawning) is specified in `vexelray-runtime`'s `docs/p
   that reports more work wakes its daemon again for the next frame instead of looping. The compactor and the vector
   step also tick on the runtime's `Timer` (every 10 s), because their horizon and checkpoint age move with time, not
   with writes. The five daemons share one `Shard`, as the testkit's driver threads do, until M8 splits them by
-  messages.
+  messages. Slice 6 added a sixth, coverage.
 - **The sequencer's frame is 100 µs**, measured on Windows against `LocalDriver` with every commit forced to the log:
   a lone commit's median 1.87–1.96 ms on daemons against 1.87–1.90 ms (at most 0.08 ms more), and a 16-thread storm
   at 92–120% of `LocalDriver`'s throughput. A 1 ms frame cost 0.13–0.32 ms a commit and up to a quarter of a storm.

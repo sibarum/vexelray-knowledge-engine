@@ -138,8 +138,8 @@ files with their own log position. Files, physical time and randomness sit behin
 
 ## Deployment: embedded, server and client
 
-The engine runs on [vexelray-runtime](../../vexelray-runtime) daemons: each of the shard's five steps (sequencer, flusher,
-compactor, index builder, vector step) is a daemon parked until work wakes it, so an idle shard does nothing.
+The engine runs on [vexelray-runtime](../../vexelray-runtime) daemons: each of the shard's six steps (sequencer, flusher,
+compactor, index builder, vector step, coverage) is a daemon parked until work wakes it, so an idle shard does nothing.
 
 | Mode | How |
 |---|---|

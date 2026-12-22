@@ -83,6 +83,8 @@
                                 <include>dev/vexelray/knowledge/testkit/BuildTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EdgeTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EmbedRaceTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EmbedWorkTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EngineTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EntityTest</include>
                                 <include>dev/vexelray/knowledge/testkit/FeedTest</include>

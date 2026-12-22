@@ -116,7 +116,7 @@ final class StepDaemonsTest {
             Map<String, Long> after = h.calls();
             assertTrue(after.get(Step.COMPACTOR) - before.get(Step.COMPACTOR) >= 5,
                     "ticks every 50 ms: " + before + " then " + after);
-            for (String step : List.of(Step.SEQUENCER, Step.FLUSHER, Step.BUILDER, Step.VECTORS)) {
+            for (String step : List.of(Step.SEQUENCER, Step.FLUSHER, Step.BUILDER, Step.VECTORS, Step.COVERAGE)) {
                 assertEquals(before.get(step), after.get(step), step + " is not ticked");
             }
         }

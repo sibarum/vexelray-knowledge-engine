@@ -12,6 +12,7 @@ import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.RowCursor;
+import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
@@ -97,6 +98,9 @@ final class Transaction implements Txn {
     /** What this priority transaction is known by; {@code null} for any other. */
     private final Priorities.Open priority;
     private boolean refusedAtCommit;
+    /** The vectors it writes on condition of their entity's sources, and the entities of those that failed it. */
+    private final List<Conditional> conditional = new ArrayList<>();
+    private final List<String> stale = new ArrayList<>();
     /** About how large the commit's log record would be. */
     private long bytes;
     /** What takes back the write call being made, in the order done; what it writes; what it must hold. */
@@ -947,10 +951,61 @@ final class Transaction implements Txn {
 
     @Override
     public void embed(String table, Id id, String key, Vec vec, String instruction) {
-        changing(() -> embedding(table, id, key, vec, instruction));
+        changing(() -> embedding(table, id, key, vec, instruction, null));
     }
 
-    private void embedding(String table, Id id, String key, Vec vec, String instruction) {
+    /** A vector written on condition: its version, which of the version's tables, the entity's storage key, its token. */
+    private record Conditional(String space, int table, byte[] key, long token) {
+    }
+
+    /**
+     * Writes {@code v} for entity {@code id} if the entity's sources are, in this transaction's view, those its token
+     * stands for (slice 6 plan P-10); if not, the commit ends as {@link Outcome.Stale}. The entity's row is guarded, as by
+     * any vector, so an edit after the snapshot refuses the commit too ({@code vector_matches}).
+     */
+    void embed(String table, Id id, dev.vexelray.knowledge.api.Write.Vector v) {
+        changing(() -> embedding(table, id, v.space(), v.vec(), v.instruction(), v.token()));
+    }
+
+    /** The version {@code key}, whose entities the role may read the sources of and embed: all of its tables. */
+    EmbeddingDef toEmbed(String key) {
+        Timestamp at = statement();
+        Access a = access(at);
+        EmbeddingDef space = schema(at).embedding(key).filter(e -> a == null || a.sees(e))
+                .orElseThrow(() -> new EngineException("no embedding " + key));
+        for (String table : space.tables()) {
+            if (a != null) {
+                a.require(Action.SELECT, table, space.sources());
+            }
+            requires(Action.UPDATE, seen(table, at), at);
+        }
+        return space;
+    }
+
+    /**
+     * What is to be embedded of entity {@code id} at this snapshot; {@code null} if it is gone, the role may not see or
+     * embed it, or it has its current vector.
+     */
+    dev.vexelray.knowledge.api.vector.EmbedWork work(EmbeddingDef space, String table, Id id) {
+        Timestamp at = statement();
+        SpaceOn on = spaceOn(table, space.key(), at);
+        TableDef def = on.entity().def();
+        Row row = current(on.entity(), id, at);
+        if (row == null || !passes(on.entity(), id, row, Action.SELECT, at)
+                || !passes(on.entity(), id, row, Action.UPDATE, at)) {
+            return null;
+        }
+        Row vector = current(on.vectors(), id, at);
+        if (vector != null && Vectors.current(space, def, row, vector)) {
+            return null;
+        }
+        List<Object> sources = new ArrayList<>();
+        space.sources().forEach(s -> sources.add(row.get(def.columnIndex(s))));
+        return new dev.vexelray.knowledge.api.vector.EmbedWork(table, id, Row.of(sources),
+                Vectors.digest(space, def, row, null));
+    }
+
+    private void embedding(String table, Id id, String key, Vec vec, String instruction, Long token) {
         Timestamp at = statement();
         SpaceOn on = spaceOn(table, key, at);
         EmbeddingDef space = on.space();
@@ -966,7 +1021,17 @@ final class Transaction implements Txn {
             throw new EngineException(id + " is not a " + table);
         }
         Row row = current(on.entity(), id, at);
-        if (row == null || !passes(on.entity(), id, row, Action.UPDATE, at)) {
+        boolean there = row != null && passes(on.entity(), id, row, Action.UPDATE, at);
+        if (token != null) {
+            if (row != null) {
+                conditional.add(new Conditional(key, space.tables().indexOf(table), rowKey(on.entity(), id, at), token));
+            }
+            if (!there || token != Vectors.digest(space, on.entity().def(), row, null)) {
+                stale.add(table + " " + id);
+                return;
+            }
+        }
+        if (!there) {
             throw new EngineException(table + " " + id + " does not exist; write it before its vector");
         }
         Row vector = Vectors.row(space, on.entity().def(), row, vec, instruction);
@@ -1308,6 +1373,17 @@ final class Transaction implements Txn {
             shard.priorities.committing(priority);
         }
         finished = true;
+        if (!stale.isEmpty()) {
+            done("a vector it writes is stale", false);
+            released();
+            // Sent again under a key already decided, it is owed how that ended, though its sources have changed since.
+            Outcome before = idempotencyKey == null ? null : shard.sequencer.decided(idempotencyKey);
+            if (before != null) {
+                shard.awaitApplied(shard.hlc.now());
+            }
+            return CompletableFuture.completedFuture(before != null ? new Outcome.Duplicate(before)
+                    : new Outcome.Stale(stale));
+        }
         if (writes.isEmpty()) {
             done("committed nothing", false);
             return CompletableFuture.completedFuture(new Outcome.Committed(statement));
@@ -1353,8 +1429,19 @@ final class Transaction implements Txn {
                 snapshot, stamp,
                 options.trusted(), options.priority(), List.copyOf(writes.values()), List.copyOf(guardItems.values()),
                 reads, unique, priority == null ? 0 : priority.id);
-        return shard.sequencer.submit(request).whenComplete((o, e) -> done(o == null ? "its commit failed: " + e
-                : ended(o), o instanceof Outcome.Committed));
+        return shard.sequencer.submit(request).whenComplete((o, e) -> {
+            done(o == null ? "its commit failed: " + e : ended(o), o instanceof Outcome.Committed);
+            if (o == null || !o.committed()) {
+                released();
+            }
+        });
+    }
+
+    /** The vectors it was to write on condition are not written: their entities may be handed out again. */
+    private void released() {
+        for (Conditional c : conditional) {
+            shard.coverages.release(c.space(), c.table(), c.key(), c.token());
+        }
     }
 
     /** How a commit ended, for the audit: no rows or values. */
@@ -1364,6 +1451,7 @@ final class Transaction implements Txn {
             case Outcome.Conflict c -> "its commit conflicted";
             case Outcome.Claimed c -> "its commit met a claim";
             case Outcome.DeadlineExceeded d -> "its commit was past its deadline";
+            case Outcome.Stale s -> "a vector it writes was stale";
             case Outcome.ConstraintViolated v -> "its commit violated a constraint";
             case Outcome.Duplicate(Outcome first) -> "a duplicate: " + ended(first);
         };

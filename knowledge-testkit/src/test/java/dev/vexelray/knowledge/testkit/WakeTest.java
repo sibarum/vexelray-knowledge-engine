@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
@@ -241,7 +242,7 @@ final class WakeTest {
         // Idle, nothing is called: nothing polls.
         long[] calls = Step.NAMES.stream().mapToLong(d::calls).toArray();
         Thread.sleep(200);
-        assertEquals(List.of(calls[0], calls[1], calls[2], calls[3], calls[4]),
+        assertEquals(Arrays.stream(calls).boxed().toList(),
                 Step.NAMES.stream().map(d::calls).toList(), "an idle shard calls no step");
 
         // A restart: what recovery leaves (the vector indexes to load and catch up, the log to flush) is woken once.

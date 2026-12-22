@@ -147,6 +147,16 @@ final class GrantedEngine implements Engine {
     }
 
     @Override
+    public java.util.List<dev.vexelray.knowledge.api.vector.EmbedWork> take(String space, int n) {
+        return user.take(space, n);
+    }
+
+    @Override
+    public dev.vexelray.knowledge.api.vector.CoverageInfo coverage(String space) {
+        return user.coverage(space);
+    }
+
+    @Override
     public Security security() {
         return user.security();
     }

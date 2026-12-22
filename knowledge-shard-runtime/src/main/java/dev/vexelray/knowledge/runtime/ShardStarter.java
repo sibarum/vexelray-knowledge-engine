@@ -10,6 +10,7 @@ import dev.vexelray.knowledge.storage.log.LogConfig;
 import dev.vexelray.knowledge.storage.store.StoreConfig;
 import dev.vexelray.knowledge.txn.SequencerConfig;
 import dev.vexelray.knowledge.txn.Shard;
+import dev.vexelray.knowledge.txn.EmbedSettings;
 import dev.vexelray.knowledge.txn.FeedSettings;
 import dev.vexelray.knowledge.txn.PrioritySettings;
 import dev.vexelray.knowledge.txn.SecurityAuditSettings;
@@ -29,14 +30,14 @@ import java.nio.file.Path;
 /**
  * The shard's parts, for a runtime to list as a starter (slice R plan §6.3): the {@code Shard}, opened and recovered
  * before any daemon is built (R-8); the {@code Engine} over it (R-2); the {@code Wakeup} that turns the shard's wakes
- * into {@link Wake} messages (R-5); the settings (R-10); the index plugins, as {@code All<IndexPlugin>}; and the five
+ * into {@link Wake} messages (R-5); the settings (R-10); the index plugins, as {@code All<IndexPlugin>}; and the six
  * daemons that host the shard's steps (R-4, §6.2), with the one that sends its {@link ShardStatus} (R-9).
  *
  * <p>The runtime closes the shard after every daemon has stopped, since it is a provided {@code AutoCloseable}; a
  * recovery that fails throws out of its recipe, which fails the start.
  */
 @Configuration(daemons = {SequencerDaemon.class, FlusherDaemon.class, CompactorDaemon.class, BuilderDaemon.class,
-        VectorsDaemon.class, StatusDaemon.class})
+        VectorsDaemon.class, CoverageDaemon.class, StatusDaemon.class})
 public final class ShardStarter {
 
     public ShardStarter() {
@@ -82,6 +83,9 @@ public final class ShardStarter {
                                   @Setting(value = "knowledge.priority.rows", def = "100000") long priorityRows,
                                   @Setting(value = "knowledge.priority.max", def = "4") int priorityMax,
                                   @Setting(value = "knowledge.priority.age", def = "1h") String priorityAge,
+                                  @Setting(value = "knowledge.embed.pending", def = "100000") int embedPending,
+                                  @Setting(value = "knowledge.embed.lease", def = "60s") String embedLease,
+                                  @Setting(value = "knowledge.embed.inflight", def = "256") int embedInflight,
                                   All<IndexPlugin> indexes) {
         ShardSettings d = ShardSettings.defaults();
         LogConfig log = new LogConfig(logBytes, StoreConfig.DEFAULT.log().maxRecordBytes());
@@ -92,7 +96,8 @@ public final class ShardStarter {
         return new ShardSettings(d.clock(), store, sequencer, Durations.micros(maxOffset), Durations.micros(retention),
                 generator, d.waitMillis(), d.audit(), d.maxRows(), d.indexes(), d.vectorIndexes(), d.checkpoints(),
                 new FeedSettings(Durations.micros(feedWindow), feedBuffer), auditSettings(auditRetention, auditPrivileges),
-                new PrioritySettings(priorityRows, priorityMax, Durations.micros(priorityAge)))
+                new PrioritySettings(priorityRows, priorityMax, Durations.micros(priorityAge)),
+                new EmbedSettings(embedPending, Durations.micros(embedLease), embedInflight))
                 .withIndexes(indexes.list());
     }
 

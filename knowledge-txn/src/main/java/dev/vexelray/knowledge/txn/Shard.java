@@ -76,6 +76,8 @@ public final class Shard implements AutoCloseable {
     final Registry registry = new Registry();
     final IndexBuilder builder = new IndexBuilder(this);
     final VectorIndexes vectors;
+    /** What the asynchronous embedding versions still lack (slice 6 plan §6.4). */
+    final Coverages coverages;
     /** Where changefeeds come from: the log kept for the feed window, and each published batch (slice 5 plan C-8). */
     final FeedLog feeds;
     final Wakeup wakeup;
@@ -102,6 +104,7 @@ public final class Shard implements AutoCloseable {
         this.txnIds = new AtomicLong(hlc.current().wallMicros() << 4);
         this.recoveredTo = sequencer.appliedWatermark();
         this.vectors = new VectorIndexes(this, catalog.at(store, Timestamp.MAX));
+        this.coverages = new Coverages(this, settings.embed());
         this.feeds = new FeedLog(store, sequencer::appliedWatermark, settings.clock()::nowMicros, settings.feeds(),
                 recoveredTo);
         sequencer.applied(this::applied);
@@ -168,19 +171,21 @@ public final class Shard implements AutoCloseable {
         }
     }
 
-    /** The sequencer, the flusher, the compactor, the index builder and the vector indexes' step, for a driver. */
+    /** The sequencer, the flusher, the compactor, the index builder, the vector indexes' step and coverage's, for a driver. */
     public List<Step> steps() {
         return List.of(
                 new Step(Step.SEQUENCER, sequencer::step),
                 new Step(Step.FLUSHER, store::flushStep),
                 new Step(Step.COMPACTOR, () -> priorities.step() | store.compactStep(horizon()) | audit.prune()),
                 new Step(Step.BUILDER, builder::step),
-                new Step(Step.VECTORS, vectors::step));
+                new Step(Step.VECTORS, vectors::step),
+                new Step(Step.COVERAGE, coverages::step));
     }
 
-    /** A published batch, applied: onto the vector step's pending lists; a catalog write may register a build. */
+    /** A published batch, applied: onto the vector and coverage steps' lists; a catalog write may register a build. */
     private void applied(List<CommitRecord> records, List<dev.vexelray.knowledge.storage.log.LogPosition> positions) {
         vectors.applied(records, positions);
+        coverages.applied(records);
         feeds.applied(records, positions);
         for (CommitRecord r : records) {
             for (CommitRecord.Write w : r.writes()) {
@@ -200,6 +205,9 @@ public final class Shard implements AutoCloseable {
         }
         if (vectors.published()) {
             wakeup.wake(Step.VECTORS);
+        }
+        if (coverages.published()) {
+            wakeup.wake(Step.COVERAGE);
         }
     }
 
@@ -581,7 +589,9 @@ public final class Shard implements AutoCloseable {
                 // Two switches of one base's default must not both commit: each guards every space.
                 guards.add(new CommitRequest.RangeRead(SystemObjects.EMBEDDING, new byte[0], null));
                 if (from == EmbeddingState.BUILDING && to != EmbeddingState.RETIRED) {
-                    String unready = unready(space, schema, at, guards);
+                    // An asynchronous version only has to have been filled once, and guards nothing (P-14).
+                    String unready = space.synchronous() ? unready(space, schema, at, guards)
+                            : coverages.unfilled(space, at);
                     if (unready != null) {
                         return new Outcome.ConstraintViolated(unready);
                     }
@@ -683,7 +693,7 @@ public final class Shard implements AutoCloseable {
         return out;
     }
 
-    private static Row decode(Catalog.Table t, byte[] value) {
+    static Row decode(Catalog.Table t, byte[] value) {
         try {
             return RowCodec.decode(t.def().types(), value);
         } catch (MalformedException e) {
@@ -1045,6 +1055,35 @@ public final class Shard implements AutoCloseable {
     /** The embedding space's definition now, in its state now. */
     public Optional<EmbeddingDef> embedding(String key) {
         return schema(hlc.now()).embedding(key);
+    }
+
+    /**
+     * How far the asynchronous version {@code key} is filled (architecture.md §5.5), if {@code role} may see it.
+     *
+     * @throws EngineException if there is no such version, or it is synchronous or retired
+     */
+    public dev.vexelray.knowledge.api.vector.CoverageInfo coverage(String key, String role) {
+        Timestamp now = hlc.now();
+        Catalog.Schema schema = role.equals(Role.OWNER) ? schema(now) : access(role, now).visible();
+        return coverages.info(schema.embedding(key).orElseThrow(() -> new EngineException("no embedding " + key)));
+    }
+
+    /** Embedding work for {@code role}: {@link dev.vexelray.knowledge.api.Engine#take}. */
+    public List<dev.vexelray.knowledge.api.vector.EmbedWork> take(String key, int n, String role) {
+        return coverages.take(key, n, role);
+    }
+
+    /** Applies one write of a micro-commit to {@code t}, a transaction {@link #beginApplied} began. */
+    public static void write(Txn t, dev.vexelray.knowledge.api.Write w) {
+        if (w.deletes()) {
+            t.delete(w.table(), w.id());
+        } else if (w.vector() == null) {
+            t.update(w.table(), w.id(), w.row());
+        } else if (t instanceof Transaction x) {
+            x.embed(w.table(), w.id(), w.vector());
+        } else {
+            throw new EngineException("not a shard's transaction: " + t);
+        }
     }
 
     /** The table's definition now. */

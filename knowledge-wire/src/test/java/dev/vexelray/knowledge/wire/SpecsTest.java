@@ -96,7 +96,8 @@ final class SpecsTest {
 
     @Test
     void aWriteRefusedComesBackWithWhatRefusedIt() {
-        for (Outcome o : List.of(new Outcome.Claimed(List.of("member " + Samples.ID), Samples.TS),
+        for (Outcome o : List.of(new Outcome.Stale(List.of("member " + Samples.ID)),
+                new Outcome.Claimed(List.of("member " + Samples.ID), Samples.TS),
                 new Outcome.Conflict(List.of("member " + Samples.ID), Samples.TS))) {
             WriteRefused x = new WriteRefused(o);
             WriteRefused back = assertInstanceOf(WriteRefused.class, Specs.exception(across(Specs.refused(1, x))));

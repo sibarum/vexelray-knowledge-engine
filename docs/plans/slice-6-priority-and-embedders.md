@@ -1,8 +1,8 @@
 # Slice 6: priority transactions and asynchronous embedding versions
 
 Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0
-(the proofs), W1 (claims in the sequencer), W2 (priority transactions in process) and W3 (over the wire, as a role) are
-done; next is W4. This is the second half of M7 in
+(the proofs), W1 (claims in the sequencer), W2 (priority transactions in process), W3 (over the wire, as a role) and W4
+(coverage, embedding work and conditional vectors, in process) are done; next is W5. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -324,6 +324,40 @@ promise from the reader's side. Two points:
   coverage does not promise one. What is proved, and what `CoverageTest` should check, is that an entity without its
   current vector had its sources written, or its vector removed, after *C*.
 - **A digest collision is outside the proof.** The model takes the 64-bit digest to be the sources themselves.
+
+**As built in W4** (2026-12-22), in process. What the text above leaves open or puts otherwise:
+
+- **`Coverage` is the tracker of one version, and `Coverages` hosts them** in a sixth step, `coverage`, with its own
+  daemon. It is apart from the vector step because that one may spend minutes building an index. Commits wake it, and
+  nothing in it is due by time.
+- **A batch is read at one timestamp.** The step follows up to 1,000 changes at a time, each entity looked at as of
+  the same applied watermark. The report moves only once all of them are followed. Moving it with part of a batch would
+  promise what a snapshot between the two does not hold.
+- **An entity is pending since the first change after its last vector,** though the step sees both in one batch. The
+  first build looked only at the end of the batch, so an entity edited without pause stayed pending from the start. It
+  held coverage at nothing and the head of the work list, and the version could never become active. The full build found
+  it, on daemons. The model never had it: it follows one commit at a time.
+- **An idle version is covered to now.** With nothing left to follow, the position is the applied watermark when asked,
+  so an idle shard needs no step for it.
+- **The scan waits at half the bound** (`knowledge.embed.pending`), which leaves room for what writers make pending
+  behind it. Going over the bound starts it again, as planned.
+- **`Engine.take(space, n)` and `Engine.coverage(space)`** are the calls. Both refuse a version that is synchronous or
+  retired. Until W5 adds `EMBED`, taking work needs `UPDATE` on the version's tables and `SELECT` on its sources. Over a
+  link both calls, and a vector write, are refused until W5.
+- **A lease ends early** when any vector of its entity is followed, and when the vector it asked for is refused. The
+  first was found by `CoverageTest`: an entity edited just after its vector landed waited out the 60 s for nothing.
+- **`Stale` is decided as the commit is made, not at the write call.** A vector sent again under an idempotency key
+  already decided gets the first outcome, though its sources have changed since.
+- **Setting an asynchronous version active** waits for the tracker to reach the call, and for a scan that has found
+  nothing amiss, up to the engine's wait limit (30 s). A refusal names an entity that lacks its vector. Creating a
+  version already `active` still checks every row, as before.
+- **Shown by** `CoverageTest` (random histories of 300 steps, with restarts, bounds of 1, 5, 12 and 100,000, and two
+  versions, one over two tables and one stored under another), `EmbedRaceTest` and `EmbedWorkTest`, the last two on
+  daemons as well. `CoverageTest` runs 16 histories, and passed 80.
+- **Planted faults:** §8's two are each caught: the digest check removed (which `EmbedRaceTest` also keeps as a test
+  of its own) and the guard removed. So are ten more in the tracker, its leases and the resend. **One is not:** a
+  tracker that starts without waiting for a batch already fed but not yet published. No test can hold that moment open,
+  so the wait rests on reading the code.
 
 ### 6.7 The embedder (`knowledge-client`)
 

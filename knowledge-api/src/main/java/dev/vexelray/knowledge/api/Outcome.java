@@ -81,6 +81,24 @@ public sealed interface Outcome {
     }
 
     /**
+     * Refused: a vector it writes was computed from sources its entity no longer has, or the entity is gone
+     * (architecture.md §5.5). Nothing is to be retried: the entity, if it still exists, is handed out again with what it
+     * holds now. Only {@link Write#embed} ends so.
+     *
+     * @param rows the entities, described
+     */
+    record Stale(List<String> rows) implements Outcome {
+        public Stale {
+            rows = List.copyOf(rows);
+        }
+
+        @Override
+        public boolean committed() {
+            return false;
+        }
+    }
+
+    /**
      * A retry of a commit whose idempotency key was already decided within the window: nothing was done again, and
      * this is how the first one ended.
      *

@@ -515,6 +515,21 @@ public final class Sequencer {
         }
     }
 
+    /**
+     * How the commit with {@code idempotencyKey} ended, if it was decided within the window; else {@code null}. It may
+     * not be durable until the applied watermark reaches now. For a commit refused before it gets here, which may be one
+     * sent again.
+     */
+    Outcome decided(byte[] idempotencyKey) {
+        lock.lock();
+        try {
+            Seen s = seen.get(idemId(idempotencyKey));
+            return s == null || clock.current().isAfter(s.time.plusMicros(config.idempotencyMicros())) ? null : s.outcome;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /** The priority transaction that work belongs to; 0 for none. */
     private static long owner(Work w) {
         return switch (w) {
@@ -986,6 +1001,10 @@ public final class Sequencer {
                 out.writeByte(5);
                 writeRows(out, since, rows);
             }
+            case Outcome.Stale(List<String> rows) -> {
+                out.writeByte(6);
+                writeRows(out, Timestamp.ZERO, rows);
+            }
             case Outcome.Duplicate(Outcome original) -> writeOutcome(out, original);
         }
     }
@@ -1023,6 +1042,10 @@ public final class Sequencer {
             case 5 -> {
                 Timestamp since = Timestamp.readFrom(in.readBytes(Timestamp.BYTES), 0);
                 yield new Outcome.Claimed(readRows(in), since);
+            }
+            case 6 -> {
+                in.readBytes(Timestamp.BYTES);
+                yield new Outcome.Stale(readRows(in));
             }
             default -> throw new MalformedException("outcome tag " + tag);
         };

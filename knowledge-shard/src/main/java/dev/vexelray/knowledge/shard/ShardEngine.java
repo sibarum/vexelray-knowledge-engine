@@ -201,6 +201,16 @@ public final class ShardEngine implements Engine {
         return a == null ? shard.embedding(key) : a.visible().embedding(key);
     }
 
+    @Override
+    public java.util.List<dev.vexelray.knowledge.api.vector.EmbedWork> take(String space, int n) {
+        return shard.take(space, n, role);
+    }
+
+    @Override
+    public dev.vexelray.knowledge.api.vector.CoverageInfo coverage(String space) {
+        return shard.coverage(space, role);
+    }
+
     /** The shard beneath, for tests and diagnostics. */
     public Shard shard() {
         return shard;

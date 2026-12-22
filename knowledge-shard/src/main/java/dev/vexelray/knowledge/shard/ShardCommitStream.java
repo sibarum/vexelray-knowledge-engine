@@ -8,6 +8,7 @@ import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.Write;
+import dev.vexelray.knowledge.txn.Shard;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -35,16 +36,12 @@ final class ShardCommitStream implements CommitStream {
     }
 
     /**
-     * Applies {@code writes} to {@code t}: each a write of its whole row, whether or not it exists, or a delete. What
+     * Applies {@code writes} to {@code t}: each a write of its whole row, whether or not it exists, a delete, or a vector. What
      * a server does with a client's micro-commit too.
      */
     static void apply(Txn t, List<Write> writes) {
         for (Write w : writes) {
-            if (w.deletes()) {
-                t.delete(w.table(), w.id());
-            } else {
-                t.update(w.table(), w.id(), w.row());
-            }
+            Shard.write(t, w);
         }
     }
 
