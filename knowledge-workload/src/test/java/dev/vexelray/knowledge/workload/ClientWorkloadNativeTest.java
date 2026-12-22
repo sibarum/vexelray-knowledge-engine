@@ -41,6 +41,27 @@ final class ClientWorkloadNativeTest {
         }
     }
 
+    /** Slice 6 plan §1 item 10. */
+    @Test
+    void aPriorityTransactionOutlivesTheDeadlineOverUdsAndTcp() throws Exception {
+        for (String over : List.of("uds", "tcp")) {
+            Clients.claims(server(), client(), dir.resolve(over), over);
+        }
+    }
+
+    /** Slice 6 plan §1 items 8 to 10. */
+    @Test
+    void anEmbedderChangesTheModelOverUdsAndTcp() throws Exception {
+        for (String over : List.of("uds", "tcp")) {
+            Clients.embeds(server(), client(), dir.resolve(over), over);
+        }
+    }
+
+    @Test
+    void priorityAndAnEmbedderEmbedded() throws Exception {
+        Clients.claimsAndEmbedsEmbedded(client(), dir);
+    }
+
     @Test
     void theWorkloadPassesEmbedded() throws Exception {
         Clients.runsTheWorkloadEmbedded(client(), dir);

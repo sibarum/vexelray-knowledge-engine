@@ -49,12 +49,13 @@ final class Clients {
     record Server(Process process, Kill.Output output, String at) implements AutoCloseable {
 
         /** Starts it on {@code dir}, listening at {@code at}, and waits for its shard to open. */
-        static Server start(List<String> program, Path dir, String at) throws Exception {
+        static Server start(List<String> program, Path dir, String at, String... settings) throws Exception {
             List<String> command = new ArrayList<>(program);
             // A small memtable, so a run flushes and compacts, as the workload's own settings have it do.
             command.addAll(List.of("--knowledge.dir=" + dir, "--accept.clients.address=" + at,
                     "--knowledge.store.memtableBytes=32768", "--knowledge.store.blockBytes=2048",
                     "--knowledge.auth.init.file=" + init(), "--knowledge.auth.iterations=4096"));
+            command.addAll(List.of(settings));
             Process p = new ProcessBuilder(command).redirectErrorStream(true).start();
             Server s = new Server(p, new Kill.Output(p), at);
             try {
@@ -189,6 +190,102 @@ final class Clients {
         long rows = Long.parseLong(run(client, at, "kill", "verify"));
         assertTrue(rows >= lastAcked + 1, rows + " rows, but " + (lastAcked + 1) + " were acknowledged");
     }
+
+    /**
+     * Slice 6 plan §1 item 10, a priority transaction in the client's process: it stays open for more than three times
+     * the server's deadline, which a normal one misses, and commits. Another client is killed holding its claims, and
+     * they are released, on that server.
+     */
+    static void claims(List<String> server, List<String> client, Path dir, String over) throws Exception {
+        try (Server s = Server.start(server, dir.resolve("claims"), address(over),
+                "--knowledge.sequencer.deadline=500ms")) {
+            assertEquals("DeadlineExceeded", run(client, s.at(), "claims", "1"));
+            killAt(client, s.at(), "claims", "hold", line -> line.equals("holding"));
+            assertEquals("20", run(client, s.at(), "claims", "2"));
+        }
+    }
+
+    /**
+     * Slice 6 plan §1 items 8 to 10, an embedder in the client's process: logged in as a role that may write vectors and
+     * not the text, killed midway, and run again to the end. The version it filled becomes the default, and is after a
+     * restart.
+     */
+    static void embeds(List<String> server, List<String> client, Path dir, String over) throws Exception {
+        Path at = dir.resolve("embed");
+        try (Server s = Server.start(server, at, address(over), "--knowledge.embed.lease=1s")) {
+            assertEquals("300", run(client, s.at(), "embed", "1"));
+            try (dev.vexelray.knowledge.api.Engine admin = dev.vexelray.knowledge.client.KnowledgeClient.connect(
+                    s.at(), dev.vexelray.knowledge.api.security.Credentials.password(ADMIN, PASSWORD.toCharArray()))) {
+                var security = admin.security();
+                for (var c : List.of(
+                        new dev.vexelray.knowledge.api.security.SecurityChange.CreateRole(
+                                dev.vexelray.knowledge.api.security.Role.user(EMBEDDER)),
+                        new dev.vexelray.knowledge.api.security.SecurityChange.AddGrant(
+                                dev.vexelray.knowledge.api.security.Grant.on(EMBEDDER,
+                                        dev.vexelray.knowledge.api.security.Action.EMBED, "page")),
+                        new dev.vexelray.knowledge.api.security.SecurityChange.AddGrant(
+                                dev.vexelray.knowledge.api.security.Grant.on(EMBEDDER,
+                                        dev.vexelray.knowledge.api.security.Action.SELECT, "page", "text")))) {
+                    assertTrue(security.change(c).committed());
+                }
+                String token = security.createToken(EMBEDDER, 3_600_000_000L);
+                killAt(byToken(client, token, s.at(), "embed", "fill"),
+                        line -> line.startsWith("landed ") && Integer.parseInt(line.substring(7)) >= 100);
+                var c = admin.coverage("page@v2");
+                assertTrue(c.pending() > 0 && c.pending() <= 200, () -> "not killed midway: " + c);
+                assertEquals("denied", run(byToken(client, token, s.at(), "embed", "fill"), s.at(), "embed", "fill"));
+            }
+            assertEquals("300", run(client, s.at(), "embed", "2"));
+        }
+        try (Server s = Server.start(server, at, address(over))) {
+            assertEquals("300", run(client, s.at(), "embed", "3"));
+        }
+    }
+
+    /** Both, with the engine embedded in the client's process, where nothing is killed. */
+    static void claimsAndEmbedsEmbedded(List<String> client, Path dir) throws Exception {
+        String claims = "embedded:" + dir.resolve("claims");
+        assertEquals("Committed", run(client, claims, "claims", "1"));       // the deadline is 10 s there
+        assertEquals("20", run(client, claims, "claims", "2"));
+        String embed = "embedded:" + dir.resolve("embed");
+        assertEquals("300", run(client, embed, "embed", "1"));
+        assertEquals("allowed", run(client, embed, "embed", "fill"));       // the owner may write it
+        assertEquals("300", run(client, embed, "embed", "2"));
+        assertEquals("300", run(client, embed, "embed", "3"));
+    }
+
+    private static ProcessBuilder byToken(List<String> client, String token, String... args) {
+        List<String> command = new ArrayList<>(client);
+        command.addAll(List.of(args));
+        ProcessBuilder b = new ProcessBuilder(command).redirectErrorStream(true);
+        b.environment().put(ClientWorkload.TOKEN, token);
+        return b;
+    }
+
+    private static void killAt(List<String> client, String at, String part, String phase,
+                               java.util.function.Predicate<String> when) throws Exception {
+        List<String> command = new ArrayList<>(client);
+        command.addAll(List.of(at, part, phase));
+        killAt(loggingIn(command), when);
+    }
+
+    /** Runs a phase until it prints a line that {@code when} answers, and kills it there. */
+    private static void killAt(ProcessBuilder b, java.util.function.Predicate<String> when) throws Exception {
+        Process p = b.start();
+        Kill.Output out = new Kill.Output(p);
+        try {
+            for (String line; !when.test(line = out.next()); ) {
+                assertTrue(!line.startsWith("failed") && !line.startsWith("ok "), out::printed);
+            }
+        } finally {
+            p.destroyForcibly();
+            assertTrue(p.waitFor(1, TimeUnit.MINUTES), "the client did not die");
+        }
+    }
+
+    /** The role an embedder logs in as, by a token. */
+    static final String EMBEDDER = "workload_embedder";
+
     /** The role the client binary logs in as by a token (M6 plan §1 item 9): not the admin, and with no password. */
     static final String BY_TOKEN = "workload_service";
 

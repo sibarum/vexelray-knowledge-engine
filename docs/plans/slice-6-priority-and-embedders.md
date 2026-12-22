@@ -2,8 +2,8 @@
 
 Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0
 (the proofs), W1 (claims in the sequencer), W2 (priority transactions in process), W3 (over the wire, as a role), W4
-(coverage, embedding work and conditional vectors, in process) and W5 (waiting for coverage, `EMBED`, the same over the
-wire, and the `Embedder`) are done; next is W6. This is the second half of M7 in
+(coverage, embedding work and conditional vectors, in process), W5 (waiting for coverage, `EMBED`, the same over the
+wire, and the `Embedder`) and W6 (native, and the embedding numbers, §6.10) are done; next is W7. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -485,6 +485,48 @@ while (running) {
 - **C-16's bounds are unchanged,** and now far below what is measured. New ones are the author's.
 - **Left:** a session of a role looks its role up several times for each micro-commit, where once would do. That is
   probably why a stream over TCP, whose session has a role, gains less than one in the VM, whose session is the owner.
+  Its cost once data is flushed is in §6.10.
+
+### 6.10 Native, and the embedding numbers
+
+**As built in W6** (2026-12-22):
+
+- **Native (§1 items 8 to 10).** The client binary (28.1 MB) has two parts more, run against the server binary (26.8 MB)
+  over UDS and TCP, and with the engine embedded. Both binaries are built with no reachability config. The same runs on
+  the JVM are in `ClientWorkloadTest`.
+  - `claims`: a priority transaction claims five rows and stays open for 1.8 s against a server whose deadline is
+    500 ms, then commits. Every write to a claimed row in that time is refused, naming the claim, the others go on, and
+    a normal transaction as old ends `DeadlineExceeded`. Another client is killed while it holds a claim on the
+    table, and the server releases it.
+  - `embed`: an embedder with a deterministic model logs in by token as a role with `EMBED` and `SELECT` alone. It is
+    killed midway and run again to the end, and is refused a change to the text. The admin then makes the version the
+    default and drops the old one, and a restarted server finds it so, reads its coverage up again and embeds an edit.
+- **The numbers (P-16),** by `EmbedThroughputTest`: vectors of 768 dimensions from a model that costs nothing, one
+  `Embedder`, batches of 32, default settings on a real directory (Windows). Two runs of three rounds, slowest to fastest
+  round. The stream beside it is of rows with as many bytes, and waits for nothing.
+
+  | | In process | Client, in-VM | Client, loopback TCP |
+  |---|---|---|---|
+  | **In the memtable:** vectors/s | 26,067 to 32,581 | 23,699 to 25,012 | 12,375 to 17,087 |
+  | the stream, commits/s | 38,628 to 41,635 | 27,705 to 31,750 | 15,671 to 17,073 |
+  | an edit covered, median (p99) | 4.1 ms (7.3) | 4.1 ms (7.1) | 3.9 ms (32.2) |
+  | **With 192 MiB more written:** vectors/s | 1,856 to 5,604 | 1,890 to 3,698 | 816 to 1,651 |
+  | the stream, commits/s | 2,354 to 7,345 | 1,944 to 4,600 | 581 to 1,303 |
+  | an edit covered, median (p99) | 4.1 ms (6.1) | 3.9 ms (14.8) | 4.1 ms (22.7) |
+
+  An edit's time is from its acknowledgement, with an embedder that looks for work every millisecond. The bounds are the
+  author's to set; the test sets none.
+- **Found: writing slows five to twenty-five times once a store has segments.** It is not the embedder's: a plain stream slows
+  as much, and by a profile it is reads of the catalog.
+  - `Catalog.at` and `SecurityCatalog.at` keep what they decoded, but find which version is current by scanning the
+    catalog's objects, on every call. Each scan reads, checks and decodes one whole block of every segment. The
+    sequencer's check that a key was not written since its snapshot does the same. No block is cached, and nothing says
+    that a segment does not hold a key.
+  - A micro-commit makes several such calls, and a session with a role makes many more (§6.9), so TCP suffers most.
+  - No test saw it, because `StreamThroughputTest` and the others stay inside one 64 MiB memtable.
+  - **Not fixed here.** It is on the path of every read and of access control, so it is a change of its own, for the
+    author to place. The two parts: know the current version of the catalog without a scan, and keep a point read
+    from touching segments that cannot hold its key.
 
 ---
 

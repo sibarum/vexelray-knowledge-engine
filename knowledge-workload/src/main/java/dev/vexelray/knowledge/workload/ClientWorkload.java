@@ -16,6 +16,9 @@ import java.nio.file.Path;
  * ({@code tcp:<host>:<port>} or {@code uds:<path>}), or {@code embedded:<dir>}. A phase prints
  * {@code ok <part> <phase> <found>} and exits 0, or prints {@code failed: ...} and exits 1. The kill test's writer
  * ({@code kill write}) prints {@code acked <n>} after each commit until killed.
+ *
+ * <p>Two parts are only here, not among {@link Workload}'s: {@link ClaimPart} ({@code claims}) and {@link EmbedPart}
+ * ({@code embed}), what an application does with priority transactions and an embedder (slice 6 plan §1 item 10).
  */
 public final class ClientWorkload {
 
@@ -46,7 +49,12 @@ public final class ClientWorkload {
                 if (part.equals("kill") && phase.equals("write")) {
                     write(engine);
                 }
-                found = Workload.phase(engine, part, part.equals("kill") ? 0 : Integer.parseInt(phase));
+                found = switch (part) {
+                    case "claims" -> ClaimPart.phase(engine, phase);
+                    case "embed" -> EmbedPart.phase(engine, phase);
+                    case "kill" -> Workload.phase(engine, part, 0);
+                    default -> Workload.phase(engine, part, Integer.parseInt(phase));
+                };
             }
             // After the close, so a runtime that does not close in order fails the run.
             System.out.println("ok " + part + " " + phase + " " + found);
