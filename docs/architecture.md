@@ -592,6 +592,8 @@ It is **pessimistic**, so nothing already acknowledged is ever revoked:
   raise a role's normal commits in rank.
 - **The exemption from X lasts only while it holds claims** (as proved in W0). Once it has committed or been ended, a
   commit of its that arrives late or again is refused at its deadline like any other.
+- *Built so far (2026-12-21, W1):* claims in the sequencer, checked against the Lean model. No transaction can ask for
+  them until W2.
 
 ### 7.4 Read-only snapshot
 

@@ -40,7 +40,25 @@ public sealed interface Outcome {
         }
     }
 
-    /** Refused: it arrived at or after its deadline, snapshot + X (architecture.md §6.3). */
+    /**
+     * Refused: a priority transaction has claimed a row it writes (architecture.md §7.3). Unlike a {@link Conflict},
+     * retrying at once cannot help: the claim stands until that transaction ends.
+     *
+     * @param rows  the claimed rows or index entries, described
+     * @param since when the earliest of those claims was made
+     */
+    record Claimed(List<String> rows, Timestamp since) implements Outcome {
+        public Claimed {
+            rows = List.copyOf(rows);
+        }
+
+        @Override
+        public boolean committed() {
+            return false;
+        }
+    }
+
+    /** Refused: it arrived at or after its deadline, snapshot + X (architecture.md §6.3). A priority transaction has none. */
     record DeadlineExceeded() implements Outcome {
         @Override
         public boolean committed() {

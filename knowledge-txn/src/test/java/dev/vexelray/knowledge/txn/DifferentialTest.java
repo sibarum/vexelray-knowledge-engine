@@ -31,7 +31,8 @@ import static org.junit.jupiter.api.Assertions.fail;
  * every final log must match. Since slice 5, changefeeds too: each opened on the sequencer's {@link FeedLog} at some
  * point of the history, replaying the log as it was then and taking each later batch, must give what
  * {@code Feed.lean}'s {@code feed} of the model's log gives, the seam composed as {@code feed_seam} composes it, and
- * stand at the applied watermark {@code canRead} allows.
+ * stand at the applied watermark {@code canRead} allows. Since slice 6, claims too: asked for as a transaction begins and
+ * later, released, and commits under them, many past their deadline.
  *
  * <p>How they cross: a line-based text format (documented in {@code Differential.lean}); the Lean side runs under
  * {@code lake env lean --run}, which interprets the model from the built proofs without compiling Mathlib natively.
@@ -62,18 +63,30 @@ final class DifferentialTest {
         int decided = 0;
         int served = 0;
         int fed = 0;
+        int granted = 0;
+        int refused = 0;
+        int claimed = 0;
+        int[] late = new int[1];
         for (int i = 0; i < count; i++) {
-            List<String> java = runJava(histories.get(i));
+            List<String> java = runJava(histories.get(i), late);
             if (!java.equals(lean.get(i))) {
                 fail("history " + i + " (seed " + (seed + i) + ") differs.\ninput:\n" + String.join("\n", histories.get(i))
                         + "\nlean:\n" + String.join("\n", lean.get(i)) + "\njava:\n" + String.join("\n", java));
             }
             decided += (int) java.stream().filter(l -> l.startsWith("decided")).count();
             served += (int) java.stream().filter(l -> l.startsWith("served")).count();
+            granted += (int) java.stream().filter(l -> l.equals("granted")).count();
+            refused += (int) java.stream().filter(l -> l.equals("refused")).count();
+            claimed += (int) java.stream().filter(l -> l.startsWith("decided") && l.contains("=l")).count();
             fed += (int) java.stream().filter(l -> l.startsWith("fed") && l.contains("@")).count();
         }
         assertTrue(decided > count * 3 && served > count && fed > count / 2, "too little exercised: " + decided
                 + " batches, " + served + " reads served, " + fed + " feeds read with something in them");
+        String claims = granted + " claims granted, " + refused + " refused, " + claimed + " batches with a commit"
+                + " refused as claimed, " + late[0] + " commits accepted past their deadline";
+        System.out.println("[differential] " + count + " histories: " + claims);
+        assertTrue(granted > count / 2 && refused > count / 10 && claimed > count / 10 && late[0] > count / 40,
+                "too little exercised: " + claims);
     }
 
     /** A random history: ticks, reads (some above the clock, some at timestamps in flight), batches, forces, and
@@ -86,14 +99,37 @@ final class DifferentialTest {
         List<Long> idems = new ArrayList<>();
         boolean inFlight = false;
         int feeds = 0;
-        for (int step = 0; step < 25; step++) {
-            int a = r.nextInt(10);
-            if (step == 24 && feeds > 0) {
+        long high = 0;                              // at or above the model's clock, without trusted stamps
+        long[] began = new long[4];                 // when each owner last asked for claims, and a key it asked for
+        long[] asked = {-1, -1, -1, -1};
+        for (int step = 0; step < 30; step++) {
+            int a = r.nextInt(12);
+            if (step == 29 && feeds > 0) {
                 h.add("feed " + r.nextInt(feeds));     // always one read at the end
-            } else             if (a < 2) {
-                long d = r.nextInt(4);
+            } else if (a == 10) {
+                // As a transaction begins, or later with its snapshot. Few owners and keys, so they meet.
+                int owner = 1 + r.nextInt(3);
+                StringBuilder c = new StringBuilder("claim " + owner + " "
+                        + (r.nextBoolean() ? "-" : Math.max(0, clock - r.nextInt(6))));
+                for (int k = 0; k < 1 + r.nextInt(2); k++) {
+                    long lo = r.nextInt(5);
+                    began[owner] = high;
+                    asked[owner] = lo;
+                    c.append(r.nextInt(3) == 0 ? " h" : " w").append(lo);
+                    if (r.nextInt(3) == 0) {
+                        c.append('-').append(lo + r.nextInt(3));
+                    }
+                }
+                h.add(c.toString());
+            } else if (a == 11) {
+                if (r.nextBoolean()) {
+                    h.add("release " + (1 + r.nextInt(3)));
+                }
+            } else if (a < 2) {
+                long d = r.nextInt(8) == 0 ? X + r.nextInt(4) : r.nextInt(4);   // sometimes past every deadline
                 h.add("tick " + d);
                 clock += d;
+                high += d;
             } else if (a < 4) {
                 // Mostly at or below the clock, sometimes at timestamps in flight or above it, which must wait.
                 long t = r.nextInt(4) == 0 ? clock + r.nextInt(2) : Math.max(0, clock - 2 - r.nextInt(8));
@@ -109,6 +145,13 @@ final class DifferentialTest {
                 for (int i = 0; i < n; i++) {
                     long idem = !idems.isEmpty() && r.nextInt(5) == 0 ? idems.get(r.nextInt(idems.size())) : 100 + nextId;
                     idems.add(idem);
+                    int owner = 1 + r.nextInt(3);
+                    if (asked[owner] >= 0 && r.nextInt(4) == 0) {
+                        // A priority transaction that writes what it claimed, at the snapshot it took after.
+                        h.add("commit " + nextId++ + " " + idem + " " + began[owner] + " " + began[owner] + " 0 1 "
+                                + asked[owner] + " o" + owner);
+                        continue;
+                    }
                     boolean trusted = r.nextInt(4) == 0;
                     long snapshot = Math.max(0, clock - r.nextInt((int) X + 3));
                     long stamp = trusted ? Math.max(0, clock - 5 + r.nextInt(9)) : clock;
@@ -126,11 +169,15 @@ final class DifferentialTest {
                             c.append('-').append(lo + r.nextInt(3));
                         }
                     }
+                    if (r.nextInt(3) == 0) {
+                        c.append(" o").append(1 + r.nextInt(3));
+                    }
                     h.add(c.toString());
                 }
                 inFlight = true;
                 // The model's clock moves with the stamps; the generator only needs it roughly.
                 clock += 2;
+                high += n;
             } else if (a == 8 && (feeds == 0 || r.nextBoolean())) {
                 h.add("subscribe " + feeds++ + " " + Math.max(0, clock - r.nextInt(8)));
             } else if (a == 8) {
@@ -145,7 +192,7 @@ final class DifferentialTest {
     }
 
     /** Runs a history through the Java sequencer, printing what {@code Differential.lean} prints. */
-    static List<String> runJava(List<String> history) throws IOException {
+    static List<String> runJava(List<String> history, int[] late) throws IOException {
         List<String> out = new ArrayList<>();
         Bench b = null;
         List<String> log = new ArrayList<>();
@@ -178,20 +225,24 @@ final class DifferentialTest {
                     case "prepare" -> {
                         int n = Integer.parseInt(w[1]);
                         List<CommitRequest> batch = new ArrayList<>();
+                        long now = b.clock.value();
                         for (int k = 1; k <= n; k++) {
                             String[] c = history.get(i + k).split(" ");
                             List<Long> keys = new ArrayList<>();
                             List<long[]> guards = new ArrayList<>();
+                            long owner = 0;
                             for (int j = 7; j < c.length; j++) {
                                 if (c[j].startsWith("g")) {
                                     String[] g = c[j].substring(1).split("-");
                                     guards.add(g.length == 1 ? new long[] {Long.parseLong(g[0])}
                                             : new long[] {Long.parseLong(g[0]), Long.parseLong(g[1])});
+                                } else if (c[j].startsWith("o")) {
+                                    owner = Long.parseLong(c[j].substring(1));
                                 } else {
                                     keys.add(Long.parseLong(c[j]));
                                 }
                             }
-                            batch.add(Bench.commit(Long.parseLong(c[1]), Long.parseLong(c[2]), Long.parseLong(c[3]),
+                            batch.add(Bench.commit(owner, Long.parseLong(c[1]), Long.parseLong(c[2]), Long.parseLong(c[3]),
                                     Long.parseLong(c[4]), c[5].equals("1"), c[6].equals("1"), guards,
                                     keys.stream().mapToLong(Long::longValue).toArray()));
                         }
@@ -202,10 +253,26 @@ final class DifferentialTest {
                             line.add(d.request().txnId() + "=" + show(o));
                             if (!(d.outcome() instanceof Outcome.Duplicate) && o instanceof Outcome.Committed(var ts)) {
                                 inFlight.add(d.request().txnId() + "@" + ts.wallMicros());
+                                if (d.request().snapshot().wallMicros() + X <= now) {
+                                    late[0]++;
+                                }
                             }
                         }
                         out.add("decided " + String.join(" ", line));
                     }
+                    case "claim" -> {
+                        List<ClaimRequest.Want> wants = new ArrayList<>();
+                        for (int j = 3; j < w.length; j++) {
+                            String[] g = w[j].substring(1).split("-");
+                            long[] item = g.length == 1 ? new long[] {Long.parseLong(g[0])}
+                                    : new long[] {Long.parseLong(g[0]), Long.parseLong(g[1])};
+                            wants.add(w[j].startsWith("w") ? Bench.write(item) : Bench.hold(item));
+                        }
+                        out.add(b.ask(b.claim(Long.parseLong(w[1]), w[2].equals("-") ? null : Long.valueOf(w[2]),
+                                wants.toArray(ClaimRequest.Want[]::new)))
+                                instanceof ClaimRequest.Grant.Granted ? "granted" : "refused");
+                    }
+                    case "release" -> b.release(Long.parseLong(w[1]));
                     case "publish" -> {
                         b.sequencer.publish();
                         log.addAll(inFlight);
@@ -253,6 +320,7 @@ final class DifferentialTest {
             case Outcome.Committed(var ts) -> "c" + ts.wallMicros();
             case Outcome.Conflict c -> "x";
             case Outcome.DeadlineExceeded d -> "e";
+            case Outcome.Claimed c -> "l";
             default -> throw new IllegalStateException(o.toString());
         };
     }
@@ -285,7 +353,7 @@ final class DifferentialTest {
             List<String> current = new ArrayList<>();
             for (String line : stdout.get().split("\r?\n")) {
                 if (line.startsWith("decided") || line.startsWith("served") || line.startsWith("fed ")
-                        || line.equals("waiting")) {
+                        || line.equals("waiting") || line.equals("granted") || line.equals("refused")) {
                     current.add(line);
                 } else if (line.startsWith("end clock=")) {
                     current.add(line);

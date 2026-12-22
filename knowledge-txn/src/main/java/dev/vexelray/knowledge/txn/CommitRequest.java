@@ -23,10 +23,20 @@ import java.util.List;
  *                       {@code guards}
  * @param reads          what it read, as {@link ReadItem}s: recorded for {@code SERIALIZABLE}, not validated yet
  * @param unique         the unique indexes its rows must not collide in, checked at validation
+ * @param owner          the priority transaction whose claims it commits under, the model's {@code owner}; 0 for none.
+ *                       While that transaction holds a claim, the commit has no deadline
  */
 public record CommitRequest(long txnId, byte[] idempotencyKey, Timestamp snapshot, Timestamp stamp, boolean trusted,
                             boolean priority, List<CommitRecord.Write> writes, List<ReadItem> guards,
-                            List<ReadItem> reads, List<UniqueCheck> unique) {
+                            List<ReadItem> reads, List<UniqueCheck> unique, long owner)
+        implements Sequencer.Work {
+
+    /** A commit under no claims. */
+    public CommitRequest(long txnId, byte[] idempotencyKey, Timestamp snapshot, Timestamp stamp, boolean trusted,
+                         boolean priority, List<CommitRecord.Write> writes, List<ReadItem> guards,
+                         List<ReadItem> reads, List<UniqueCheck> unique) {
+        this(txnId, idempotencyKey, snapshot, stamp, trusted, priority, writes, guards, reads, unique, 0);
+    }
 
     public CommitRequest {
         idempotencyKey = idempotencyKey == null ? null : idempotencyKey.clone();

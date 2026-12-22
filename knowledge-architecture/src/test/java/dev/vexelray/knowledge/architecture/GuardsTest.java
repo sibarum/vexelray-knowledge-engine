@@ -76,6 +76,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * guard 1 over {@code knowledge-client}, which may name the protocol and the API alone; guard 3, every intrabuf record
  * in it declares BACKWARD or FULL (C-15).
  *
+ * And slice 6's (plan §9): guard 1, only {@code Sequencer} makes or changes {@code Claims}.
+ *
  * Each guard is shown red on a planted violation in its own test, and quiet on look-alikes it must not flag.
  */
 final class GuardsTest {
@@ -274,6 +276,39 @@ final class GuardsTest {
     void m6Guard4SeesARequestTheTableDoesNotName() {
         assertEquals(1, unnamed(List.of(dev.vexelray.knowledge.wire.Get.class, PlantedRequest.class),
                 dev.vexelray.knowledge.runtime.Requests.PRIVILEGE).size());
+    }
+
+    static final String CLAIMS = ENGINE + "txn/Claims";
+
+    /** What makes or changes the claims (slice 6 plan §9, guard 1). */
+    static final Set<String> CHANGES_CLAIMS = Set.of(CLAIMS + ".<init>", CLAIMS + ".grant", CLAIMS + ".release");
+
+    /** Slice 6's guard 1: the claims made or changed by the class in {@code file}, unless it is the sequencer. */
+    static List<String> claims(String file, ConstantPool pool) {
+        String sequencer = ENGINE + "txn/Sequencer";
+        if (file.equals(sequencer + ".class") || file.startsWith(sequencer + "$")) {
+            return List.of();
+        }
+        return pool.members().stream().filter(CHANGES_CLAIMS::contains).sorted().toList();
+    }
+
+    @Test
+    void slice6Guard1OnlyTheSequencerChangesClaims() {
+        List<String> found = new ArrayList<>();
+        ConstantPool.module(Sequencer.class).forEach((file, pool) -> claims(file, pool)
+                .forEach(m -> found.add(file + " uses " + m)));
+        assertEquals(List.of(), found);
+    }
+
+    /** The class is package-private, so the violation is the sequencer's own pool under another class's name. */
+    @Test
+    void slice6Guard1SeesAnotherClassChangingClaims() {
+        ConstantPool sequencer = ConstantPool.of(Sequencer.class);
+        assertEquals(CHANGES_CLAIMS, Set.copyOf(claims(ENGINE + "txn/Transaction.class", sequencer)));
+        assertEquals(CHANGES_CLAIMS, Set.copyOf(claims(ENGINE + "txn/SequencerHelper.class", sequencer)));
+        // Asking is allowed to anyone.
+        assertEquals(List.of(), claims(ENGINE + "txn/Transaction.class",
+                new ConstantPool(List.of(), Set.of(), Set.of(CLAIMS + ".claimed", CLAIMS + ".isEmpty"))));
     }
 
     static List<String> compat(ConstantPool pool) {

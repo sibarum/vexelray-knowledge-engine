@@ -37,11 +37,12 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <ol>
  *   <li>answers a commit whose idempotency key was decided within the window with the recorded outcome, and refuses
- *       one past its deadline, {@code snapshot + X};</li>
+ *       one past its deadline, {@code snapshot + X}, unless its transaction holds claims;</li>
  *   <li>sorts the rest by rank: a {@code COMMIT_PRIORITY} holder first, then the newer snapshot, the earlier proposed
  *       commit timestamp (a trusted one clamped to {@code max(stamp, now − δ)}), a trusted client over an untrusted
  *       one, the lower transaction id;</li>
- *   <li>validates in rank order: a commit conflicts with any version committed after its snapshot on a key it writes
+ *   <li>validates in rank order: a commit that writes a key another transaction has claimed is refused
+ *       ({@link Outcome.Claimed}), and one conflicts with any version committed after its snapshot on a key it writes
  *       or guards, or in a range it guards, including versions in flight and accepted earlier in the batch;</li>
  *   <li>stamps each accepted commit above the clock, the trusted client's stamp, and the timestamp cache of every key
  *       it writes, so every commit timestamp is above the clock and the log stays in timestamp order;</li>
@@ -52,6 +53,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * Deciding an idempotency key records it at once, so a duplicate within one batch is answered like one from an
  * earlier batch (the model's reading). Decided keys are rows of {@code $idempotency}, written in the same force as
  * the batch, so deduplication survives a restart within the window.
+ *
+ * <p><b>Claims</b> (slice 6 plan §6.2). A priority transaction's claims are asked for, granted and released in the same
+ * step, in rank order with the batch's commits, which makes a batch a sequence of the model's {@code prepare}s and
+ * {@code claim}s. A commit accepted under claims releases them at once; one that is refused keeps them until its
+ * transaction's {@link #release}. While its owner holds a claim a commit has no deadline, whatever flags it carries.
  *
  * <p><b>Reads.</b> A read at {@code T} is served only when {@code T} is at or below the clock and below every
  * timestamp in flight ({@link #canRead}): the applied watermark has reached it. Waiting for the clock alone is not
@@ -67,6 +73,59 @@ public final class Sequencer {
 
     /** A commit and its outcome, in the order decided. */
     public record Decided(CommitRequest request, Outcome outcome) {
+    }
+
+    /** What a step decides, with what ranks it. */
+    public sealed interface Work permits CommitRequest, ClaimRequest, Release {
+
+        boolean priority();
+
+        /** The snapshot, or {@code null} for one not taken yet, which is newer than any. */
+        Timestamp snapshot();
+
+        Timestamp stamp();
+
+        boolean trusted();
+
+        long txnId();
+    }
+
+    /** A priority transaction's end: its claims go (the model's {@code release}). */
+    record Release(long owner) implements Work {
+
+        @Override
+        public boolean priority() {
+            return true;
+        }
+
+        @Override
+        public Timestamp snapshot() {
+            return null;
+        }
+
+        @Override
+        public Timestamp stamp() {
+            return Timestamp.ZERO;
+        }
+
+        @Override
+        public boolean trusted() {
+            return false;
+        }
+
+        @Override
+        public long txnId() {
+            return owner;
+        }
+    }
+
+    /**
+     * What a batch came to.
+     *
+     * @param commits each commit's outcome, in the order decided
+     * @param grants  the answer to each request for claims, by the request itself
+     */
+    record Batch(List<Decided> commits, Map<ClaimRequest, ClaimRequest.Grant> grants) {
     }
 
     /**
@@ -147,7 +206,21 @@ public final class Sequencer {
     private record InFlight(CommitRequest request, Timestamp ts, CommitRecord.Write seen) {
     }
 
-    private record Submitted(CommitRequest request, CompletableFuture<Outcome> answer) {
+    /** Work queued for the next step, and who waits for it. */
+    private sealed interface Submitted {
+        Work work();
+
+        CompletableFuture<?> answer();
+    }
+
+    private record SubmittedCommit(CommitRequest work, CompletableFuture<Outcome> answer) implements Submitted {
+    }
+
+    private record SubmittedClaim(ClaimRequest work, CompletableFuture<ClaimRequest.Grant> answer)
+            implements Submitted {
+    }
+
+    private record SubmittedRelease(Release work, CompletableFuture<Void> answer) implements Submitted {
     }
 
     private final VersionStore store;
@@ -187,6 +260,7 @@ public final class Sequencer {
     }
     private final Map<String, Seen> seen = new HashMap<>();
     private final List<InFlight> inFlight = new ArrayList<>();
+    private final Claims claims = new Claims();
     private final Map<CommitRequest.ObjectKey, Timestamp> inFlightKeys = new HashMap<>();
     private final List<CommitRecord.Write> unsavedSeen = new ArrayList<>();
     private final List<Timestamp> unsavedSeenAt = new ArrayList<>();
@@ -228,18 +302,43 @@ public final class Sequencer {
 
     /** Queues a commit for the next step. The answer completes once the commit is decided and durable. */
     public CompletableFuture<Outcome> submit(CommitRequest request) {
-        CompletableFuture<Outcome> answer = new CompletableFuture<>();
-        if (failed) {
-            answer.completeExceptionally(new IOException("the sequencer has failed; reopen the shard"));
-        } else {
-            queue.add(new Submitted(request, answer));
-            queuedWake.run();
-        }
-        return answer;
+        SubmittedCommit s = new SubmittedCommit(request, new CompletableFuture<>());
+        enqueue(s);
+        return s.answer;
     }
 
     /**
-     * Decides a batch of the queued commits, makes it durable, applies it and answers it.
+     * Queues a request for claims (the model's {@code claim}). The answer completes once everything decided before the
+     * grant is durable and applied, so a snapshot then taken at the applied watermark sees all of it, and nothing it
+     * claimed can change afterwards ({@code claim_then_snapshot}).
+     */
+    public CompletableFuture<ClaimRequest.Grant> claim(ClaimRequest request) {
+        SubmittedClaim s = new SubmittedClaim(request, new CompletableFuture<>());
+        enqueue(s);
+        return s.answer;
+    }
+
+    /**
+     * Queues the end of a priority transaction: once the answer completes, it holds no claims. Work of the same
+     * transaction queued before this is decided first.
+     */
+    public CompletableFuture<Void> release(long owner) {
+        SubmittedRelease s = new SubmittedRelease(new Release(owner), new CompletableFuture<>());
+        enqueue(s);
+        return s.answer;
+    }
+
+    private void enqueue(Submitted s) {
+        if (failed) {
+            s.answer().completeExceptionally(new IOException("the sequencer has failed; reopen the shard"));
+        } else {
+            queue.add(s);
+            queuedWake.run();
+        }
+    }
+
+    /**
+     * Decides a batch of what is queued, makes it durable, applies it and answers it.
      *
      * @return whether there was anything to do
      */
@@ -264,24 +363,28 @@ public final class Sequencer {
         if (batch.isEmpty() && !pending) {
             return false;
         }
-        Map<CommitRequest, CompletableFuture<Outcome>> answers = new IdentityHashMap<>();
-        for (Submitted s : batch) {
-            answers.put(s.request, s.answer);
-        }
         try {
-            List<Decided> decided = prepare(batch.stream().map(Submitted::request).toList());
+            Batch decided = decide(batch.stream().map(Submitted::work).toList());
             publish();
-            for (Decided d : decided) {
-                answers.get(d.request).complete(d.outcome);
+            Map<CommitRequest, Outcome> outcomes = new IdentityHashMap<>();
+            for (Decided d : decided.commits) {
+                outcomes.put(d.request, d.outcome);
+            }
+            for (Submitted s : batch) {
+                switch (s) {
+                    case SubmittedCommit c -> c.answer.complete(outcomes.get(c.work));
+                    case SubmittedClaim c -> c.answer.complete(decided.grants.get(c.work));
+                    case SubmittedRelease e -> e.answer.complete(null);
+                }
             }
             return true;
         } catch (IOException | RuntimeException e) {
             failed = true;
-            for (CompletableFuture<Outcome> a : answers.values()) {
-                a.completeExceptionally(e);
+            for (Submitted s : batch) {
+                s.answer().completeExceptionally(e);
             }
             for (Submitted s; (s = queue.poll()) != null; ) {
-                s.answer.completeExceptionally(e);
+                s.answer().completeExceptionally(e);
             }
             for (Backfill b; (b = backfills.poll()) != null; ) {
                 b.durable().completeExceptionally(e);
@@ -297,14 +400,39 @@ public final class Sequencer {
      * @return each commit's outcome, in rank order
      */
     public List<Decided> prepare(List<CommitRequest> batch) throws IOException {
+        return decide(List.copyOf(batch)).commits;
+    }
+
+    /**
+     * The same for a batch that may hold requests for claims and releases (the model's {@code claim} and
+     * {@code release}, between {@code prepare}s), taken in rank order with the commits. A release comes before all of
+     * them, unless the batch holds earlier work of its own transaction, and then after all of them.
+     */
+    Batch decide(List<Work> batch) throws IOException {
         lock.lock();
         try {
             Timestamp now = clock.now();
-            List<CommitRequest> ranked = new ArrayList<>(batch);
+            List<Work> ranked = new ArrayList<>(batch.size());
+            List<Long> ending = new ArrayList<>();
+            for (Work w : batch) {
+                if (!(w instanceof Release(long owner))) {
+                    ranked.add(w);
+                } else if (ranked.stream().anyMatch(e -> owner(e) == owner)) {
+                    ending.add(owner);
+                } else {
+                    claims.release(owner);
+                }
+            }
             ranked.sort(rank(now));
             Map<CommitRequest.ObjectKey, Timestamp> accepted = new HashMap<>();
             List<Decided> decided = new ArrayList<>();
-            for (CommitRequest c : ranked) {
+            Map<ClaimRequest, ClaimRequest.Grant> grants = new IdentityHashMap<>();
+            for (Work w : ranked) {
+                if (w instanceof ClaimRequest r) {
+                    grants.put(r, grant(r, accepted));
+                    continue;
+                }
+                CommitRequest c = (CommitRequest) w;
                 String idem = c.idempotencyKey() == null ? null : idemId(c.idempotencyKey());
                 Seen before = idem == null ? null : seen.get(idem);
                 if (before != null && !now.isAfter(before.time.plusMicros(config.idempotencyMicros()))) {
@@ -327,18 +455,102 @@ public final class Sequencer {
                 }
                 decided.add(new Decided(c, o));
             }
-            return decided;
+            ending.forEach(claims::release);
+            return new Batch(decided, grants);
         } finally {
             lock.unlock();
         }
     }
 
+    /** The priority transaction that work belongs to; 0 for none. */
+    private static long owner(Work w) {
+        return switch (w) {
+            case CommitRequest c -> c.owner();
+            case ClaimRequest r -> r.owner();
+            case Release(long owner) -> owner;
+        };
+    }
+
+    /** Grants all of {@code r}'s claims, or none (the model's {@code grantable} and {@code grant}). */
+    private ClaimRequest.Grant grant(ClaimRequest r, Map<CommitRequest.ObjectKey, Timestamp> accepted)
+            throws IOException {
+        List<String> rows = new ArrayList<>();
+        Timestamp since = null;
+        for (ClaimRequest.Want w : r.wants()) {
+            Claims.InTheWay c = claims.inTheWay(r.owner(), w);
+            if (c != null) {
+                rows.add(describer.describe(object(w.item()), c.key()));
+                since = earliest(since, c.since());
+            }
+        }
+        if (!rows.isEmpty()) {
+            return new ClaimRequest.Grant.Refused(new Outcome.Claimed(rows, since));
+        }
+        if (r.snapshot() != null) {
+            Timestamp winner = null;
+            for (ClaimRequest.Want w : r.wants()) {
+                Timestamp newest = newest(w.item(), accepted);
+                if (newest != null && newest.isAfter(r.snapshot())) {
+                    rows.add(describe(w.item()));
+                    winner = latest(winner, newest);
+                }
+            }
+            if (!rows.isEmpty()) {
+                return new ClaimRequest.Grant.Refused(new Outcome.Conflict(rows, winner));
+            }
+        }
+        // The clock is at or above every timestamp given out so far, and a claim takes none itself.
+        Timestamp at = clock.current();
+        claims.grant(r.owner(), r.wants(), at);
+        return new ClaimRequest.Grant.Granted(at);
+    }
+
+    private static int object(CommitRequest.ReadItem item) {
+        return switch (item) {
+            case CommitRequest.KeyRead k -> k.objectId();
+            case CommitRequest.RangeRead r -> r.objectId();
+        };
+    }
+
+    private String describe(CommitRequest.ReadItem item) {
+        return switch (item) {
+            case CommitRequest.KeyRead(int o, byte[] k) -> describer.describe(o, k);
+            case CommitRequest.RangeRead r -> "the range from " + describer.describe(r.objectId(), r.from());
+        };
+    }
+
+    /** The newest version of anything {@code item} covers: committed, in flight, or accepted earlier in the batch. */
+    private Timestamp newest(CommitRequest.ReadItem item, Map<CommitRequest.ObjectKey, Timestamp> accepted)
+            throws IOException {
+        return switch (item) {
+            case CommitRequest.KeyRead(int o, byte[] key) -> {
+                CommitRequest.ObjectKey k = new CommitRequest.ObjectKey(o, key);
+                yield latest(store.newestTimestamp(o, key), latest(inFlightKeys.get(k), accepted.get(k)));
+            }
+            case CommitRequest.RangeRead r -> latest(store.newestTimestampIn(r.objectId(), r.from(), r.to()),
+                    latest(newestIn(inFlightKeys, r), newestIn(accepted, r)));
+        };
+    }
+
     private Outcome judge(CommitRequest c, Timestamp now, Map<CommitRequest.ObjectKey, Timestamp> accepted)
             throws IOException {
-        if (!c.snapshot().plusMicros(config.deadlineMicros()).isAfter(now)) {
+        if (!c.snapshot().plusMicros(config.deadlineMicros()).isAfter(now) && !claims.holding(c.owner())) {
             return new Outcome.DeadlineExceeded();
         }
         List<String> rows = new ArrayList<>();
+        if (!claims.isEmpty()) {
+            Timestamp since = null;
+            for (CommitRecord.Write w : c.writes()) {
+                Claims.InTheWay other = claims.claimed(c.owner(), w.objectId(), w.key());
+                if (other != null) {
+                    rows.add(describer.describe(w.objectId(), w.key()));
+                    since = earliest(since, other.since());
+                }
+            }
+            if (!rows.isEmpty()) {
+                return new Outcome.Claimed(rows, since);
+            }
+        }
         Timestamp winner = null;
         List<CommitRequest.ObjectKey> keys = new ArrayList<>();
         for (CommitRecord.Write w : c.writes()) {
@@ -362,11 +574,9 @@ public final class Sequencer {
         // A range guard (the model's guarded): any version in the range after the snapshot, committed, in flight or
         // accepted earlier in the batch.
         for (CommitRequest.RangeRead r : ranges) {
-            Timestamp newest = store.newestTimestampIn(r.objectId(), r.from(), r.to());
-            newest = latest(newest, newestIn(inFlightKeys, r));
-            newest = latest(newest, newestIn(accepted, r));
+            Timestamp newest = newest(r, accepted);
             if (newest != null && newest.isAfter(c.snapshot())) {
-                rows.add("the range from " + describer.describe(r.objectId(), r.from()));
+                rows.add(describe(r));
                 winner = latest(winner, newest);
             }
         }
@@ -391,6 +601,9 @@ public final class Sequencer {
             CommitRequest.ObjectKey k = new CommitRequest.ObjectKey(w.objectId(), w.key());
             accepted.put(k, ts);
             inFlightKeys.put(k, latest(inFlightKeys.get(k), ts));
+        }
+        if (c.owner() != 0) {
+            claims.release(c.owner());
         }
         return new Outcome.Committed(ts);
     }
@@ -450,14 +663,14 @@ public final class Sequencer {
     }
 
     /** The rank as an ascending order (architecture.md §6.4), at batch time {@code now}. */
-    private Comparator<CommitRequest> rank(Timestamp now) {
+    private Comparator<Work> rank(Timestamp now) {
         Timestamp clampFloor = config.rankClampMicros() == Long.MAX_VALUE ? Timestamp.ZERO
                 : now.plusMicros(-config.rankClampMicros());
-        return Comparator.<CommitRequest, Boolean>comparing(c -> !c.priority())
-                .thenComparing(CommitRequest::snapshot, Comparator.reverseOrder())
+        return Comparator.<Work, Boolean>comparing(c -> !c.priority())
+                .thenComparing(Work::snapshot, Comparator.nullsFirst(Comparator.reverseOrder()))
                 .thenComparing(c -> c.trusted() ? Timestamp.max(c.stamp(), clampFloor) : c.stamp())
                 .thenComparing(c -> !c.trusted())
-                .thenComparingLong(CommitRequest::txnId);
+                .thenComparingLong(Work::txnId);
     }
 
     /**
@@ -667,13 +880,7 @@ public final class Sequencer {
             }
             case Outcome.Conflict(List<String> rows, Timestamp winner) -> {
                 out.writeByte(2);
-                out.writeBytes(winner.toBytes());
-                Varint.write(out, rows.size());
-                for (String r : rows) {
-                    byte[] b = r.getBytes(StandardCharsets.UTF_8);
-                    Varint.write(out, b.length);
-                    out.writeBytes(b);
-                }
+                writeRows(out, winner, rows);
             }
             case Outcome.DeadlineExceeded d -> out.writeByte(3);
             case Outcome.ConstraintViolated(String what) -> {
@@ -682,8 +889,31 @@ public final class Sequencer {
                 Varint.write(out, b.length);
                 out.writeBytes(b);
             }
+            case Outcome.Claimed(List<String> rows, Timestamp since) -> {
+                out.writeByte(5);
+                writeRows(out, since, rows);
+            }
             case Outcome.Duplicate(Outcome original) -> writeOutcome(out, original);
         }
+    }
+
+    private static void writeRows(ByteWriter out, Timestamp at, List<String> rows) {
+        out.writeBytes(at.toBytes());
+        Varint.write(out, rows.size());
+        for (String r : rows) {
+            byte[] b = r.getBytes(StandardCharsets.UTF_8);
+            Varint.write(out, b.length);
+            out.writeBytes(b);
+        }
+    }
+
+    private static List<String> readRows(ByteReader in) {
+        int n = Varint.readLength(in, in.remaining());
+        List<String> rows = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            rows.add(new String(in.readBytes(Varint.readLength(in, in.remaining())), StandardCharsets.UTF_8));
+        }
+        return rows;
     }
 
     private static Outcome readOutcome(ByteReader in) {
@@ -692,16 +922,15 @@ public final class Sequencer {
             case 1 -> new Outcome.Committed(Timestamp.readFrom(in.readBytes(Timestamp.BYTES), 0));
             case 2 -> {
                 Timestamp winner = Timestamp.readFrom(in.readBytes(Timestamp.BYTES), 0);
-                int n = Varint.readLength(in, in.remaining());
-                List<String> rows = new ArrayList<>();
-                for (int i = 0; i < n; i++) {
-                    rows.add(new String(in.readBytes(Varint.readLength(in, in.remaining())), StandardCharsets.UTF_8));
-                }
-                yield new Outcome.Conflict(rows, winner);
+                yield new Outcome.Conflict(readRows(in), winner);
             }
             case 3 -> new Outcome.DeadlineExceeded();
             case 4 -> new Outcome.ConstraintViolated(
                     new String(in.readBytes(Varint.readLength(in, in.remaining())), StandardCharsets.UTF_8));
+            case 5 -> {
+                Timestamp since = Timestamp.readFrom(in.readBytes(Timestamp.BYTES), 0);
+                yield new Outcome.Claimed(readRows(in), since);
+            }
             default -> throw new MalformedException("outcome tag " + tag);
         };
     }
@@ -718,6 +947,10 @@ public final class Sequencer {
 
     private static Timestamp latest(Timestamp a, Timestamp b) {
         return a == null ? b : b == null ? a : Timestamp.max(a, b);
+    }
+
+    private static Timestamp earliest(Timestamp a, Timestamp b) {
+        return a == null || b.isBefore(a) ? b : a;
     }
 
     /** A describer that names keys by object id and hex, for when nothing better is known. */

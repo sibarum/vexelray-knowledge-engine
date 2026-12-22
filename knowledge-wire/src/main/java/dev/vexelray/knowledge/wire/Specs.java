@@ -373,6 +373,7 @@ public final class Specs {
         return switch (o) {
             case Outcome.Committed c -> new OutcomeSpec("committed", stamp(c.commitTs()), List.of(), null, null);
             case Outcome.Conflict c -> new OutcomeSpec("conflict", stamp(c.winner()), c.rows(), null, null);
+            case Outcome.Claimed c -> new OutcomeSpec("claimed", stamp(c.since()), c.rows(), null, null);
             case Outcome.DeadlineExceeded d -> new OutcomeSpec("deadline", null, List.of(), null, null);
             case Outcome.ConstraintViolated c -> new OutcomeSpec("constraint", null, List.of(), c.constraint(), null);
             case Outcome.Duplicate d -> new OutcomeSpec("duplicate", null, List.of(), null, outcome(d.original()));
@@ -383,6 +384,7 @@ public final class Specs {
         return switch (o.kind()) {
             case "committed" -> new Outcome.Committed(timestamp(o.at()));
             case "conflict" -> new Outcome.Conflict(o.rows(), timestamp(o.at()));
+            case "claimed" -> new Outcome.Claimed(o.rows(), timestamp(o.at()));
             case "deadline" -> new Outcome.DeadlineExceeded();
             case "constraint" -> new Outcome.ConstraintViolated(o.constraint());
             case "duplicate" -> {

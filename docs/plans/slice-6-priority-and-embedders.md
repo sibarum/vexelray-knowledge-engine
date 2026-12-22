@@ -1,7 +1,7 @@
 # Slice 6: priority transactions and asynchronous embedding versions
 
-Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0,
-the proofs, is done; no engine code is written yet, and next is W1. This is the second half of M7 in
+Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0
+(the proofs) and W1 (claims in the sequencer) are done; next is W2. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -206,6 +206,27 @@ deleted (`unheld_guard_loses`).
   A deleted row's marker must also outlive it, or a conflict could be missed. That holds by the same rule, and a test
   checks it at an age past R.
 - **`Priorities`,** a step method, ends those past their age. The daemon that runs the compactor's step runs it.
+
+**As built in W1** (2026-12-21). The sequencer has claims; nothing in the engine asks for them until W2.
+
+- **`Claims`** keeps each owner's claims as disjoint spans of keys, per object and kind, rather than one map by key and
+  one list of ranges. Every question is then one lookup per owner, and there are at most `knowledge.priority.max`.
+- **A commit names its owner** (`CommitRequest.owner`), and is exempt from the deadline while that owner holds a claim,
+  as W0 modelled it.
+- **`Sequencer.claim` and `release`** are queued like commits and answered from the step, after it has published. A
+  claim made as a transaction begins ranks as the newest snapshot, so before any commit without priority in its batch.
+  A release goes before its batch, unless the batch holds earlier work of the same transaction, and then after it.
+  So a commit sent just before its transaction was closed keeps its exemption, and a claim sent just before leaves
+  nothing behind.
+- **A `Claimed` outcome is remembered** by its idempotency key, as a `Conflict` is, so `$idempotency` rows have a new tag
+  (5). It has its form on the wire already, since `OutcomeSpec` had room for it.
+- **§1 item 5, measured:** old and new classes in one JVM, 15 alternating rounds each, twice, on a real directory. A lone
+  commit: 0.99 and 0.99 of before (1.95 ms). 10,000 micro-commits: 1.03 and 0.91 (about 470 ms). Within the 1.1.
+- **Left for W2:**
+  - An index build whose last commit meets a hold on `$table` is refused and tries again at once. It must wait for the
+    hold instead, or it spins until that transaction ends.
+  - Checking that a unique value is free as its hold is granted.
+  - The earlier refusal in `Transaction`'s write calls.
 
 ### 6.3 The API and administration (`knowledge-api`)
 

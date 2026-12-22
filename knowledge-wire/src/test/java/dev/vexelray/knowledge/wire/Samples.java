@@ -98,7 +98,8 @@ final class Samples {
     static final List<Outcome> OUTCOMES = List.of(new Outcome.Committed(TS),
             new Outcome.Conflict(List.of("member " + ID), TS), new Outcome.DeadlineExceeded(),
             new Outcome.ConstraintViolated("unique member_name"),
-            new Outcome.Duplicate(new Outcome.Conflict(List.of("x"), TS)));
+            new Outcome.Duplicate(new Outcome.Conflict(List.of("x"), TS)),
+            new Outcome.Claimed(List.of("member " + ID), TS));
 
     static final Plan PLAN = new Plan("Filter", "age > 3", 12, List.of(new Plan("Scan", "member", 40, List.of())));
 

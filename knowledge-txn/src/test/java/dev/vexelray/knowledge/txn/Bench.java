@@ -66,17 +66,51 @@ final class Bench implements AutoCloseable {
     /** The same with guards: {@code {k}} guards key {@code k}, {@code {lo, hi}} the keys {@code lo..hi}. */
     static CommitRequest commit(long id, long idem, long snapshot, long stamp, boolean trusted, boolean priority,
                                 List<long[]> guards, long... writes) {
+        return commit(0, id, idem, snapshot, stamp, trusted, priority, guards, writes);
+    }
+
+    /** The same under the claims of {@code owner}, the model's {@code owner}; 0 for none. */
+    static CommitRequest commit(long owner, long id, long idem, long snapshot, long stamp, boolean trusted,
+                                boolean priority, List<long[]> guards, long... writes) {
         List<CommitRecord.Write> ws = new ArrayList<>();
         for (long k : writes) {
             ws.add(new CommitRecord.Write(OBJECT, key(k), key(id)));
         }
         List<CommitRequest.ReadItem> gs = new ArrayList<>();
         for (long[] g : guards) {
-            gs.add(g.length == 1 ? new CommitRequest.KeyRead(OBJECT, key(g[0]))
-                    : new CommitRequest.RangeRead(OBJECT, key(g[0]), key(g[1] + 1)));
+            gs.add(item(g));
         }
         return new CommitRequest(id, key(idem), NatClock.ts(snapshot), NatClock.ts(stamp), trusted, priority, ws,
-                gs, List.of(), List.of());
+                gs, List.of(), List.of(), owner);
+    }
+
+    /** The model's {@code ReadItem}: {@code {k}} is key {@code k}, {@code {lo, hi}} the keys {@code lo..hi}. */
+    static CommitRequest.ReadItem item(long... g) {
+        return g.length == 1 ? new CommitRequest.KeyRead(OBJECT, key(g[0]))
+                : new CommitRequest.RangeRead(OBJECT, key(g[0]), key(g[1] + 1));
+    }
+
+    static ClaimRequest.Want write(long... item) {
+        return new ClaimRequest.Want(item(item), ClaimRequest.Kind.WRITE);
+    }
+
+    static ClaimRequest.Want hold(long... item) {
+        return new ClaimRequest.Want(item(item), ClaimRequest.Kind.HOLD);
+    }
+
+    /** The model's {@code claim}: {@code snapshot} is {@code null} as the transaction begins. */
+    ClaimRequest claim(long owner, Long snapshot, ClaimRequest.Want... wants) {
+        return new ClaimRequest(owner, snapshot == null ? null : NatClock.ts(snapshot), clock.current(),
+                List.of(wants));
+    }
+
+    /** Asks for claims in a batch of their own. */
+    ClaimRequest.Grant ask(ClaimRequest r) throws IOException {
+        return sequencer.decide(List.of(r)).grants().get(r);
+    }
+
+    void release(long owner) throws IOException {
+        sequencer.decide(List.of(new Sequencer.Release(owner)));
     }
 
     /** Decides a batch and publishes it: the model's {@code step}. Outcomes by commit id. */
