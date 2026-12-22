@@ -40,7 +40,7 @@ final class GrantedEngine implements Engine {
     static final String ROLE = "suite_user";
 
     /** The engine privileges it holds: all but {@code ADMIN}, so a suite's trusted transactions are honoured. */
-    static final Role DEFINITION = Role.user(ROLE).with(Privilege.TRUSTED_CLOCK);
+    static final Role DEFINITION = Role.user(ROLE).with(Privilege.TRUSTED_CLOCK, Privilege.COMMIT_PRIORITY);
 
     private final Engine admin;
     private final Engine user;

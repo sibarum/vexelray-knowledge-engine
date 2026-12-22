@@ -14,6 +14,7 @@ import dev.vexelray.knowledge.api.RowCursor;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
+import dev.vexelray.knowledge.api.WriteRefused;
 import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.Extension;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
@@ -136,8 +137,12 @@ final class ClientTxn implements Txn {
             } catch (EngineException e) {
                 if (first == null) {
                     String why = p.what() + " failed: " + e.getMessage();
-                    first = e instanceof dev.vexelray.knowledge.api.security.AccessDenied
-                            ? new dev.vexelray.knowledge.api.security.AccessDenied(why) : new EngineException(why);
+                    first = switch (e) {
+                        case WriteRefused w -> new WriteRefused(p.what() + " failed", w.outcome());
+                        case dev.vexelray.knowledge.api.security.AccessDenied d ->
+                                new dev.vexelray.knowledge.api.security.AccessDenied(why);
+                        default -> new EngineException(why);
+                    };
                     first.initCause(e);
                 }
             }

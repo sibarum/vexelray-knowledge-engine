@@ -278,6 +278,24 @@ final class GuardsTest {
                 dev.vexelray.knowledge.runtime.Requests.PRIVILEGE).size());
     }
 
+    /**
+     * Slice 6: a record of the wire that the client runtime's link does not list is dropped as it is sent, and its
+     * request waits out its deadline. {@code @Connect} is kept in the class file, its lists as descriptors.
+     */
+    static List<String> unlinked(List<Class<? extends Record>> wire) {
+        java.util.Collection<String> listed = ConstantPool.module(dev.vexelray.knowledge.client.ClientRuntime.class)
+                .get("dev/vexelray/knowledge/client/ClientRuntime.class").utf8();
+        return wire.stream().filter(c -> !listed.contains(c.descriptorString())).map(Class::getSimpleName).toList();
+    }
+
+    @Test
+    void theClientsLinkCarriesEveryRecordOfTheWire() {
+        assertEquals(List.of(), unlinked(dev.vexelray.knowledge.wire.Wire.UP));
+        assertEquals(List.of(), unlinked(dev.vexelray.knowledge.wire.Wire.DOWN));
+        assertEquals(List.of("PlantedRequest"), unlinked(List.of(dev.vexelray.knowledge.wire.Get.class,
+                PlantedRequest.class)));
+    }
+
     static final String CLAIMS = ENGINE + "txn/Claims";
 
     /** What makes or changes the claims (slice 6 plan §9, guard 1). */

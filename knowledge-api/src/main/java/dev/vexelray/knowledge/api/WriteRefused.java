@@ -6,6 +6,8 @@ package dev.vexelray.knowledge.api;
  *
  * <p>The {@link #outcome} says why: {@link Outcome.Claimed} if a priority transaction has claimed a row, and, in a
  * priority transaction only, {@link Outcome.Conflict} if a row changed after its snapshot, before it was claimed.
+ *
+ * <p>Over a link, an insert or a put is not waited for, so its refusal is thrown by the transaction's next other call.
  */
 public final class WriteRefused extends EngineException {
 
@@ -13,6 +15,12 @@ public final class WriteRefused extends EngineException {
 
     public WriteRefused(Outcome outcome) {
         super(describe(outcome));
+        this.outcome = outcome;
+    }
+
+    /** The refusal of {@code what}, as a client names a write whose answer it did not wait for. */
+    public WriteRefused(String what, Outcome outcome) {
+        super(what + ": " + describe(outcome));
         this.outcome = outcome;
     }
 

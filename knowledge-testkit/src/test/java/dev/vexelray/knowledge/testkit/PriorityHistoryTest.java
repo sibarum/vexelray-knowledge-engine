@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.testkit;
 import dev.vexelray.knowledge.api.Claim;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Row;
@@ -10,7 +11,6 @@ import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.WriteRefused;
-import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.io.FaultyFileIO;
 import dev.vexelray.knowledge.txn.SequencerConfig;
 import org.junit.jupiter.api.Test;
@@ -43,7 +43,7 @@ final class PriorityHistoryTest {
         var settings = EngineTest.SETTINGS.with(new SequencerConfig(X, d.idempotencyMicros(), d.rankClampMicros(),
                 d.maxBatch(), d.cacheCapacity()));
         LocalDriver driver = new LocalDriver();
-        try (ShardEngine e = ShardEngine.open(new FaultyFileIO(), settings, driver)) {
+        try (Engine e = Hosts.open(new FaultyFileIO(), settings, driver)) {
             e.ddl(Ddl.createTable(HistoryTest.REG));
             List<Id> regs = new ArrayList<>();
             Map<Id, Long> initial = new HashMap<>();
@@ -126,7 +126,7 @@ final class PriorityHistoryTest {
         return ((Outcome.Committed) o).commitTs();
     }
 
-    private static void write(ShardEngine e, Random r, List<Id> regs, AtomicLong values, History history,
+    private static void write(Engine e, Random r, List<Id> regs, AtomicLong values, History history,
                               AtomicInteger refused) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             Map<Id, Long> reads = new HashMap<>();

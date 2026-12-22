@@ -31,6 +31,8 @@ import dev.vexelray.knowledge.wire.Secure;
 import dev.vexelray.knowledge.wire.SecuritySpecs;
 import dev.vexelray.knowledge.wire.TokenSpec;
 import dev.vexelray.knowledge.wire.Hello;
+import dev.vexelray.knowledge.wire.Priorities;
+import dev.vexelray.knowledge.wire.PriorityList;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
 import dev.vexelray.runtime.core.Timer;
@@ -46,6 +48,7 @@ import dev.vexelray.knowledge.wire.Describe;
 import dev.vexelray.knowledge.wire.Described;
 import dev.vexelray.knowledge.wire.Done;
 import dev.vexelray.knowledge.wire.Embed;
+import dev.vexelray.knowledge.wire.EndPriority;
 import dev.vexelray.knowledge.wire.Ended;
 import dev.vexelray.knowledge.wire.Explain;
 import dev.vexelray.knowledge.wire.Get;
@@ -95,6 +98,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -121,6 +125,11 @@ import java.util.function.Supplier;
  * client never sends one while it waits. One abandoned meanwhile, or whose session ends, is closed when the reply
  * comes. Scans stay on this thread, a page at a time.
  *
+ * <p><b>A priority transaction's begin and writes run there too</b> (slice 6 plan §6.8), since each may wait for the
+ * sequencer to grant a claim: {@link PriorityJob}, one at a time for a transaction. A client sends inserts without
+ * waiting for their answers, so a request that comes for the transaction meanwhile is not refused but held, and
+ * handled in its turn. A transaction whose session ends meanwhile is closed, and its claims go, when the job is done.
+ *
  * <p>Paced back to back: a client waits for each answer, so a frame between batches would be paid on every request
  * (30 Hz, about 33 ms, by the runtime's headless pacing).
  */
@@ -130,10 +139,14 @@ public final class Sessions {
     /** How many requests may wait in a mailbox at once, from all sessions together. */
     static final int MAILBOX = 4096;
 
-    /** What a session holds: its open transactions and cursors, by the numbers the client gave them. */
+    /** A request held until its transaction is this thread's again. */
+    private record Held(long id, Runnable request) {
+    }
+
     /** Where a session is in logging in (M6 plan §6.3): only {@code Hello} is heard until it is {@code IN}. */
     private enum State { NEW, CHALLENGED, IN, ENDED }
 
+    /** What a session holds: its open transactions and cursors, by the numbers the client gave them. */
     private static final class Session {
         State state = State.NEW;
         /** The exchange under way, while {@code CHALLENGED}. */
@@ -143,7 +156,7 @@ public final class Sessions {
         /** Who it logged in as, once {@code IN}. */
         Logins.Login login;
         /** The answer to its proof, held until the throttle lets it go. */
-        Runnable held;
+        Runnable proven;
         /** Why it ended, once {@code ENDED}. */
         String ended;
         /** Requests heard before it logged in, run in order once it has, and never if it does not. */
@@ -152,6 +165,12 @@ public final class Sessions {
         final Map<Long, Cursor> cursors = new HashMap<>();
         /** Transactions a query is running in, on the job pool: not this thread's until its reply. */
         final Set<Long> busy = new HashSet<>();
+        /** Its priority transactions, open or beginning. */
+        final Set<Long> priority = new HashSet<>();
+        /** Those of them with a call on the job pool, not this thread's until its reply, and that call. */
+        final Map<Long, PriorityWork> working = new HashMap<>();
+        /** Requests heard for one of those meanwhile, in order. */
+        final Map<Long, ArrayDeque<Held>> held = new HashMap<>();
         /** Micro-commits sent and not ended: counted down from the threads that end them. */
         final AtomicInteger streaming = new AtomicInteger();
     }
@@ -177,6 +196,8 @@ public final class Sessions {
     private final PeerSender<Described> described;
     private final PeerSender<Inspected> inspected;
     private final PeerSender<Audited> audited;
+    private final PeerSender<PriorityList> priorities;
+    private final Sender<RunPriority> priority;
     private final PeerSender<IdBlock> blocks;
     private final PeerSender<Refused> refused;
     private final PeerSender<Streamed> streamed;
@@ -202,7 +223,10 @@ public final class Sessions {
                     PeerSender<Streamed> streamed, @Local SessionLimits limits, Sender<RunQuery> queries,
                     PeerSender<Challenge> challenges, PeerSender<Welcome> welcomes, @Local Logins logins,
                     @Local ShardVerifiers verifiers, @Local SecretEntropy entropy, @Local Auth auth,
-                    @Local Timer timer, Sender<Wake> wakes, PeerSender<Audited> audited) {
+                    @Local Timer timer, Sender<Wake> wakes, PeerSender<Audited> audited,
+                    PeerSender<PriorityList> priorities, Sender<RunPriority> priority) {
+        this.priorities = priorities;
+        this.priority = priority;
         this.audited = audited;
         this.wakes = wakes;
         this.queries = queries;
@@ -334,7 +358,7 @@ public final class Sessions {
         s.waiting.clear();
         s.exchange = null;
         s.ended = "the session ended: " + why;
-        refused.send(from, new Refused(id, Specs.REFUSED, why));
+        refused.send(from, new Refused(id, Specs.REFUSED, why, null));
     }
 
     /**
@@ -409,7 +433,7 @@ public final class Sessions {
     @Subscribe(capacity = MAILBOX)
     public void proof(Proof p, Peer from) {
         Session s = opened(from);
-        if (s.state != State.CHALLENGED || s.held != null) {
+        if (s.state != State.CHALLENGED || s.proven != null) {
             if (s.state == State.IN) {
                 end(s);
                 logins.remove(from);
@@ -424,7 +448,7 @@ public final class Sessions {
         if (ok.isPresent()) {
             throttle.succeeded(s.name);
             ScramServer.Success yes = ok.get();
-            s.held = () -> {
+            s.proven = () -> {
                 String full = full(yes.role());
                 if (full != null) {
                     refuseLogin(from, s, p.id(), full);
@@ -436,7 +460,7 @@ public final class Sessions {
             };
         } else {
             throttle.failed(s.name, due);
-            s.held = () -> refuseLogin(from, s, p.id());
+            s.proven = () -> refuseLogin(from, s, p.id());
         }
         if (due <= now) {
             release(s);
@@ -455,8 +479,8 @@ public final class Sessions {
     }
 
     private static void release(Session s) {
-        Runnable r = s.held;
-        s.held = null;
+        Runnable r = s.proven;
+        s.proven = null;
         if (r != null && s.state == State.CHALLENGED) {
             r.run();
         }
@@ -487,6 +511,28 @@ public final class Sessions {
             return true;
         }
         s.waiting.add(request);
+        return true;
+    }
+
+    /**
+     * Whether {@code request}, for transaction {@code txn}, waits: for a login, or for the transaction's call on the job
+     * pool, after which it is handled in the order heard.
+     */
+    private boolean later(Peer from, long id, long txn, Runnable request) {
+        if (later(from, request)) {
+            return true;
+        }
+        Session s = sessions.get(from);
+        if (!s.working.containsKey(txn)) {
+            return false;
+        }
+        ArrayDeque<Held> held = s.held.computeIfAbsent(txn, t -> new ArrayDeque<>());
+        if (held.size() >= MAILBOX) {
+            refused.send(from, new Refused(id, Specs.REFUSED, "more than " + MAILBOX + " requests wait for transaction "
+                    + txn, null));
+        } else {
+            held.add(new Held(id, request));
+        }
         return true;
     }
 
@@ -538,6 +584,10 @@ public final class Sessions {
     private static void end(Session s) {
         s.cursors.values().forEach(Cursor::close);
         s.busy.forEach(s.txns::remove);             // closed when their query's reply comes
+        s.working.keySet().forEach(s.txns::remove); // and these when their call's does
+        s.working.clear();
+        s.held.clear();
+        s.priority.clear();
         s.txns.values().forEach(t -> {
             try {
                 t.close();
@@ -565,7 +615,11 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void begin(Begin b, Peer from) {
-        if (later(from, () -> begin(b, from))) {
+        if (later(from, b.id(), b.txn(), () -> begin(b, from))) {
+            return;
+        }
+        if (b.priority()) {
+            beginPriority(b, from);
             return;
         }
         answer(from, b.id(), began, () -> {
@@ -573,26 +627,117 @@ public final class Sessions {
             if (s.txns.containsKey(b.txn())) {
                 throw new EngineException("transaction " + b.txn() + " is already open in this session");
             }
-            // What the client claims is checked against its role's privileges where the transaction begins (A-13):
-            // TRUSTED_CLOCK for a trusted one. Priority is not built over a link yet: claiming waits for the sequencer,
-            // which this daemon must not (slice 6, W3).
-            if (b.priority()) {
-                throw new EngineException("priority transactions are not built over a link (slice 6, W3)");
-            }
-            Txn t = engine(from).begin(Specs.options(b));
-            Timestamp floor = Specs.timestamp(b.floor());
-            if (floor != null && t.snapshot().compareTo(floor) < 0) {
-                t.close();
-                throw new EngineException("the snapshot " + t.snapshot() + " is below the session's floor " + floor);
-            }
+            Txn t = begin(engine(from), b);
             s.txns.put(b.txn(), t);
             return new Began(b.id(), Specs.stamp(t.snapshot()));
         });
     }
 
+    /**
+     * The transaction {@code b} asks for. What it asks is checked against its role's privileges where it begins (A-13):
+     * {@code TRUSTED_CLOCK} for a trusted one, {@code COMMIT_PRIORITY} for a priority one.
+     */
+    private static Txn begin(ShardEngine as, Begin b) {
+        Txn t = as.begin(Specs.options(b));
+        Timestamp floor = Specs.timestamp(b.floor());
+        if (floor != null && t.snapshot().compareTo(floor) < 0) {
+            t.close();
+            throw new EngineException("the snapshot " + t.snapshot() + " is below the session's floor " + floor);
+        }
+        return t;
+    }
+
+    private void beginPriority(Begin b, Peer from) {
+        try {
+            Session s = session(from);
+            if (s.txns.containsKey(b.txn())) {
+                throw new EngineException("transaction " + b.txn() + " is already open in this session");
+            }
+            ShardEngine as = engine(from);
+            s.priority.add(b.txn());
+            work(from, s, b.id(), b.txn(), PriorityWork.begin(() -> begin(as, b),
+                    t -> new Began(b.id(), Specs.stamp(t.snapshot()))));
+        } catch (RuntimeException e) {
+            refused.send(from, Specs.refused(b.id(), e));
+        }
+    }
+
+    /** Sends {@code work} to the job pool; its transaction is the session's again when it comes back ({@link #worked}). */
+    private void work(Peer from, Session s, long id, long txn, PriorityWork work) {
+        s.working.put(txn, work);
+        priority.send(new RunPriority(from, id, txn, work));
+    }
+
+    /**
+     * A priority transaction's call done: its client is answered, and what was held for the transaction meanwhile is
+     * handled, up to the next call that goes to the job pool. If its session has ended, the transaction is closed.
+     */
+    @Subscribe(capacity = MAILBOX)
+    public void worked(PriorityRan r) {
+        PriorityWork work = r.work();
+        Session s = sessions.get(r.peer());
+        if (s == null || !s.working.remove(r.txn(), work)) {
+            if (work.txn() != null) {
+                try {
+                    work.txn().close();
+                } catch (RuntimeException ignored) {
+                    // abandoned: nothing to tell
+                }
+            }
+            return;
+        }
+        if (work.txn() == null) {
+            s.priority.remove(r.txn());             // a begin refused
+        } else {
+            s.txns.put(r.txn(), work.txn());
+        }
+        switch (work.reply()) {
+            case Began b -> began.send(r.peer(), b);
+            case Inserted i -> inserted.send(r.peer(), i);
+            case Done d -> done.send(r.peer(), d);
+            case Refused x -> refused.send(r.peer(), x);
+            default -> throw new IllegalStateException("not an answer to a begin or a write: " + work.reply());
+        }
+        while (!s.working.containsKey(r.txn())) {
+            ArrayDeque<Held> held = s.held.get(r.txn());
+            if (held == null || held.isEmpty()) {
+                s.held.remove(r.txn());
+                return;
+            }
+            held.removeFirst().request().run();
+        }
+    }
+
+    /** A write made to a transaction, answering what the client is told. */
+    private interface Write<T> extends Function<Txn, T> {
+    }
+
+    /**
+     * Makes a write: {@code prepare} checks and decodes the request on this thread, and what it gives is run here, or on
+     * the job pool for a priority transaction, which may have to wait for a claim.
+     */
+    private <T extends Record> void write(Peer from, long id, long txn, PeerSender<T> to, Supplier<Write<T>> prepare) {
+        Session s;
+        Txn t;
+        Write<T> write;
+        try {
+            s = session(from);
+            t = txn(from, txn);
+            write = prepare.get();
+        } catch (RuntimeException e) {
+            refused.send(from, Specs.refused(id, e));
+            return;
+        }
+        if (s.priority.contains(txn)) {
+            work(from, s, id, txn, PriorityWork.write(t, () -> write.apply(t)));
+        } else {
+            answer(from, id, to, () -> write.apply(t));
+        }
+    }
+
     @Subscribe(capacity = MAILBOX)
     public void snapshot(Snapshot s, Peer from) {
-        if (later(from, () -> snapshot(s, from))) {
+        if (later(from, s.id(), s.txn(), () -> snapshot(s, from))) {
             return;
         }
         answer(from, s.id(), began, () -> new Began(s.id(), Specs.stamp(txn(from, s.txn()).snapshot())));
@@ -600,7 +745,7 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void commit(Commit c, Peer from) {
-        if (later(from, () -> commit(c, from))) {
+        if (later(from, c.id(), c.txn(), () -> commit(c, from))) {
             return;
         }
         Txn t;
@@ -611,6 +756,7 @@ public final class Sessions {
             return;
         }
         session(from).txns.remove(c.txn());
+        session(from).priority.remove(c.txn());
         try {
             t.commitAsync(Specs.options(c)).whenComplete((o, x) -> {
                 if (x != null) {
@@ -648,7 +794,7 @@ public final class Sessions {
                 } else {
                     refused.send(from, new Refused(s.id(), Specs.NOT_APPLIED,
                             "the commit was not applied: its link was lost before it was decided, and now it never"
-                                    + " will be"));
+                                    + " will be", null));
                 }
             });
         } catch (RuntimeException e) {
@@ -717,8 +863,19 @@ public final class Sessions {
         if (later(from, () -> abandon(a, from))) {
             return;
         }
+        Session of = sessions.get(from);
+        if (of.working.containsKey(a.txn())) {
+            // Answered once the call under way is done and its claims are gone; what waits behind it never runs.
+            ArrayDeque<Held> held = of.held.computeIfAbsent(a.txn(), t -> new ArrayDeque<>());
+            held.forEach(h -> refused.send(from, new Refused(h.id(), Specs.REFUSED, "the transaction was abandoned",
+                    null)));
+            held.clear();
+            held.add(new Held(a.id(), () -> abandon(a, from)));
+            return;
+        }
         answer(from, a.id(), done, () -> {
             Session s = session(from);
+            s.priority.remove(a.txn());
             Txn t = s.txns.remove(a.txn());
             if (t != null && !s.busy.contains(a.txn())) {
                 t.close();                          // a busy one is closed when its query's reply comes
@@ -760,7 +917,7 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void get(Get g, Peer from) {
-        if (later(from, () -> get(g, from))) {
+        if (later(from, g.id(), g.txn(), () -> get(g, from))) {
             return;
         }
         answer(from, g.id(), got, () -> new Got(g.id(), txn(from, g.txn()).get(g.table(), Specs.id(g.rowId()))
@@ -769,17 +926,19 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void insert(Insert i, Peer from) {
-        if (later(from, () -> insert(i, from))) {
+        if (later(from, i.id(), i.txn(), () -> insert(i, from))) {
             return;
         }
-        answer(from, i.id(), inserted, () -> {
-            Txn t = txn(from, i.txn());
+        write(from, i.id(), i.txn(), inserted, () -> {
             Row row = row(from, i.table(), i.row());
             if (i.rowId() == null) {
-                return new Inserted(i.id(), Specs.id(t.insert(i.table(), row)));
+                return t -> new Inserted(i.id(), Specs.id(t.insert(i.table(), row)));
             }
-            t.update(i.table(), idOf(from, i.table(), i.rowId()), row);
-            return new Inserted(i.id(), i.rowId());
+            Id id = idOf(from, i.table(), i.rowId());
+            return t -> {
+                t.update(i.table(), id, row);
+                return new Inserted(i.id(), i.rowId());
+            };
         });
     }
 
@@ -799,14 +958,17 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void update(Update u, Peer from) {
-        if (later(from, () -> update(u, from))) {
+        if (later(from, u.id(), u.txn(), () -> update(u, from))) {
             return;
         }
-        answer(from, u.id(), done, () -> {
+        write(from, u.id(), u.txn(), done, () -> {
             Id id = Specs.id(u.rowId());
             extends_(u.table(), id);
-            txn(from, u.txn()).update(u.table(), id, row(from, u.table(), u.row()));
-            return new Done(u.id());
+            Row row = row(from, u.table(), u.row());
+            return t -> {
+                t.update(u.table(), id, row);
+                return new Done(u.id());
+            };
         });
     }
 
@@ -828,51 +990,51 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void delete(Delete d, Peer from) {
-        if (later(from, () -> delete(d, from))) {
+        if (later(from, d.id(), d.txn(), () -> delete(d, from))) {
             return;
         }
-        answer(from, d.id(), done, () -> {
-            txn(from, d.txn()).delete(d.table(), Specs.id(d.rowId()));
+        write(from, d.id(), d.txn(), done, () -> t -> {
+            t.delete(d.table(), Specs.id(d.rowId()));
             return new Done(d.id());
         });
     }
 
     @Subscribe(capacity = MAILBOX)
     public void reparent(Reparent r, Peer from) {
-        if (later(from, () -> reparent(r, from))) {
+        if (later(from, r.id(), r.txn(), () -> reparent(r, from))) {
             return;
         }
-        answer(from, r.id(), done, () -> {
-            txn(from, r.txn()).reparent(Ref.of(Specs.id(r.rowId())), Ref.of(Specs.id(r.parent())));
+        write(from, r.id(), r.txn(), done, () -> t -> {
+            t.reparent(Ref.of(Specs.id(r.rowId())), Ref.of(Specs.id(r.parent())));
             return new Done(r.id());
         });
     }
 
     @Subscribe(capacity = MAILBOX)
     public void embed(Embed e, Peer from) {
-        if (later(from, () -> embed(e, from))) {
+        if (later(from, e.id(), e.txn(), () -> embed(e, from))) {
             return;
         }
-        answer(from, e.id(), done, () -> {
-            txn(from, e.txn()).embed(e.table(), Specs.id(e.rowId()), e.key(), Specs.vec(e.vec()), e.instruction());
+        write(from, e.id(), e.txn(), done, () -> t -> {
+            t.embed(e.table(), Specs.id(e.rowId()), e.key(), Specs.vec(e.vec()), e.instruction());
             return new Done(e.id());
         });
     }
 
     @Subscribe(capacity = MAILBOX)
     public void unembed(Unembed u, Peer from) {
-        if (later(from, () -> unembed(u, from))) {
+        if (later(from, u.id(), u.txn(), () -> unembed(u, from))) {
             return;
         }
-        answer(from, u.id(), done, () -> {
-            txn(from, u.txn()).unembed(u.table(), Specs.id(u.rowId()), u.key());
+        write(from, u.id(), u.txn(), done, () -> t -> {
+            t.unembed(u.table(), Specs.id(u.rowId()), u.key());
             return new Done(u.id());
         });
     }
 
     @Subscribe(capacity = MAILBOX)
     public void vector(Vector v, Peer from) {
-        if (later(from, () -> vector(v, from))) {
+        if (later(from, v.id(), v.txn(), () -> vector(v, from))) {
             return;
         }
         answer(from, v.id(), vectors, () -> Specs.vectorFound(v.id(),
@@ -881,7 +1043,7 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void spaceAt(SpaceAt s, Peer from) {
-        if (later(from, () -> spaceAt(s, from))) {
+        if (later(from, s.id(), s.txn(), () -> spaceAt(s, from))) {
             return;
         }
         answer(from, s.id(), described, () -> new Described(s.id(), null, null,
@@ -892,11 +1054,13 @@ public final class Sessions {
 
     /** A scan's rows, read ahead by one so its last page says it is the last. */
     private static final class RowsCursor implements Cursor {
+        private final long txn;
         private final RowCursor rows;
         private final List<ColumnType> types;
         private boolean ahead;
 
-        RowsCursor(RowCursor rows, List<ColumnType> types) {
+        RowsCursor(long txn, RowCursor rows, List<ColumnType> types) {
+            this.txn = txn;
             this.rows = rows;
             this.types = types;
             this.ahead = rows.next();
@@ -968,39 +1132,39 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void scan(Scan sc, Peer from) {
-        if (later(from, () -> scan(sc, from))) {
+        if (later(from, sc.id(), sc.txn(), () -> scan(sc, from))) {
             return;
         }
         answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(),
-                () -> new RowsCursor(txn(from, sc.txn()).scan(sc.table()), stored(sc.table()))));
+                () -> new RowsCursor(sc.txn(), txn(from, sc.txn()).scan(sc.table()), stored(sc.table()))));
     }
 
     @Subscribe(capacity = MAILBOX)
     public void scanIndex(ScanIndex sc, Peer from) {
-        if (later(from, () -> scanIndex(sc, from))) {
+        if (later(from, sc.id(), sc.txn(), () -> scanIndex(sc, from))) {
             return;
         }
         answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(), () -> {
             TableDef table = shard.tableOfIndex(sc.index()).filter(x -> engine(from).table(x.name()).isPresent())
                     .orElseThrow(() -> new EngineException("no index " + sc.index()));
-            return new RowsCursor(txn(from, sc.txn()).scanIndex(sc.index(), Specs.range(sc.range())), table.types());
+            return new RowsCursor(sc.txn(), txn(from, sc.txn()).scanIndex(sc.index(), Specs.range(sc.range())), table.types());
         }));
     }
 
     @Subscribe(capacity = MAILBOX)
     public void scanUnder(ScanUnder sc, Peer from) {
-        if (later(from, () -> scanUnder(sc, from))) {
+        if (later(from, sc.id(), sc.txn(), () -> scanUnder(sc, from))) {
             return;
         }
         answer(from, sc.id(), pages, () -> open(from, sc.id(), sc.cursor(), sc.page(),
-                () -> new RowsCursor(txn(from, sc.txn()).scanUnder(sc.table(), Specs.id(sc.ancestor())),
+                () -> new RowsCursor(sc.txn(), txn(from, sc.txn()).scanUnder(sc.table(), Specs.id(sc.ancestor())),
                         stored(sc.table()))));
     }
 
     /** Hands the query to the job pool, with its transaction, which is busy until the reply ({@link #ran}). */
     @Subscribe(capacity = MAILBOX)
     public void query(Query q, Peer from) {
-        if (later(from, () -> query(q, from))) {
+        if (later(from, q.id(), q.txn(), () -> query(q, from))) {
             return;
         }
         RunQuery run;
@@ -1042,9 +1206,18 @@ public final class Sessions {
                 () -> new ResultCursor(Specs.pages(r.id(), r.cursor(), r.result(), r.page(), this::typesOf))));
     }
 
+    /**
+     * The transaction {@code cursor} reads, whose next page waits as the transaction's other requests do: a client may
+     * insert as it scans, and not wait for the inserts. None, -1, for a query's result, which is read already.
+     */
+    private long scanned(Peer from, long cursor) {
+        Session s = sessions.get(from);
+        return s != null && s.cursors.get(cursor) instanceof RowsCursor c ? c.txn : -1;
+    }
+
     @Subscribe(capacity = MAILBOX)
     public void nextPage(NextPage n, Peer from) {
-        if (later(from, () -> nextPage(n, from))) {
+        if (later(from, n.id(), scanned(from, n.cursor()), () -> nextPage(n, from))) {
             return;
         }
         answer(from, n.id(), pages, () -> {
@@ -1059,7 +1232,7 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void closeCursor(CloseCursor c, Peer from) {
-        if (later(from, () -> closeCursor(c, from))) {
+        if (later(from, c.id(), scanned(from, c.cursor()), () -> closeCursor(c, from))) {
             return;
         }
         answer(from, c.id(), done, () -> {
@@ -1073,7 +1246,7 @@ public final class Sessions {
 
     @Subscribe(capacity = MAILBOX)
     public void explain(Explain e, Peer from) {
-        if (later(from, () -> explain(e, from))) {
+        if (later(from, e.id(), e.txn(), () -> explain(e, from))) {
             return;
         }
         answer(from, e.id(), planned, () -> new Planned(e.id(),
@@ -1132,6 +1305,26 @@ public final class Sessions {
         answer(from, r.id(), audited, () -> new Audited(r.id(), engine(from).security()
                 .audit(Specs.timestamp(r.from()), Specs.timestamp(r.to())).stream()
                 .map(SecuritySpecs::event).toList()));
+    }
+
+    /** The open priority transactions, which needs ADMIN (slice 6). */
+    @Subscribe(capacity = MAILBOX)
+    public void priorities(Priorities p, Peer from) {
+        if (later(from, () -> priorities(p, from))) {
+            return;
+        }
+        answer(from, p.id(), priorities, () -> new PriorityList(p.id(), engine(from).security().priorities().stream()
+                .map(SecuritySpecs::priority).toList(), false));
+    }
+
+    /** Ends a priority transaction, whoever's it is, which needs ADMIN (slice 6). */
+    @Subscribe(capacity = MAILBOX)
+    public void endPriority(EndPriority p, Peer from) {
+        if (later(from, () -> endPriority(p, from))) {
+            return;
+        }
+        answer(from, p.id(), priorities, () -> new PriorityList(p.id(), List.of(),
+                engine(from).security().endPriority(p.priority())));
     }
 
     static Inspected inspected(Inspect i, dev.vexelray.knowledge.api.security.Security s) {

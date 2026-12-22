@@ -594,8 +594,8 @@ It is **pessimistic**, so nothing already acknowledged is ever revoked:
   commit of its that arrives late or again is refused at its deadline like any other.
 - **Claiming a table needs a grant to write it.** A claim of rows or a table leaves out their extensions and vectors; one
   of a subtree includes them.
-- *Built so far (2026-12-21, W2):* all of this in process, with an admin's view and a record of each in `$audit`. Over a
-  link they are refused until W3.
+- *Built (2026-12-21, W1 to W3):* all of this, in process and over a link, with an admin's view and a record of each in
+  `$audit`. A lost link ends one.
 
 ### 7.4 Read-only snapshot
 
@@ -1045,7 +1045,7 @@ External authentication is M11.
   JDK's, named only in `knowledge-auth`, and works under native-image with empty config. A wrong password and an
   unknown role are refused alike, with a salt derived from a server secret. Failed logins are delayed per name,
   doubling from 100 ms to 10 s. Nothing runs on a link before its login; a request heard first waits for it.
-- **Privileges:** `TRUSTED_CLOCK` is honoured where a transaction begins; `COMMIT_PRIORITY` too, since slice 6's W2, in process.
+- **Privileges:** `TRUSTED_CLOCK` is honoured where a transaction begins; `COMMIT_PRIORITY` too, since slice 6.
   `stream.inflight` and `sessions.max` are role attributes, the tightest inherited (§17 Q8). Idempotency keys are
   widened with the role, so one role cannot learn or block another's (A-17, ruled as built).
 - **The audit** (`$audit`): logins and refusals, every change and refused change, and each session's first use of a

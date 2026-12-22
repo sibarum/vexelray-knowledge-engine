@@ -26,11 +26,12 @@ import java.util.Arrays;
  * The server's sessions, for a runtime to list as a starter beside {@link ShardStarter} (slice 5 plan §6.2, C-2): the
  * {@link Sessions} daemon, which answers the clients that come by the runtime's accept end, the {@link Feeds} daemon,
  * which sends them their changefeeds, the {@link QueryJob}, which runs their queries off the {@code Sessions} thread,
+ * the {@link PriorityJob}, which runs what a priority transaction waits for,
  * the limits each session keeps to, and what logging in needs (M6 plan §6.3): the verifiers, secret entropy, who each
  * session is ({@link Logins}). The entry that lists it declares the end, {@code @Accept(name = "clients")}, listening
  * at the setting {@code accept.clients.address}.
  */
-@Configuration(daemons = {Sessions.class, Feeds.class}, jobs = QueryJob.class)
+@Configuration(daemons = {Sessions.class, Feeds.class}, jobs = {QueryJob.class, PriorityJob.class})
 public final class SessionsStarter {
 
     public SessionsStarter() {

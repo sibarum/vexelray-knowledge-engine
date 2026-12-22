@@ -1,7 +1,8 @@
 # Slice 6: priority transactions and asynchronous embedding versions
 
 Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0
-(the proofs), W1 (claims in the sequencer) and W2 (priority transactions in process) are done; next is W3. This is the second half of M7 in
+(the proofs), W1 (claims in the sequencer), W2 (priority transactions in process) and W3 (over the wire, as a role) are
+done; next is W4. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -348,6 +349,32 @@ while (running) {
 - `WriteSpec` gains the vector write, and `OutcomeSpec` gains `Claimed` and `Stale`. Golden payloads are written for
   the new records and rewritten for the changed ones. No release has fixed the older forms yet.
 - A lost link abandons a priority transaction as it does any other. Its commit, if sent, is settled by its key.
+
+**As built in W3** (2026-12-21), for priority transactions. The embedding half of this section is W5's.
+
+- **Begins and writes run on the job pool** (`PriorityJob`), as queries do, because each may wait for the sequencer to
+  grant a claim and `Sessions` serves every client on one thread.
+- **What comes for the transaction meanwhile is held, not refused,** and handled in the order sent. A client sends
+  inserts without waiting (C-11), so the rule for a query (one request at a time) would have refused most of them.
+  The next page of a scan waits too, since a client may insert as it scans. That rule was found by reading: the test
+  that inserts as it scans passed without it as well.
+- **A write that needs its own claim takes about 1.5 ms,** in process and over a link, and 10,000 of them 15 s. With the
+  table claimed first it is 0.05 ms over a link. So a migration should claim what it will write as it begins.
+- **Closing one answers once its claims are gone.** What was waiting behind the call under way never runs.
+- **A refusal keeps its outcome over a link:** `Refused` gained it, so a client gets the same `WriteRefused`. An insert's
+  comes at the transaction's next other call, as every insert's does.
+- **`Priorities` and `EndPriority`** share a reply, `PriorityList`. Both need `ADMIN`.
+- **After a lost link an application may meet its own old claims** for a moment: until the server sees the link is
+  lost, or while a begin that was on its way reaches the next session and is abandoned. It is refused as `Claimed`, and
+  a retry succeeds.
+- **A new guard:** the client's link must list every record of `Wire`. One left out is dropped as it is sent, and its
+  request waits out its deadline, which is how the two new requests first failed.
+- **Shown by** `ClaimTest` and `PriorityHistoryTest` on daemons and through a client, the second also as a granted role
+  without `ADMIN`, and `PriorityLinkTest`: the link cut while one begins, writes, is idle and commits. Two of
+  `ClaimTest`'s 19 hold back the index builder, so they run in process only.
+- **Open: `StreamThroughputTest` fails about every other run,** on W2's code as well. Its bounds (C-16: 4,600 commits/s
+  in the VM, 5,200 over TCP) are half the slowest round of 2026-12-17, and its slowest rounds now fall to between 3,000
+  and 7,000. Whether the machine or a change since then is the cause has not been looked into.
 
 ---
 

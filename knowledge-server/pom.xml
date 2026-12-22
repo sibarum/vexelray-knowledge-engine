@@ -78,6 +78,8 @@
                             </dependenciesToScan>
                             <includes>
                                 <include>dev/vexelray/knowledge/testkit/AnomalyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/ClaimTest</include>
+                                <include>dev/vexelray/knowledge/testkit/PriorityHistoryTest</include>
                                 <include>dev/vexelray/knowledge/testkit/BuildTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EdgeTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>
@@ -125,6 +127,8 @@
                             </dependenciesToScan>
                             <includes>
                                 <include>dev/vexelray/knowledge/testkit/AnomalyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/ClaimTest</include>
+                                <include>dev/vexelray/knowledge/testkit/PriorityHistoryTest</include>
                                 <include>dev/vexelray/knowledge/testkit/BuildTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EdgeTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>
@@ -196,6 +200,7 @@
                             </dependenciesToScan>
                             <includes>
                                 <include>dev/vexelray/knowledge/testkit/AnomalyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/PriorityHistoryTest</include>
                                 <include>dev/vexelray/knowledge/testkit/BuildTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EdgeTest</include>
                                 <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>

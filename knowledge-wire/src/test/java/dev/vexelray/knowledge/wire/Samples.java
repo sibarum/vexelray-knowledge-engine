@@ -126,7 +126,8 @@ final class Samples {
     static List<Record> messages() {
         Stamp s = Specs.stamp(TS);
         return List.of(
-                new Begin(1, 500, 2, "SNAPSHOT", s, s, true, true),
+                new Begin(1, 500, 2, "SNAPSHOT", s, s, true, true, List.of(new ClaimSpec("rows", "member", List.of(id())),
+                        new ClaimSpec("table", "club", List.of()))),
                 new Get(1, 500, 2, "member", id()),
                 new Scan(1, 500, 2, 3, 1000, "member"),
                 new ScanIndex(1, 500, 2, 3, 1000, "member_name", Specs.range(RANGES.get(3), INDEX)),
@@ -164,6 +165,8 @@ final class Samples {
                         3_600_000_000L, new VerifierSpec(new byte[]{1, 2}, 4096, new byte[32], new byte[32])),
                 new Inspect(1, 500, "grants", "ada"),
                 new ReadAudit(1, 500, new Stamp(0, 0), new Stamp(Long.MAX_VALUE, Integer.MAX_VALUE)),
+                new Priorities(1, 500),
+                new EndPriority(1, 500, 7),
                 new Challenge(1, "r=rOprNGfwEbeRWgbNEkqOxyz,s=AAAA,i=4096"),
                 new Welcome(1, "ada", "v=AAAA"),
                 new Done(1),
@@ -178,7 +181,7 @@ final class Samples {
                 new Described(1, Specs.table(MEMBER), Specs.graph(GRAPH), Specs.space(SPACE)),
                 new IdBlock(1, "member", List.of(id(), Specs.id(ID2))),
                 new Streamed(1, KEY, Specs.outcome(OUTCOMES.get(1))),
-                new Refused(1, "too old", "feed too old"),
+                new Refused(1, "write refused", "claimed", Specs.outcome(OUTCOMES.get(5))),
                 new Changes(5, 4, s, List.of(new ChangeSpec("member", id(), rowBytes()),
                         new ChangeSpec("member", Specs.id(ID2), null))),
                 new Watermark(6, 4, s),
@@ -187,7 +190,8 @@ final class Samples {
                         List.of(new GrantSpec("ada", "item", null, "SELECT")), List.of(), true,
                         List.of(new TokenSpec("00112233445566ff", "ada", 1, 2))),
                 new Audited(1, List.of(new SecurityEventSpec(new Stamp(1_000, 2), "ada", null, "login", "SCRAM-SHA-256"),
-                        new SecurityEventSpec(new Stamp(1_001, 0), "bob", "10.0.0.1", "change", "drop role eve"))));
+                        new SecurityEventSpec(new Stamp(1_001, 0), "bob", "10.0.0.1", "change", "drop role eve"))),
+                new PriorityList(1, List.of(new PrioritySpec(7, "ada", s, s, 3, 400)), true));
     }
 
     /** Whether two values are the same, field by field, arrays by content: records compare arrays by identity. */

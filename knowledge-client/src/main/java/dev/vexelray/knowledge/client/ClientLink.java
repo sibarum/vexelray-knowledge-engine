@@ -13,6 +13,8 @@ import dev.vexelray.knowledge.wire.Inspected;
 import dev.vexelray.knowledge.wire.ReadAudit;
 import dev.vexelray.knowledge.wire.Audited;
 import dev.vexelray.knowledge.wire.Secure;
+import dev.vexelray.knowledge.wire.Priorities;
+import dev.vexelray.knowledge.wire.PriorityList;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
 import dev.vexelray.knowledge.wire.Abandon;
@@ -26,6 +28,7 @@ import dev.vexelray.knowledge.wire.Describe;
 import dev.vexelray.knowledge.wire.Described;
 import dev.vexelray.knowledge.wire.Done;
 import dev.vexelray.knowledge.wire.Embed;
+import dev.vexelray.knowledge.wire.EndPriority;
 import dev.vexelray.knowledge.wire.Ended;
 import dev.vexelray.knowledge.wire.Changes;
 import dev.vexelray.knowledge.wire.Explain;
@@ -139,6 +142,8 @@ public final class ClientLink {
     private final Sender<Inspect> inspect;
     private final Sender<ReadAudit> readAudit;
     private final Sender<Ids> ids;
+    private final Sender<Priorities> priorities;
+    private final Sender<EndPriority> endPriority;
     private final Sender<Settle> settle;
     private final Sender<Stream> stream;
     private final Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe;
@@ -195,7 +200,9 @@ public final class ClientLink {
                       Sender<Settle> settle, Sender<Stream> stream,
                       Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe, Sender<Unsubscribe> unsubscribe,
                       Sender<Hello> hello, Sender<Proof> proof, Sender<Secure> secure, Sender<Inspect> inspect,
-                      Sender<ReadAudit> readAudit) {
+                      Sender<ReadAudit> readAudit, Sender<Priorities> priorities, Sender<EndPriority> endPriority) {
+        this.priorities = priorities;
+        this.endPriority = endPriority;
         this.readAudit = readAudit;
         this.secure = secure;
         this.inspect = inspect;
@@ -429,6 +436,8 @@ public final class ClientLink {
             case Secure s -> "link lost: whether the security change was applied is unknown";
             case Inspect i -> "link lost before the server answered";
             case ReadAudit r -> "link lost before the server answered";
+            case Priorities p -> "link lost before the server answered";
+            case EndPriority e -> "link lost: whether the priority transaction was ended is unknown";
             case Ids i -> "link lost before the server answered";
             default -> LINK_LOST;
         };
@@ -436,11 +445,13 @@ public final class ClientLink {
 
     /**
      * {@code x}, a refusal, made again on the caller's thread, so its stack is the caller's: of the same type where
-     * the type means something to the caller ({@code QueryTooLarge}, {@code AccessDenied}).
+     * the type means something to the caller ({@code QueryTooLarge}, {@code AccessDenied}, {@code WriteRefused}).
      */
     static EngineException again(EngineException x) {
         EngineException made = switch (x) {
             case QueryTooLarge q -> new QueryTooLarge(q.getMessage());
+            case dev.vexelray.knowledge.api.WriteRefused w ->
+                    new dev.vexelray.knowledge.api.WriteRefused(w.outcome());
             case dev.vexelray.knowledge.api.security.AccessDenied d ->
                     new dev.vexelray.knowledge.api.security.AccessDenied(d.getMessage());
             default -> new EngineException(x.getMessage());
@@ -485,6 +496,8 @@ public final class ClientLink {
             case Secure r -> secure.send(r);
             case Inspect r -> inspect.send(r);
             case ReadAudit r -> readAudit.send(r);
+            case Priorities r -> priorities.send(r);
+            case EndPriority r -> endPriority.send(r);
             default -> throw new IllegalArgumentException("not a request this client sends: " + request);
         }
     }
@@ -607,6 +620,11 @@ public final class ClientLink {
 
     @Subscribe(capacity = MAILBOX)
     public void audited(Audited r) {
+        complete(r.id(), r);
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void priorityList(PriorityList r) {
         complete(r.id(), r);
     }
 

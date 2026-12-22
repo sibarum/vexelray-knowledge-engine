@@ -345,11 +345,10 @@ final class EngineTest {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             now = t.snapshot();
         }
-        if (!(e instanceof ShardEngine)) {
-            // Over a link the session is the owner, or an admin, so it holds TRUSTED_CLOCK (M6, A-13). Priority is not
-            // built over a link yet (slice 6, W3); in process the owner is unrestricted (A-12).
-            assertThrows(EngineException.class, () -> e.begin(new TxnOptions(TxnOptions.snapshot().isolation(), null,
-                    false, true)), "no priority over a link");
+        // In process the owner is unrestricted (A-12). Over a link the session is the owner, an admin, or the suites' role,
+        // so it holds TRUSTED_CLOCK and COMMIT_PRIORITY (M6, A-13; slice 6).
+        try (Txn t = e.begin(TxnOptions.snapshot().withPriority())) {
+            assertTrue(t.snapshot().isAfter(now));
         }
         // A role reads at its snapshot what it may do, so over a link the snapshot is after its role was made: the
         // suites' admin is made as the server starts, within the second before.

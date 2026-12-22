@@ -6,6 +6,7 @@ import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.CommitStream;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.DeleteRule;
+import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.IndexDef;
@@ -34,6 +35,7 @@ import dev.vexelray.knowledge.txn.SequencerConfig;
 import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.knowledge.txn.Step;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -55,8 +57,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Priority transactions in process (slice 6 plan §8), on a clock the test moves: each way one ends, each limit, each
- * thing it holds, how claims overlap, and what everyone else sees.
+ * Priority transactions (slice 6 plan §8), on a clock the test moves: each way one ends, each limit, each thing it
+ * holds, how claims overlap, and what everyone else sees. In process, on daemons and through a client, whose inserts
+ * are refused at the transaction's next other call, so a test that expects a refusal makes one ({@link #now}).
  */
 final class ClaimTest {
 
@@ -82,7 +85,7 @@ final class ClaimTest {
     final FaultyFileIO io = new FaultyFileIO();
     final ManualClock clock = new ManualClock(1_000_000_000_000L);
     LocalDriver driver;
-    ShardEngine e;
+    Engine e;
     Id red;
     Id blue;
     Id ada;
@@ -105,7 +108,27 @@ final class ClaimTest {
 
     void start() throws IOException {
         driver = new LocalDriver();
-        e = ShardEngine.open(io, SETTINGS.with(clock), driver);
+        e = Hosts.open(io, SETTINGS.with(clock), driver);
+    }
+
+    /** Skips a test that holds back the suite's own steps, where a host's daemons run them. */
+    static void stepped() {
+        Assumptions.assumeTrue(Hosts.name().equals("the suite's driver"), "holds back a step, which " + Hosts.name()
+                + " runs");
+    }
+
+    /** {@code work}, with every refusal in it thrown by now: over a link an insert's is met by the next other call. */
+    static void now(Txn t, Consumer<Txn> work) {
+        work.accept(t);
+        t.snapshot();
+    }
+
+    /** No transaction is open: in process, by the shard's count. */
+    void noneOpen(String what) {
+        assertEquals(List.of(), e.security().priorities(), what);
+        if (e instanceof ShardEngine in) {
+            assertEquals(0, in.shard().openTransactions(), what);
+        }
     }
 
     @AfterEach
@@ -134,7 +157,7 @@ final class ClaimTest {
     /** Refused at the write call, naming a claim. */
     Outcome.Claimed claimed(Consumer<Txn> work) {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
-            WriteRefused x = assertThrows(WriteRefused.class, () -> work.accept(t));
+            WriteRefused x = assertThrows(WriteRefused.class, () -> now(t, work));
             return assertInstanceOf(Outcome.Claimed.class, x.outcome());
         }
     }
@@ -229,10 +252,9 @@ final class ClaimTest {
             String email = id.equals(ada) ? "ada@x" : "bob@x";
             assertTrue(alone(t -> t.update("person", id, person("After", email, null))).committed(), how);
         }
-        assertEquals(List.of(), e.security().priorities(), how);
-        assertEquals(0, e.shard().openTransactions(), how);
+        noneOpen(how);
         p.close();
-        assertEquals(0, e.shard().openTransactions(), how + ", and closing it after changes nothing");
+        noneOpen(how + ", and closing it after changes nothing");
     }
 
     void over(Txn p, String why) {
@@ -272,6 +294,7 @@ final class ClaimTest {
                 for (int i = 0; i < 30; i++) {
                     p.insert("team", Row.of("t" + i));
                 }
+                p.snapshot();
             });
             assertTrue(x.getMessage().contains("knowledge.priority.rows"), x.getMessage());
             over(p, "knowledge.priority.rows");
@@ -281,6 +304,7 @@ final class ClaimTest {
                 for (int i = 0; i < 10; i++) {
                     p.insert("team", Row.of("x".repeat(200_000)));
                 }
+                p.snapshot();
             });
             assertTrue(x.getMessage().contains("more than a commit holds"), x.getMessage());
             over(p, "more than a commit holds");
@@ -341,7 +365,7 @@ final class ClaimTest {
         assertThrows(EngineException.class, () -> e.begin(priority(Claim.table("nothing"))));
         assertThrows(EngineException.class, () -> e.begin(priority(Claim.table("$table"))));
         assertThrows(EngineException.class, () -> e.begin(priority(Claim.rows("team", ada))), "not a team");
-        assertEquals(0, e.shard().openTransactions());
+        noneOpen("none that was refused");
     }
 
     /** Before slice 6 a commit over one log record failed the sequencer, and with it the shard. */
@@ -349,7 +373,7 @@ final class ClaimTest {
     void aCommitLargerThanALogRecordIsRefusedAndTheShardGoesOn() {
         try (Txn t = e.begin(TxnOptions.snapshot())) {
             t.insert("team", Row.of("kept"));
-            assertThrows(EngineException.class, () -> t.insert("team", Row.of("x".repeat(1 << 20))));
+            assertThrows(EngineException.class, () -> now(t, o -> o.insert("team", Row.of("x".repeat(1 << 20)))));
             assertTrue(t.commit(CommitOptions.none()).committed(), "without the refused write");
         }
         try (Txn t = e.begin(TxnOptions.snapshot())) {
@@ -377,7 +401,7 @@ final class ClaimTest {
      */
     void holds(String what, Consumer<Txn> work, Consumer<Txn> other) {
         try (Txn p = e.begin(priority())) {
-            work.accept(p);
+            now(p, work);
             assertFalse(claimed(other).rows().isEmpty(), what);
             clock.advance(2 * X);
             assertTrue(p.commit(CommitOptions.none()).committed(), what);
@@ -409,9 +433,9 @@ final class ClaimTest {
                 o -> o.insert("person", person("Di", "cy@x", null)));
         // Two priority transactions cannot both have it either.
         try (Txn p = e.begin(priority()); Txn q = e.begin(priority())) {
-            p.insert("person", person("Di", "di@x", null));
+            now(p, o -> o.insert("person", person("Di", "di@x", null)));
             assertInstanceOf(Outcome.Claimed.class, assertThrows(WriteRefused.class,
-                    () -> q.insert("person", person("Ed", "di@x", null))).outcome());
+                    () -> now(q, o -> o.insert("person", person("Ed", "di@x", null)))).outcome());
             q.insert("person", person("Ed", "ed@x", null));
             assertTrue(p.commit(CommitOptions.none()).committed());
             assertTrue(q.commit(CommitOptions.none()).committed());
@@ -466,6 +490,8 @@ final class ClaimTest {
         try (Txn p = e.begin(priority()); Txn q = e.begin(priority())) {
             p.insert("person", person("Cy", null, blue));
             q.insert("person", person("Di", null, blue));
+            p.snapshot();
+            q.snapshot();
             claimed(t -> t.update("team", blue, Row.of("navy")));
             assertTrue(p.commit(CommitOptions.none()).committed());
             claimed(t -> t.update("team", blue, Row.of("navy")));
@@ -514,7 +540,7 @@ final class ClaimTest {
         long old = AGE / 2;
         e.close();
         driver = new LocalDriver();
-        e = ShardEngine.open(io, SETTINGS.with(clock).withRetention(X), driver);
+        e = Hosts.open(io, SETTINGS.with(clock).withRetention(X), driver);
         try (Txn p = e.begin(priority())) {
             assertTrue(alone(t -> t.delete("person", bob)).committed());
             assertTrue(alone(t -> t.update("person", ada, person("Eve", "eve@x", red))).committed());
@@ -539,6 +565,7 @@ final class ClaimTest {
 
     @Test
     void anIndexBuildWaitsForAPriorityTransactionToEnd() throws Exception {
+        stepped();
         driver.hold(Step.BUILDER, true);
         CompletableFuture<Outcome> built = CompletableFuture.supplyAsync(() -> e.ddl(Ddl.addIndex("team",
                 new IndexDef("team_name", List.of("name"), false))));
@@ -547,7 +574,7 @@ final class ClaimTest {
         try (Txn p = e.begin(priority())) {
             p.update("team", red, Row.of("scarlet"));
             driver.hold(Step.BUILDER, false);
-            Step builder = e.shard().steps().stream().filter(s -> s.name().equals(Step.BUILDER)).findFirst()
+            Step builder = Hosts.inProcess(e).shard().steps().stream().filter(s -> s.name().equals(Step.BUILDER)).findFirst()
                     .orElseThrow();
             Thread.sleep(200);
             for (int i = 0; i < 20; i++) {
@@ -564,6 +591,7 @@ final class ClaimTest {
      * a priority transaction with an older one is open. */
     @Test
     void aBuildStartedLateWaitsForPriorityTransactionsToEnd() throws Exception {
+        stepped();
         driver.hold(Step.BUILDER, true);
         CompletableFuture<Outcome> abandoned = CompletableFuture.supplyAsync(() -> e.ddl(Ddl.addIndex("team",
                 new IndexDef("team_name", List.of("name"), false))));
@@ -596,8 +624,8 @@ final class ClaimTest {
                 new SecurityChange.AddGrant(Grant.on("prior", Action.SELECT, "team")))) {
             assertTrue(e.security().change(c).committed());
         }
-        assertThrows(AccessDenied.class, () -> e.as("plain").begin(priority()));
-        ShardEngine prior = e.as("prior");
+        assertThrows(AccessDenied.class, () -> Hosts.as(e, "plain").begin(priority()));
+        Engine prior = Hosts.as(e, "prior");
         assertThrows(AccessDenied.class, () -> prior.begin(priority(Claim.table("team"))), "it may only read it");
         assertThrows(EngineException.class, () -> prior.begin(priority(Claim.table("doc"))), "it may not see it");
         Timestamp start = Timestamp.ofMicros(clock.nowMicros());
@@ -606,12 +634,13 @@ final class ClaimTest {
             assertThrows(AccessDenied.class, () -> prior.security().priorities());
             assertThrows(AccessDenied.class, () -> prior.security().endPriority(1));
             p.update("person", ada, person("Ada", "ada@x", null));
-            PriorityInfo i = e.as("boss").security().priorities().getFirst();
+            Engine boss = Hosts.as(e, "boss");
+            PriorityInfo i = boss.security().priorities().getFirst();
             assertEquals("prior", i.role());
             assertEquals(2, i.rows(), "the rows in the table");
             assertEquals(p.snapshot(), i.snapshot());
             assertTrue(i.bytes() > 0 && !i.begun().isAfter(i.snapshot()));
-            assertTrue(e.as("boss").security().endPriority(i.id()));
+            assertTrue(boss.security().endPriority(i.id()));
         }
         prior.begin(priority()).close();
         List<String> audit = e.security().audit(start, Timestamp.MAX).stream()
@@ -669,7 +698,7 @@ final class ClaimTest {
         }
         assertTrue(errors.isEmpty(), errors.toString());
         assertTrue(committed.get() > 20 && ended.get() > 20, committed + " committed, " + ended + " ended");
-        assertEquals(0, e.shard().openTransactions());
+        noneOpen("after the races");
         for (Id id : List.of(red, blue)) {
             assertTrue(alone(t -> t.update("team", id, Row.of("after"))).committed());
         }

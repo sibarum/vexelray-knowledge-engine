@@ -13,9 +13,12 @@ import dev.vexelray.knowledge.auth.Crypto;
 import dev.vexelray.knowledge.auth.Passwords;
 import dev.vexelray.knowledge.auth.Tokens;
 import dev.vexelray.knowledge.time.SecretEntropy;
+import dev.vexelray.knowledge.wire.EndPriority;
 import dev.vexelray.knowledge.wire.Ended;
 import dev.vexelray.knowledge.wire.Inspect;
 import dev.vexelray.knowledge.wire.Inspected;
+import dev.vexelray.knowledge.wire.Priorities;
+import dev.vexelray.knowledge.wire.PriorityList;
 import dev.vexelray.knowledge.wire.SecuritySpecs;
 import dev.vexelray.knowledge.wire.Specs;
 
@@ -128,15 +131,12 @@ final class ClientSecurity implements Security {
 
     @Override
     public List<dev.vexelray.knowledge.api.security.PriorityInfo> priorities() {
-        throw notBuilt();
+        return link.ask(PriorityList.class, within, id -> new Priorities(id, within)).open().stream()
+                .map(SecuritySpecs::priority).toList();
     }
 
     @Override
-    public boolean endPriority(long id) {
-        throw notBuilt();
-    }
-
-    private static EngineException notBuilt() {
-        return new EngineException("priority transactions are not built over a link (slice 6, W3)");
+    public boolean endPriority(long priority) {
+        return link.ask(PriorityList.class, within, id -> new EndPriority(id, within, priority)).ended();
     }
 }

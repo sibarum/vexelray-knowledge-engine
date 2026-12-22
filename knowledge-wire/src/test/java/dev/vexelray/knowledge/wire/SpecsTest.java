@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.wire;
 
+import dev.vexelray.knowledge.api.Claim;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
@@ -10,6 +11,7 @@ import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.api.WriteRefused;
 import dev.vexelray.knowledge.api.query.QueryResult;
 import dev.vexelray.knowledge.api.vector.Embedded;
 import dev.vexelray.knowledge.api.vector.Vec;
@@ -24,6 +26,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
@@ -92,9 +95,22 @@ final class SpecsTest {
     }
 
     @Test
+    void aWriteRefusedComesBackWithWhatRefusedIt() {
+        for (Outcome o : List.of(new Outcome.Claimed(List.of("member " + Samples.ID), Samples.TS),
+                new Outcome.Conflict(List.of("member " + Samples.ID), Samples.TS))) {
+            WriteRefused x = new WriteRefused(o);
+            WriteRefused back = assertInstanceOf(WriteRefused.class, Specs.exception(across(Specs.refused(1, x))));
+            assertEquals(o, back.outcome());
+            assertEquals(x.getMessage(), back.getMessage());
+        }
+    }
+
+    @Test
     void beginAndCommitOptionsComeBackEqual() {
         for (TxnOptions o : List.of(TxnOptions.snapshot(), TxnOptions.readCommitted(),
-                TxnOptions.trustedAt(Samples.TS), TxnOptions.snapshot().withPriority())) {
+                TxnOptions.trustedAt(Samples.TS), TxnOptions.snapshot().withPriority(),
+                TxnOptions.snapshot().withPriority(Claim.rows("member", Samples.ID, Samples.ID2), Claim.table("club"),
+                        Claim.subtree("club", Samples.ID)))) {
             Begin b = across(Specs.begin(1, 500, 2, o, Samples.TS));
             assertEquals(o, Specs.options(b));
             assertEquals(Samples.TS, Specs.timestamp(b.floor()));

@@ -14,6 +14,8 @@ import java.util.Set;
  *       it again only after. A session that ends meanwhile leaves it to the reply to close.</li>
  *   <li><b>{@code Rel}</b>, the query's plan IR, decoded on the daemon's thread and never changed after.</li>
  *   <li><b>{@code QueryResult}</b>, what the query gave, made by the job and read by the daemon after.</li>
+ *   <li><b>{@code PriorityWork}</b>, a priority transaction's begin or write (slice 6): the transaction and the call.
+ *       The daemon sends it to a job and holds back every other request for the transaction until the job's reply.</li>
  * </ul>
  *
  * <p>A handle, never a value: accepted in a request or a reply, and still refused as state a part keeps.
@@ -23,6 +25,6 @@ public final class KnowledgeVouch implements Vouch {
     @Override
     public Set<String> handles() {
         return Set.of("dev.vexelray.knowledge.api.Txn", "dev.vexelray.knowledge.api.query.Rel",
-                "dev.vexelray.knowledge.api.query.QueryResult");
+                "dev.vexelray.knowledge.api.query.QueryResult", "dev.vexelray.knowledge.runtime.PriorityWork");
     }
 }

@@ -8,6 +8,7 @@ import dev.vexelray.knowledge.wire.Commit;
 import dev.vexelray.knowledge.wire.Delete;
 import dev.vexelray.knowledge.wire.Describe;
 import dev.vexelray.knowledge.wire.Embed;
+import dev.vexelray.knowledge.wire.EndPriority;
 import dev.vexelray.knowledge.wire.Explain;
 import dev.vexelray.knowledge.wire.Get;
 import dev.vexelray.knowledge.wire.Hello;
@@ -16,6 +17,7 @@ import dev.vexelray.knowledge.wire.Insert;
 import dev.vexelray.knowledge.wire.Inspect;
 import dev.vexelray.knowledge.wire.ReadAudit;
 import dev.vexelray.knowledge.wire.NextPage;
+import dev.vexelray.knowledge.wire.Priorities;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Query;
 import dev.vexelray.knowledge.wire.Register;
@@ -53,7 +55,8 @@ public final class Requests {
     public static final Map<Class<? extends Record>, String> PRIVILEGE = Map.ofEntries(
             Map.entry(Hello.class, "nothing: it begins the login; OWNER only over an in-VM end (A-12)"),
             Map.entry(Proof.class, "nothing: it ends the login, refused alike for any failure (A-19)"),
-            Map.entry(Begin.class, "a role that may log in; the transaction takes its access at its snapshot (A-15)"),
+            Map.entry(Begin.class, "a role that may log in; the transaction takes its access at its snapshot (A-15);"
+                    + " COMMIT_PRIORITY for a priority one, and a grant to write what it claims (slice 6)"),
             Map.entry(Snapshot.class, "its own transaction"),
             Map.entry(Commit.class, "its own transaction; each write was checked as made"),
             Map.entry(Abandon.class, "its own transaction"),
@@ -84,5 +87,7 @@ public final class Requests {
             Map.entry(Secure.class, "ADMIN, or for its own password and tokens the role itself (A-23, the catalog)"),
             Map.entry(Inspect.class, "nothing: what the role may not see is answered as absent (A-20); others'"
                     + " tokens need ADMIN"),
-            Map.entry(ReadAudit.class, "AUDIT_READ (A-14)"));
+            Map.entry(ReadAudit.class, "AUDIT_READ (A-14)"),
+            Map.entry(Priorities.class, "ADMIN (slice 6)"),
+            Map.entry(EndPriority.class, "ADMIN (slice 6)"));
 }

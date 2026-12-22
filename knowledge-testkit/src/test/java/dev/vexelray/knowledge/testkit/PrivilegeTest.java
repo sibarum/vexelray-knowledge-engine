@@ -98,14 +98,12 @@ final class PrivilegeTest {
         }
         TxnOptions priority = new TxnOptions(TxnOptions.snapshot().isolation(), null, false, true);
         for (Engine e : new Engine[]{plain, clock, prior}) {
-            if (e == prior && e instanceof ShardEngine) {
+            if (e == prior) {
                 e.begin(priority).close();
                 continue;
             }
-            // Over a link, not built until slice 6's W3.
-            EngineException x = assertThrows(EngineException.class, () -> e.begin(priority).close());
-            assertTrue(x.getMessage().contains(e instanceof ShardEngine ? "COMMIT_PRIORITY" : "not built"),
-                    x.getMessage());
+            AccessDenied x = assertThrows(AccessDenied.class, () -> e.begin(priority).close());
+            assertTrue(x.getMessage().contains("COMMIT_PRIORITY"), x.getMessage());
         }
     }
 

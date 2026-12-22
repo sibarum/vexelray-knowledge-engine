@@ -4,17 +4,20 @@ import dev.vexelray.runtime.api.Deadline;
 import dev.vexelray.runtime.api.IdempotencyKey;
 import sibarum.atchung.Topic;
 import sibarum.intrabuf.Compat;
+import sibarum.intrabuf.annotation.Field;
 import sibarum.intrabuf.annotation.IntrabufMessage;
+
+import java.util.List;
 
 /**
  * Begins transaction {@code txn}, numbered by the client in its session: {@code TxnOptions}, its isolation by name,
  * and the read-your-writes floor (C-7), the highest commit timestamp the client has seen, which the snapshot is at or
- * above. Answered with {@link Began}.
+ * above. A {@code priority} one names what it claims (slice 6). Answered with {@link Began}.
  */
 @IntrabufMessage(name = "knowledge.wire.Begin", compat = Compat.BACKWARD)
 public record Begin(@IdempotencyKey long id, @Deadline long within, long txn, String isolation, Stamp floor,
                     Stamp trustedSnapshot,
-                    boolean trusted, boolean priority) {
+                    boolean trusted, boolean priority, @Field(nonNull = true) List<ClaimSpec> claims) {
 
     public static final Topic<Begin> TOPIC = Topic.edge(Begin.class);
 }

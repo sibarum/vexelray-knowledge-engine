@@ -8,6 +8,7 @@ import dev.vexelray.knowledge.api.security.Privilege;
 import dev.vexelray.knowledge.api.security.Role;
 import dev.vexelray.knowledge.api.security.ScramVerifier;
 import dev.vexelray.knowledge.api.security.SecurityChange;
+import dev.vexelray.knowledge.api.security.PriorityInfo;
 import dev.vexelray.knowledge.api.security.TokenInfo;
 
 import java.util.EnumSet;
@@ -80,6 +81,15 @@ public final class SecuritySpecs {
 
     public static TokenInfo token(TokenSpec t) {
         return new TokenInfo(t.id(), t.role(), t.createdMicros(), t.expiresMicros());
+    }
+
+    public static PrioritySpec priority(PriorityInfo p) {
+        return new PrioritySpec(p.id(), p.role(), Specs.stamp(p.begun()), Specs.stamp(p.snapshot()), p.rows(), p.bytes());
+    }
+
+    public static PriorityInfo priority(PrioritySpec p) {
+        return new PriorityInfo(p.priority(), p.role(), Specs.timestamp(p.begun()), Specs.timestamp(p.snapshot()),
+                p.rows(), p.bytes());
     }
 
     /** {@code change} as a request. */

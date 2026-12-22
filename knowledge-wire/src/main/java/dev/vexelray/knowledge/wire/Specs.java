@@ -2,6 +2,7 @@ package dev.vexelray.knowledge.wire;
 
 import dev.vexelray.knowledge.api.CheckDef;
 import dev.vexelray.knowledge.api.ColumnDef;
+import dev.vexelray.knowledge.api.Claim;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
@@ -21,6 +22,7 @@ import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.TableDef;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.api.WriteRefused;
 import dev.vexelray.knowledge.api.query.AuditRecord;
 import dev.vexelray.knowledge.api.query.Plan;
 import dev.vexelray.knowledge.api.query.QueryResult;
@@ -288,13 +290,35 @@ public final class Specs {
     /** A begin, as a request, with the client's read-your-writes floor. */
     public static Begin begin(long id, long within, long txn, TxnOptions o, Timestamp floor) {
         return new Begin(id, within, txn, o.isolation().name(), stamp(floor), stamp(o.trustedSnapshot()), o.trusted(),
-                o.priority());
+                o.priority(), o.claims().stream().map(Specs::claim).toList());
+    }
+
+    public static ClaimSpec claim(Claim c) {
+        return switch (c) {
+            case Claim.Rows(String table, List<Id> ids) -> new ClaimSpec("rows", table, ids(ids));
+            case Claim.Table(String table) -> new ClaimSpec("table", table, List.of());
+            case Claim.Subtree(String table, Id root) -> new ClaimSpec("subtree", table, List.of(id(root)));
+        };
+    }
+
+    public static Claim claim(ClaimSpec c) {
+        return switch (c.kind()) {
+            case "rows" -> Claim.rows(c.table(), idsOf(c.ids()));
+            case "table" -> Claim.table(c.table());
+            case "subtree" -> {
+                if (c.ids().size() != 1) {
+                    throw new IllegalArgumentException("a subtree has one root, not " + c.ids().size());
+                }
+                yield Claim.subtree(c.table(), id(c.ids().getFirst()));
+            }
+            default -> throw new IllegalArgumentException("no claim is " + c.kind());
+        };
     }
 
     /** The options a begin asks for. */
     public static TxnOptions options(Begin b) {
         return new TxnOptions(Isolation.valueOf(b.isolation()), timestamp(b.trustedSnapshot()), b.trusted(),
-                b.priority());
+                b.priority(), b.claims().stream().map(Specs::claim).toList());
     }
 
     /**
@@ -436,11 +460,17 @@ public final class Specs {
     /** {@link Refused}'s kind for a request refused for want of a privilege (M6): {@code AccessDenied}. */
     public static final String DENIED = "denied";
 
+    /** {@link Refused}'s kind for a write or claims refused by a claim or a conflict (slice 6): {@code WriteRefused}. */
+    public static final String WRITE_REFUSED = "write refused";
+
     /** The refusal of request {@code id}, which failed with {@code e}: its kind and its text. */
     public static Refused refused(long id, Throwable e) {
         String message = e.getMessage() == null ? e.toString() : e.getMessage();
+        if (e instanceof WriteRefused w) {
+            return new Refused(id, WRITE_REFUSED, message, outcome(w.outcome()));
+        }
         return new Refused(id, e instanceof QueryTooLarge ? TOO_LARGE
-                : e instanceof dev.vexelray.knowledge.api.security.AccessDenied ? DENIED : REFUSED, message);
+                : e instanceof dev.vexelray.knowledge.api.security.AccessDenied ? DENIED : REFUSED, message, null);
     }
 
     /** What a refusal is at the client: the exception the engine in process would have thrown. */
@@ -448,6 +478,8 @@ public final class Specs {
         return switch (r.kind()) {
             case TOO_LARGE -> new QueryTooLarge(r.message());
             case DENIED -> new dev.vexelray.knowledge.api.security.AccessDenied(r.message());
+            case WRITE_REFUSED -> r.outcome() == null ? new EngineException(r.message())
+                    : new WriteRefused(outcome(r.outcome()));
             default -> new EngineException(r.message());
         };
     }
