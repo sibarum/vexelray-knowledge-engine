@@ -382,6 +382,8 @@ promise from the reader's side. Two points:
 - **Found by the full build:** reports less than 10 ms apart were not kept at first, so a search right after its wait
   could say `not covered yet`. Every report that raises the coverage is kept now, and the older half is thinned once
   there are 4,096.
+- **The coverage daemon's frame is 1 ms,** as the feeds' is. At the default 33 ms, which W4 left, a wait for a coverage
+  took 34 ms on daemons, and so did new work before it was handed out. Both take under 2 ms now.
 
 ### 6.7 The embedder (`knowledge-client`)
 

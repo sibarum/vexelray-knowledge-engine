@@ -45,9 +45,12 @@ final class CoverageLinkTest {
     @TempDir
     Path dir;
 
-    static void notes(Engine e) {
+    static void notes(Engine e, String... before) {
         assertTrue(e.ddl(Ddl.createTable(TableDef.builder("note").column("text", ColumnType.TEXT).notNull().build()))
                 .committed());
+        for (String text : before) {
+            note(e, text);
+        }
         assertTrue(e.ddl(Ddl.createEmbedding(new EmbeddingDef(N1, List.of("note"), List.of("text"), ElementType.FLOAT32, 2,
                 false, List.of(), null, EmbeddingState.BUILDING))).committed());
     }
@@ -103,8 +106,7 @@ final class CoverageLinkTest {
         String at = ClientHost.address("local");
         ClientHost.Linked l = ClientHost.open(new DirectoryFileIO(dir), ShardSettings.defaults(), at, at);
         try (ClientEngine e = l.engine()) {
-            notes(e);
-            note(e, "one");
+            notes(e, "one");                      // older than the version, so it cannot be active without its vector
             ClientEngine hasty = new ClientEngine(e.link(), () -> {
             }, 1_000, 100);
             String why = assertThrows(EngineException.class, () -> hasty.begin(TxnOptions.snapshot().covering(N1)))
