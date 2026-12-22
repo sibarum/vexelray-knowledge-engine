@@ -378,7 +378,10 @@ public final class Sessions {
         return s.name.substring(0, Math.max(0, s.name.indexOf(':')));
     }
 
-    /** Ends the session for {@code why}: {@link #FAILED} for any failed proof, so it tells a guesser nothing. */
+    /**
+     * Ends the session for {@code why}, {@link #FAILED} for any failed proof, so it tells a guesser nothing; and closes
+     * its link once the refusal is written (A-8, G4). The session is forgotten when the link's end is heard.
+     */
     private void refuseLogin(Peer from, Session s, long id, String why) {
         String claimed = s.name == null ? "" : s.name.substring(s.name.indexOf(':') + 1);
         shard.audit().record(claimed.isEmpty() ? "?" : claimed, null,
@@ -389,6 +392,7 @@ public final class Sessions {
         s.exchange = null;
         s.ended = "the session ended: " + why;
         refused.send(from, new Refused(id, Specs.REFUSED, why, null));
+        refused.close(from);
     }
 
     /**

@@ -269,12 +269,16 @@ public final class ClientLink {
     private ScramClient.Exchange exchange;                           // guarded by lock
     private long helloId = -1;                                       // guarded by lock
     private long proofId = -1;                                       // guarded by lock
+    /** Those of the last connection that sent any: its refusal may be handled after its drop. */
+    private long droppedHello = -2;                                  // guarded by lock
+    private long droppedProof = -2;                                  // guarded by lock
     private final CompletableFuture<String> loggedIn = new CompletableFuture<>();
 
     /**
      * Logs in with {@code credentials}, or as the owner over an in-VM link if null, and again after every reconnect: a
      * reconnect is a new session, which logs in before anything is sent on it. Answers the role, once the first login
-     * is done; a refusal fails it, and this link for good, since the credentials will not do better a second time.
+     * is done; a refusal fails it, and this link for good, since the credentials will not do better a second time. The
+     * server closes the link of a login it refuses, and the connect end makes it again: nothing logs in on that one.
      */
     public CompletableFuture<String> login(Credentials credentials) {
         Hello first;
@@ -292,9 +296,9 @@ public final class ClientLink {
         return loggedIn;
     }
 
-    /** This connection's Hello, if the credentials are known. Called with the lock held. */
+    /** This connection's Hello, if the credentials are known and not refused. Called with the lock held. */
     private Hello hello() {
-        if (!loginAsked || helloId >= 0) {
+        if (!loginAsked || helloId >= 0 || lost != null) {
             return null;
         }
         helloId = ++next;
@@ -342,6 +346,17 @@ public final class ClientLink {
             in = true;
         }
         loggedIn.complete(w.role());
+    }
+
+    /** Forgets this connection's login, keeping its ids for a refusal still to be handled. Called with the lock held. */
+    private void forgetLogin() {
+        in = false;
+        if (helloId >= 0) {
+            droppedHello = helloId;
+            droppedProof = proofId >= 0 ? proofId : -2;
+        }
+        helloId = -1;
+        proofId = -1;
     }
 
     /** A login refused: everything fails, for good. Called with the lock held. */
@@ -703,7 +718,7 @@ public final class ClientLink {
     @Subscribe(capacity = MAILBOX)
     public void refused(Refused r) {
         synchronized (lock) {
-            if (r.id() == helloId || r.id() == proofId) {
+            if (r.id() == helloId || r.id() == proofId || r.id() == droppedHello || r.id() == droppedProof) {
                 failLogin("authentication failed: " + r.message());
                 return;
             }
@@ -750,9 +765,7 @@ public final class ClientLink {
         Hello h;
         synchronized (lock) {
             connected = true;
-            in = false;
-            helloId = -1;
-            proofId = -1;
+            forgetLogin();
             h = hello();
         }
         if (h != null) {
@@ -763,9 +776,7 @@ public final class ClientLink {
     private void dropped() {
         synchronized (lock) {
             connected = false;
-            in = false;
-            helloId = -1;
-            proofId = -1;
+            forgetLogin();
         }
         List<Waiting> failed = new ArrayList<>();
         List<Record> resent = new ArrayList<>();

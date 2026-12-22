@@ -1053,6 +1053,7 @@ External authentication is M11.
   JDK's, named only in `knowledge-auth`, and works under native-image with empty config. A wrong password and an
   unknown role are refused alike, with a salt derived from a server secret. Failed logins are delayed per name,
   doubling from 100 ms to 10 s. Nothing runs on a link before its login; a request heard first waits for it.
+  A refused login's link is closed.
 - **Privileges:** `TRUSTED_CLOCK` is honoured where a transaction begins; `COMMIT_PRIORITY` too, since slice 6.
   `stream.inflight` and `sessions.max` are role attributes, the tightest inherited (§17 Q8). Idempotency keys are
   widened with the role, so one role cannot learn or block another's (A-17, ruled as built).

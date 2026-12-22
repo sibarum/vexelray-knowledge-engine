@@ -169,7 +169,7 @@ Found while drafting.
 | **G1** | **Encryption of TCP links.** elektro-Q's TCP transport is plain. Its netcode-design plans AEAD for its own UDP transport (phase 5), not TLS for TCP. The runtime's clean-slate.md (Q23, "What it leaves open") leaves TLS to elektro-Q. | **Raise with elektro-Q.** Until it is built, A-8 keeps secrets off the link, but rows cross in clear. So the server listens on UDS and loopback TCP by default, and refuses any other TCP address unless `knowledge.listen.plaintext=true` is set. It says why when it refuses. **Raised 2026-12-20** as elektro-Q's open question 6 (its netcode-design.md §10). |
 | **G2** | **A peer's address.** A-19 throttles per address, and the audit records it. Whether an accepted link exposes its remote address to the runtime's parts is not checked. | Check in W0. If it does not, raise it with the runtime as slice 5's G8 was. Until then, throttle per role only, and record no address. **Checked in W0: it does not.** The runtime's `Peer` is its end, its number and the runtime name it gave. elektro-Q's `TcpTransport` accepts a `Socket` that knows the address, but nothing above it learns it. **Raised 2026-12-20** as elektro-Q's open question 7, which comes first, since the runtime can only add the address to `Peer` once elektro-Q exposes it. Until then, throttle per role only, as above. |
 | **G3** | **The session's role in two daemons.** `Sessions` and `Feeds` are both keyed by `Peer`. The handshake is done in `Sessions`, and `Feeds` must know its result. | Probably nothing for the runtime: `Sessions` publishes a keyed state `Authenticated(peer, role)` on a `@Local` topic, and `Feeds` refuses a subscription from a peer without one. Shown in W4. |
-| **G4** | **Closing one peer's link.** A-8 ends the link of a request sent before the handshake, or a failed proof. *Found in W4.* A daemon answers a peer through `PeerSender`, but nothing in the runtime lets it close one peer's link: only the end closes, with all its peers. | Until the runtime has it, a request heard before a login waits for it and runs only once it succeeds, and a session whose login failed refuses everything (W4, part 2). So nothing runs before a login, as A-8 says. The link stays up until the client goes. To raise with the runtime. |
+| **G4** | **Closing one peer's link.** A-8 ends the link of a request sent before the handshake, or a failed proof. *Found in W4.* A daemon answers a peer through `PeerSender`, but nothing in the runtime lets it close one peer's link: only the end closes, with all its peers. | Until the runtime has it, a request heard before a login waits for it and runs only once it succeeds, and a session whose login failed refuses everything (W4, part 2). So nothing runs before a login, as A-8 says. **Closed 2026-12-22:** the runtime has `PeerSender.close`, and a refused login's link is closed once its refusal is written. |
 
 ---
 
@@ -545,6 +545,10 @@ As built in W4, part 2 of 3 (2026-12-20): the handshake on the wire, the session
 - **G4, found here:** the runtime has no way for a daemon to close one peer's link. So a failed login *ends* the
   session, which refuses everything after it, and the link stays open until the client closes it. The client does,
   since a refused login fails its engine for good. *For the runtime: a per-peer close.*
+  - **Closed 2026-12-22.** The runtime built it (`PeerSender.close`), and `Sessions` closes the link of every login it
+    refuses, once the refusal is written. The client's connect end then makes the link again, as after any drop, so
+    `ClientLink` does not log in on it: a refused password is tried once, not at every reconnect. A session ended
+    later, its role dropped or its token revoked, still refuses each request and keeps its link.
 - **G3, as built:** not a topic. `Logins` is one `@Local` object shared by `Sessions` and `Feeds`. `Sessions` writes a
   peer's login before its `Welcome` is sent, so it is there before any `Subscribe` after it. `Feeds` runs what waited
   for a login when `Sessions` wakes it.
@@ -634,8 +638,8 @@ refusals. W4 is done.
   - `KnowledgeEmbeddedTest` covers the owner and a granted role.
   - `ServerClientsTest` covers the start refusals. `InitAdminTest` covers the flag, and `ListenTest` the loopback rule.
 - **§1 item 5, "any request before the handshake ends the link"**, holds as part 2 built it: nothing runs before a
-  login. A request heard first waits for the login and runs only once it succeeds, and the link ends when the client
-  closes it (G4).
+  login. A request heard first waits for the login and runs only once it succeeds, and a refused login ends the link
+  (G4, since 2026-12-22).
 
 As built in W5 (2026-12-20): privileges, limits, keys and feeds. The audit follows.
 

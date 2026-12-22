@@ -1,6 +1,7 @@
 package dev.vexelray.knowledge.server;
 
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.security.Credentials;
@@ -15,6 +16,7 @@ import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
 import dev.vexelray.knowledge.time.SecretEntropy;
 import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.txn.ShardSettings;
+import dev.vexelray.runtime.link.LinkState;
 import dev.vexelray.runtime.link.Listening;
 import dev.vexelray.runtime.link.Runtimes;
 import org.junit.jupiter.api.AfterEach;
@@ -24,6 +26,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -94,6 +97,50 @@ final class LoginTest {
         try (ClientEngine e = connect(Credentials.password("alice", "right".toCharArray()))) {
             reads(e);
         }
+    }
+
+    /**
+     * G4: the server closes the link of a login it refuses, once the refusal is written, and no other's. The client's
+     * connect end makes the link again, and nothing logs in on it, so a wrong password is one attempt.
+     */
+    @Test
+    void aRefusedLoginsLinkIsClosedAndTheClientDoesNotLogInAgain() throws Exception {
+        ok(new SecurityChange.CreateRole(Role.user("fay")));
+        ok(new SecurityChange.SetPassword("fay",
+                Passwords.verifier("right".toCharArray(), entropy, Passwords.MIN_ITERATIONS)));
+        Runtimes.Running server = admin.serverRuntime();
+        int before = states(server, LinkState.CONNECTED).size();
+        ClientRuntimeWiring wiring = new ClientRuntimeWiring();
+        Runtimes.Running client = Runtimes.of(wiring).launch("--connect.server.address=" + at);
+        try {
+            assertTrue(client.started());
+            EngineException e = assertThrows(EngineException.class, () -> ClientEngine.over(wiring, () -> {
+                // left running, to see what its connect end does next
+            }, Credentials.password("fay", "wrong".toCharArray())));
+            assertTrue(e.getMessage().contains("authentication failed"), "told before the link closed: " + e);
+            LinkState closed = server.await(LinkState.TOPIC, s -> s.state().equals(LinkState.CLOSED),
+                    Duration.ofSeconds(30));
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (states(server, LinkState.CONNECTED).size() < before + 2 && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            List<String> connected = states(server, LinkState.CONNECTED);
+            assertEquals(before + 2, connected.size(), "the connect end is back, as a new peer: " + connected);
+            assertEquals(closed.runtime(), connected.get(before));
+            Thread.sleep(1_000);        // a second login would be refused, and its link closed, within 100 ms (A-19)
+            assertEquals(List.of(closed.runtime()), states(server, LinkState.CLOSED));
+            assertEquals(1, admin.engine().security().audit(Timestamp.ZERO, Timestamp.MAX).stream()
+                    .filter(a -> a.role().equals("fay") && a.event().equals("login refused")).count());
+            reads(admin.engine());      // its link is another's, and stays
+        } finally {
+            client.stop();
+        }
+    }
+
+    /** The links the server has said are in {@code state}, in order. */
+    private static List<String> states(Runtimes.Running server, String state) {
+        return server.heard(LinkState.TOPIC).stream().filter(s -> s.state().equals(state)).map(LinkState::runtime)
+                .toList();
     }
 
     @Test
