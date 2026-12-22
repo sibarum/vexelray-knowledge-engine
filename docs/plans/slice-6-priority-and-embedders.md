@@ -1,7 +1,7 @@
 # Slice 6: priority transactions and asynchronous embedding versions
 
-Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). Nothing is
-built yet; next is W0. This is the second half of M7 in
+Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0,
+the proofs, is done; no engine code is written yet, and next is W1. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -168,6 +168,19 @@ releases their claims.
 | `resent_priority_harmless` | The deadline is what stops a commit resent after the idempotency window from applying twice, and a priority transaction has none. If it wrote anything, its own first commit conflicts with it |
 | `deadline_still_bounds` | Every commit without priority is still refused at its deadline |
 
+**As built in W0** (2026-12-21). All of the above is proved, in `Claims.lean`. Changing `judge` cost each older proof
+one more case, so claims did not have to move to a layer of their own (§11). `committed_wins` now lists a third way to
+lose, `claimed`. Three points for W1 and W2:
+
+- **The exemption from the deadline is tied to the claims.** The plan did not say how a commit is known to be a
+  priority transaction's. In the model it is exempt while its owner holds a claim. So one ended by an admin or by age
+  cannot commit late, and one resent after the idempotency window is refused at its deadline. That matters because
+  `resent_priority_harmless` relies on finding the first commit's versions, and the compactor may have removed a
+  deleted row's by then. `Sequencer` should ask `Claims`, not the request's flag.
+- **A refused commit keeps its claims** until `release`, which the engine must call as it closes the transaction.
+- **Granting is an action between batches** in the model. A step that takes commits and claims together in rank order
+  is a sequence of the two.
+
 **A counterexample to keep:** without holds, a priority transaction's commit is refused because a row it references was
 deleted (`unheld_guard_loses`).
 
@@ -251,6 +264,15 @@ try (Txn t = engine.begin(options)) {
 | `coverage_sound` | If the tracker at position *A* reports *C*, then in every snapshot at or above *A*, an entity without its current vector was changed after *C* |
 | `coverage_rises` | Between scans, coverage does not fall as the log grows |
 | `late_vector_unseen` | The counterexample of finding 1: a read at *T* misses the vector of an edit at or before *T*, whatever the coverage has since become |
+
+**As built in W0** (2026-12-21). All four are proved. `coverage_rises` holds for every step of the tracker, scans
+included, because its report never goes below what it was before a scan began. `covered_current` was added: the same
+promise from the reader's side. Two points:
+
+- **§1 item 7 is worded too strongly.** An entity changed before *C* and again after it has no current vector, and
+  coverage does not promise one. What is proved, and what `CoverageTest` should check, is that an entity without its
+  current vector had its sources written, or its vector removed, after *C*.
+- **A digest collision is outside the proof.** The model takes the 64-bit digest to be the sources themselves.
 
 ### 6.7 The embedder (`knowledge-client`)
 

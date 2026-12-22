@@ -19,7 +19,11 @@ Input, one action per line (slice 1 plan §8.1a):
     readrange lo hi T       a read of keys lo..hi at T
     prepare n               a batch of the n commits on the next n lines:
     commit id idem snapshot stamp trusted priority t...     trusted and priority are 0 or 1; each t is
-                            a key written (`k`), a key guarded (`gk`) or a range guarded (`glo-hi`), slice 2 §7.4
+                            a key written (`k`), a key guarded (`gk`) or a range guarded (`glo-hi`), slice 2 §7.4,
+                            or the owner of the claims it commits under (`o7`), slice 6
+    claim o S t...          priority transaction o asks for claims, all or none (slice 6): S is its snapshot, or `-`
+                            as it begins; each t claims keys to write (`wk`, `wlo-hi`) or to hold (`hk`, `hlo-hi`)
+    release o               priority transaction o ends, and its claims go
     publish                 the log force completes
     subscribe f T           changefeed f starts, from T (slice 5): it replays the log as it is now, then takes
                             what each later force appends
@@ -28,7 +32,9 @@ Input, one action per line (slice 1 plan §8.1a):
 
 Output, one line per action that has one:
 
-    decided id=o ...        each commit's outcome in the order decided: c<ts> committed, x conflict, e expired
+    decided id=o ...        each commit's outcome in the order decided: c<ts> committed, x conflict, e expired,
+                            l claimed by another transaction
+    granted, or refused     the answer to a claim
     served k:ts ...         the newest version per key the read saw, by key; or `waiting` if it was not served
     fed f id@ts,... wm=<W>  the feed's entries, the replay then the live part (`feed_seam`), and the highest
                             timestamp a read could be served at now (`canRead`), or T if none is higher
@@ -44,13 +50,14 @@ def showOutcome : Outcome → String
   | .committed ts => s!"c{ts}"
   | .conflict => "x"
   | .expired => "e"
+  | .claimed => "l"
 
 /-- The newest timestamp of each key among `vs`, by key. -/
 def newest (vs : List (ℕ × ℕ)) : List (ℕ × ℕ) :=
   let keys := ((vs.map Prod.fst).eraseDups).insertionSort (· ≤ ·)
   keys.map fun k => (k, (vs.filter (·.1 == k)).foldl (fun m p => max m p.2) 0)
 
-/-- A guard token without its `g`: `k` guards key `k`, `lo-hi` the keys `lo..hi`. -/
+/-- A guard token without its `g`, or a claim's without its `w` or `h`: `k` guards key `k`, `lo-hi` the keys `lo..hi`. -/
 def parseGuard (w : String) : ReadItem :=
   match w.splitOn "-" with
   | [lo, hi] => .range lo.toNat! hi.toNat!
@@ -60,9 +67,14 @@ def parseCommit (l : String) : Option Commit :=
   match words l with
   | "commit" :: id :: idem :: snap :: stamp :: tr :: pr :: rest =>
     let guards := (rest.filter (·.startsWith "g")).map fun w => parseGuard (w.drop 1).toString
-    let keys := (rest.filter fun w => !w.startsWith "g").map String.toNat!
-    some ⟨id.toNat!, idem.toNat!, snap.toNat!, stamp.toNat!, tr == "1", pr == "1", [], keys, guards⟩
+    let keys := (rest.filter fun w => !w.startsWith "g" && !w.startsWith "o").map String.toNat!
+    let owner := (rest.find? (·.startsWith "o")).map fun w => (w.drop 1).toString.toNat!
+    some ⟨id.toNat!, idem.toNat!, snap.toNat!, stamp.toNat!, tr == "1", pr == "1", [], keys, guards, owner⟩
   | _ => none
+
+/-- What a claim token asks for. -/
+def parseWant (w : String) : ReadItem × ClaimKind :=
+  (parseGuard (w.drop 1).toString, if w.startsWith "w" then .write else .hold)
 
 /-- The highest timestamp a read could be served at in `s`, by the model's own `canRead`; 0 if none. -/
 def watermark (cfg : Config) (s : State) : ℕ :=
@@ -89,6 +101,12 @@ partial def run (cfg : Config) (s : State) (fs : List Tap) (out : Array String) 
       let line := " ".intercalate (outcomes.map fun (c, o) => s!"{c.id}={showOutcome o}")
       run cfg s' fs (out.push s!"decided {line}") (rest.drop n.toNat!)
     | ["publish"] => run cfg (publish s) fs out rest
+    | "claim" :: o :: snap :: ts =>
+      let S := if snap == "-" then none else some snap.toNat!
+      let wants := ts.map parseWant
+      let answer := if grantable s S (claimsOf o.toNat! wants) then "granted" else "refused"
+      run cfg (exec cfg (.claim o.toNat! S wants) s) fs (out.push answer) rest
+    | ["release", o] => run cfg (exec cfg (.release o.toNat!) s) fs out rest
     | ["subscribe", f, t] => run cfg s (⟨f.toNat!, t.toNat!, s.log.length⟩ :: fs) out rest
     | ["feed", f] =>
       match fs.find? (·.id == f.toNat!) with

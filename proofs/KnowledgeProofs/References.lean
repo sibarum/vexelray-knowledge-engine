@@ -224,16 +224,16 @@ def enc : Enc := ⟨fun r => 2 * r, fun t _ => 2 * t + 1, fun t => .key (2 * t +
 def cfg0 : Config := { X := 10, W := 600 }
 
 /-- Creates entity `1`, with no references. -/
-def create : Commit := ⟨0, 0, 0, 0, false, false, [], [2], []⟩
+def create : Commit := ⟨0, 0, 0, 0, false, false, [], [2], [], none⟩
 
 /-- Creates entity `2` referencing `1`: writes its row and the reverse-index entry, and guards `1`'s row. -/
-def refer : Commit := ⟨1, 1, 1, 0, false, false, [], [4, 3], [.key 2]⟩
+def refer : Commit := ⟨1, 1, 1, 0, false, false, [], [4, 3], [.key 2], none⟩
 
 /-- Deletes entity `1` without guarding the references to it. -/
-def unguarded : Commit := ⟨2, 2, 1, 0, false, false, [], [2], []⟩
+def unguarded : Commit := ⟨2, 2, 1, 0, false, false, [], [2], [], none⟩
 
 /-- Deletes entity `1`, guarding the references to it. -/
-def guardedDel : Commit := ⟨2, 2, 1, 0, false, false, [], [2], [.key 3]⟩
+def guardedDel : Commit := ⟨2, 2, 1, 0, false, false, [], [2], [.key 3], none⟩
 
 /-- The rows each commit writes, by transaction id. -/
 def body : Body := fun e =>

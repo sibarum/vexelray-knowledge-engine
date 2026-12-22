@@ -62,21 +62,21 @@ variable {base : List Entry} {served : List Served} {now : Ts}
 
 /-- Two working states that agree on everything but `c`'s answers. -/
 def Agree (c : Commit) (a a' : Acc) : Prop :=
-  a.clock = a'.clock ∧ a.seen = a'.seen ∧ a.accepted = a'.accepted ∧
+  a.clock = a'.clock ∧ a.seen = a'.seen ∧ a.accepted = a'.accepted ∧ a.claims = a'.claims ∧
     a.outcomes.filter (·.1 != c) = a'.outcomes.filter (·.1 != c)
 
 theorem process_agree {c : Commit} {a a' : Acc} (h : Agree c a a') (x : Commit) :
     Agree c (process cfg base served now a x) (process cfg base served now a' x) := by
-  obtain ⟨cl, se, ac, ou⟩ := a
-  obtain ⟨cl', se', ac', ou'⟩ := a'
-  obtain ⟨h1, h2, h3, h4⟩ := h
-  simp only at h1 h2 h3 h4
-  subst h1 h2 h3
+  obtain ⟨cl, se, ac, ou, cs⟩ := a
+  obtain ⟨cl', se', ac', ou', cs'⟩ := a'
+  obtain ⟨h1, h2, h3, h5, h4⟩ := h
+  simp only at h1 h2 h3 h4 h5
+  subst h1 h2 h3 h5
   cases hl : lookupSeen cfg se now x.idem with
   | some o => simp [process, hl, Agree, List.filter_append, h4]
   | none =>
     simp only [process, hl, judge]
-    refine ⟨rfl, rfl, rfl, ?_⟩
+    refine ⟨rfl, rfl, rfl, rfl, ?_⟩
     simp [record, List.filter_append, h4]
 
 theorem foldl_agree {c : Commit} (l : List Commit) {a a' : Acc} (h : Agree c a a') :
@@ -111,7 +111,7 @@ theorem resubmit {c : Commit} {o : Outcome} (b : List Commit)
       (c, o) ∈ (prepare cfg s (c :: b)).2 ∧
       ∀ o', (c, o') ∈ (prepare cfg s (c :: b)).2 → o' = o := by
   set f := process cfg (s.log ++ s.inflight) s.served s.clock
-  set a₀ : Acc := ⟨s.clock, s.seen, [], []⟩
+  set a₀ : Acc := ⟨s.clock, s.seen, [], [], s.claims⟩
   -- the sorted batch with `c` is the sorted batch without it, with `c` inserted somewhere
   obtain ⟨l₁, l₂, hsplit, hjoin⟩ : ∃ l₁ l₂, rankSort (c :: b) = l₁ ++ c :: l₂ ∧ rankSort b = l₁ ++ l₂ :=
     ⟨_, _, List.insertionSort_cons_eq_take_drop _ _ _, (List.takeWhile_append_dropWhile).symm⟩
@@ -129,7 +129,7 @@ theorem resubmit {c : Commit} {o : Outcome} (b : List Commit)
     rw [hd, hd']
     apply foldl_agree
     rw [hc]
-    refine ⟨rfl, rfl, rfl, ?_⟩
+    refine ⟨rfl, rfl, rfl, rfl, ?_⟩
     simp [List.filter_append]
   -- every answer to `c` is `o`
   have hall : ∀ o', (c, o') ∈ (decideBatch cfg s (c :: b)).outcomes → o' = o := by
@@ -154,9 +154,9 @@ theorem resubmit {c : Commit} {o : Outcome} (b : List Commit)
   obtain ⟨o', ho'⟩ := prepare_answers (cfg := cfg) (s := s) (List.mem_cons_self (a := c) (l := b))
   have hoo : o' = o := hall o' ho'
   subst hoo
-  obtain ⟨h1, h2, h3, h4⟩ := hagree
+  obtain ⟨h1, h2, h3, h5, h4⟩ := hagree
   refine ⟨?_, h4, ho', hall⟩
-  simp only [prepare, h1, h2, h3]
+  simp only [prepare, h1, h2, h3, h5]
 
 /-- **Idempotency, alone.** Resubmitting a decided commit by itself changes nothing and returns the
 original outcome. -/

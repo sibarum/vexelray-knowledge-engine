@@ -17,7 +17,8 @@ batch.
   arrives in the same batch. The rival ranks first (newer snapshot), commits, and the client's commit then
   conflicts with the rival's version. This happens for any deadline `X ≥ 2`, every round, forever.
 * `alone_commits`: the converse when nobody competes. A commit alone in its batch, with a fresh key, within
-  its deadline and with nothing accepted after its snapshot on a key it writes, commits.
+  its deadline, with nothing it writes claimed by another transaction and nothing accepted after its snapshot
+  on a key it writes, commits.
 
 So the ranking guarantees progress for the system (some commit in a contended batch wins) but not for a
 client. A client whose transactions take longer, from snapshot to arrival, than a competitor's can be
@@ -50,11 +51,11 @@ theorem lookupSeen_none_of_lt {seen : List Seen} {now : Ts} {k : ℕ} (h : ∀ e
 
 /-- The client that keeps losing: a fresh snapshot (the clock itself) and a write to `k`. -/
 def loser (s : State) (k : Key) : Commit :=
-  ⟨0, freshIdem s, s.clock, s.clock, false, false, [.key k], [k], []⟩
+  ⟨0, freshIdem s, s.clock, s.clock, false, false, [.key k], [k], [], none⟩
 
 /-- Its rival: begins one tick later, also writes `k`. -/
 def rival (s : State) (k : Key) : Commit :=
-  ⟨1, freshIdem s + 1, s.clock + 1, s.clock + 1, false, false, [], [k], []⟩
+  ⟨1, freshIdem s + 1, s.clock + 1, s.clock + 1, false, false, [], [k], [], none⟩
 
 /-- One round: a tick, then both commits in one batch, decided and published. -/
 def round (cfg : Config) (k : Key) (s : State) : State × List (Commit × Outcome) :=
@@ -79,18 +80,42 @@ theorem rival_first (s : State) (k : Key) : rankSort [loser s k, rival s k] = [r
     omega
   simp [rankSort, List.insertionSort, List.orderedInsert, this]
 
+theorem claimed_nil (c : Commit) : claimed [] c = false := by simp [claimed]
+
+/-- Deciding a batch only ever drops claims. -/
+theorem decideBatch_claims_sub (s : State) (b : List Commit) : (decideBatch cfg s b).claims ⊆ s.claims := by
+  apply decideBatch_inv (fun a => a.claims ⊆ s.claims)
+  · exact fun _ h => h
+  · intro a x _ ha
+    unfold process
+    split
+    · exact ha
+    · cases judge cfg (s.log ++ s.inflight) s.served s.clock a x with
+      | committed ts => exact fun _ h => ha (List.mem_filter.1 h).1
+      | conflict => exact ha
+      | expired => exact ha
+      | claimed => exact ha
+
+/-- Nobody claims anything in the adversary's execution. -/
+theorem adversary_claims (k : Key) : ∀ n, (adversary cfg k n).claims = []
+  | 0 => rfl
+  | n + 1 => List.subset_nil.1 fun x hx => by
+    have := decideBatch_claims_sub (cfg := cfg) (exec cfg (.tick 1) (adversary cfg k n)) _ hx
+    rwa [show (exec cfg (.tick 1) (adversary cfg k n)).claims = [] from adversary_claims k n] at this
+
 /-- In a round, the rival commits and the client's commit conflicts. -/
 theorem round_outcomes (hX : 2 ≤ cfg.X) (hp : cfg.honourPast = false) {s : State} (h : Reach cfg s)
-    (k : Key) : ∃ ts, (round cfg k s).2 = [(rival s k, .committed ts), (loser s k, .conflict)] := by
+    (hcl : s.claims = []) (k : Key) : ∃ ts, (round cfg k s).2 = [(rival s k, .committed ts), (loser s k, .conflict)] := by
   set s₁ := exec cfg (.tick 1) s with hs₁
   have hle : ∀ e ∈ s₁.log ++ s₁.inflight, e.ts ≤ s.clock := ts_le_clock hp h
   have hfresh : ∀ e ∈ s₁.seen, e.idem < freshIdem s := lt_freshIdem
   set f := process cfg (s₁.log ++ s₁.inflight) s₁.served s₁.clock
   have hclock : s₁.clock = s.clock + 1 := rfl
+  have hcl₁ : s₁.claims = [] := hcl
   -- the rival commits
   have hr : lookupSeen cfg s₁.seen s₁.clock (rival s k).idem = none :=
     lookupSeen_none_of_lt fun e he => Nat.lt_succ_of_lt (hfresh e he)
-  have hrj : judge cfg (s₁.log ++ s₁.inflight) s₁.served s₁.clock ⟨s₁.clock, s₁.seen, [], []⟩ (rival s k)
+  have hrj : judge cfg (s₁.log ++ s₁.inflight) s₁.served s₁.clock ⟨s₁.clock, s₁.seen, [], [], s₁.claims⟩ (rival s k)
       = .committed (assignTs cfg s₁.served s₁.clock (rival s k)) := by
     have hnc : conflicts (s₁.log ++ s₁.inflight ++ []) (rival s k) = false := by
       simp only [conflicts, List.append_nil, List.any_eq_false, Bool.and_eq_true, decide_eq_true_eq,
@@ -102,11 +127,11 @@ theorem round_outcomes (hX : 2 ≤ cfg.X) (hp : cfg.honourPast = false) {s : Sta
     have hne : ¬ (rival s k).snapshot + cfg.X ≤ s₁.clock := by
       simp only [rival, hclock]
       omega
-    simp only [judge, hne, ↓reduceIte, hnc, Bool.false_eq_true]
+    simp only [judge, hne, false_and, ↓reduceIte, hcl₁, claimed_nil, hnc, Bool.false_eq_true]
   set ts := assignTs cfg s₁.served s₁.clock (rival s k)
   have hts : s.clock + 1 < ts := hclock ▸ assignTs_gt_clock hp _ _ _
-  set a₁ := f ⟨s₁.clock, s₁.seen, [], []⟩ (rival s k)
-  have ha₁ : a₁ = record s₁.clock (rival s k) (.committed ts) ⟨s₁.clock, s₁.seen, [], []⟩ := by
+  set a₁ := f ⟨s₁.clock, s₁.seen, [], [], s₁.claims⟩ (rival s k)
+  have ha₁ : a₁ = record s₁.clock (rival s k) (.committed ts) ⟨s₁.clock, s₁.seen, [], [], s₁.claims⟩ := by
     simp only [a₁, f, process, hr, hrj, ts]
   -- the client conflicts with it
   have hl : lookupSeen cfg a₁.seen s₁.clock (loser s k).idem = none := by
@@ -125,7 +150,8 @@ theorem round_outcomes (hX : 2 ≤ cfg.X) (hp : cfg.honourPast = false) {s : Sta
     have hne : ¬ (loser s k).snapshot + cfg.X ≤ s₁.clock := by
       simp only [loser, hclock]
       omega
-    simp only [judge, hne, ↓reduceIte, hc]
+    have hac : a₁.claims = [] := by simp [ha₁, record, dropOwner, hcl₁]
+    simp only [judge, hne, false_and, ↓reduceIte, hac, claimed_nil, hc, Bool.false_eq_true]
   refine ⟨ts, ?_⟩
   have : (round cfg k s).2 = (f a₁ (loser s k)).outcomes := by
     simp only [round, step, prepare, decideBatch, rival_first, List.foldl_cons, List.foldl_nil, f, a₁]
@@ -143,18 +169,19 @@ each time with the freshest snapshot there is, and every one of its commits lose
 theorem starvation (hX : 2 ≤ cfg.X) (hp : cfg.honourPast = false) (k : Key) (n : ℕ) :
     (loser (adversary cfg k n) k, .conflict) ∈ (round cfg k (adversary cfg k n)).2 ∧
       (loser (adversary cfg k n) k).snapshot = (adversary cfg k n).clock := by
-  obtain ⟨ts, h⟩ := round_outcomes hX hp (reach_adversary k n) k
+  obtain ⟨ts, h⟩ := round_outcomes hX hp (reach_adversary k n) (adversary_claims k n) k
   exact ⟨by simp [h], rfl⟩
 
-/-- **Progress without competition.** A commit alone in its batch, with a fresh key, within its deadline
-and conflicting with nothing accepted, commits. -/
+/-- **Progress without competition.** A commit alone in its batch, with a fresh key, within its deadline,
+writing nothing another transaction has claimed and conflicting with nothing accepted, commits. -/
 theorem alone_commits {s : State} {c : Commit}
     (hseen : lookupSeen cfg s.seen s.clock c.idem = none)
     (hdl : s.clock < c.snapshot + cfg.X)
+    (hcl : claimed s.claims c = false)
     (hc : conflicts (s.log ++ s.inflight) c = false) :
     (prepare cfg s [c]).2 = [(c, .committed (assignTs cfg s.served s.clock c))] ∧
       (prepare cfg s [c]).1.inflight = s.inflight ++ [c.entry (assignTs cfg s.served s.clock c)] := by
   have hne : ¬ c.snapshot + cfg.X ≤ s.clock := Nat.not_le.2 hdl
-  simp [prepare, decideBatch, rankSort, process, hseen, judge, hne, hc, record]
+  simp [prepare, decideBatch, rankSort, process, hseen, judge, hne, hcl, hc, record]
 
 end Knowledge

@@ -86,13 +86,14 @@ theorem judge_committed {base : List Entry} {served : List Served} {now : Ts} {a
     {ts : Ts} (h : judge cfg base served now a c = .committed ts) :
     ts = assignTs cfg served a.clock c ∧ conflicts (base ++ a.accepted) c = false := by
   unfold judge at h
-  split_ifs at h with h1 h2
+  split_ifs at h with h1 h2 h3
   simp only [Outcome.committed.injEq] at h
-  exact ⟨h.symm, by simpa using h2⟩
+  exact ⟨h.symm, by simpa using h3⟩
 
 theorem judge_of_conflicts {base : List Entry} {served : List Served} {now : Ts} {a : Acc} {c : Commit}
     (h : conflicts (base ++ a.accepted) c = true) :
-    judge cfg base served now a c = .conflict ∨ judge cfg base served now a c = .expired := by
+    judge cfg base served now a c = .conflict ∨ judge cfg base served now a c = .expired ∨
+      judge cfg base served now a c = .claimed := by
   unfold judge
   split_ifs <;> simp_all
 
@@ -145,6 +146,7 @@ theorem process_accepted (a : Acc) (x : Commit) :
     | committed ts => exact ⟨[x.entry ts], rfl⟩
     | conflict => exact ⟨[], by simp [record]⟩
     | expired => exact ⟨[], by simp [record]⟩
+    | claimed => exact ⟨[], by simp [record]⟩
 
 /-- Answers are only ever added. -/
 theorem outcomes_prefix (l : List Commit) (a : Acc) :
@@ -173,7 +175,7 @@ theorem mem_outcomes {l : List Commit} {c : Commit} (hc : c ∈ l) (a : Acc) :
 end Process
 
 theorem decideBatch_inv (P : Acc → Prop) (b : List Commit)
-    (h0 : P ⟨s.clock, s.seen, [], []⟩)
+    (h0 : P ⟨s.clock, s.seen, [], [], s.claims⟩)
     (h : ∀ a, ∀ x ∈ b, P a → P (process cfg (s.log ++ s.inflight) s.served s.clock a x)) :
     P (decideBatch cfg s b) :=
   foldl_inv _ P _ _ (fun a x hx => h a x ((List.perm_insertionSort _ _).subset hx)) h0
@@ -195,6 +197,8 @@ theorem served_mono {sv : Served} (a : Action) (h : sv ∈ s.served) : sv ∈ (e
     · exact h
   | prepare b => exact h
   | publish => exact h
+  | claim o S wants => exact h
+  | release o => exact h
 
 /-- The log only grows: nothing appended is ever undone. -/
 theorem log_prefix (a : Action) : s.log <+: (exec cfg a s).log := by
@@ -205,6 +209,8 @@ theorem log_prefix (a : Action) : s.log <+: (exec cfg a s).log := by
     split <;> exact List.prefix_refl _
   | prepare b => exact List.prefix_refl _
   | publish => exact List.prefix_append _ _
+  | claim o S wants => exact List.prefix_refl _
+  | release o => exact List.prefix_refl _
 
 /-- What has been accepted, appended or in flight, only grows at the end. -/
 theorem accepted_extends (a : Action) :
@@ -216,6 +222,8 @@ theorem accepted_extends (a : Action) :
     split <;> exact ⟨[], by simp⟩
   | prepare b => exact ⟨(decideBatch cfg s b).accepted, by simp [exec, prepare]⟩
   | publish => exact ⟨[], by simp [exec, publish]⟩
+  | claim o S wants => exact ⟨[], by simp [exec, grant]⟩
+  | release o => exact ⟨[], by simp [exec, release]⟩
 
 theorem reach_run {s : State} (h : Reach cfg s) (as : List Action) : Reach cfg (run cfg s as) := by
   induction as generalizing s with
@@ -267,6 +275,7 @@ theorem orderInv_prepare (hp : cfg.honourPast = false) (h : OrderInv s) (b : Lis
               exact le_max_right _ _
         | conflict => exact ⟨hpw, hle⟩
         | expired => exact ⟨hpw, hle⟩
+        | claimed => exact ⟨hpw, hle⟩
   simpa [prepare, OrderInv] using key
 
 theorem orderInv_exec (hp : cfg.honourPast = false) (h : OrderInv s) (a : Action) :
@@ -280,6 +289,8 @@ theorem orderInv_exec (hp : cfg.honourPast = false) (h : OrderInv s) (a : Action
     · exact h
   | prepare b => exact orderInv_prepare hp h b
   | publish => simpa [exec, publish, OrderInv] using h
+  | claim o S wants => exact h
+  | release o => exact h
 
 theorem orderInv (hp : cfg.honourPast = false) (h : Reach cfg s) : OrderInv s := by
   induction h with
@@ -350,6 +361,7 @@ theorem readInv_prepare (h : ReadInv s) (b : List Commit) : ReadInv (prepare cfg
             exact lt_of_le_of_lt (cacheAt_ge hsv hc) (assignTs_gt_cache _ _ hk)
         | conflict => exact ha
         | expired => exact ha
+        | claimed => exact ha
   intro sv hsv
   refine ⟨(h sv hsv).1, fun e he k hk hc => ?_⟩
   simp only [prepare, List.mem_append] at he
@@ -379,6 +391,8 @@ theorem readInv_exec (hw : cfg.readsWait = true) (h : ReadInv s) (a : Action) :
     simp only [exec, publish, visible, List.flatMap_append]
     rw [← visible, ← visible, visible_eq_nil (h sv hsv).2, List.append_nil]
     exact (h sv hsv).1
+  | claim o S wants => exact h
+  | release o => exact h
 
 theorem readInv (hw : cfg.readsWait = true) (h : Reach cfg s) : ReadInv s := by
   induction h with
@@ -436,6 +450,7 @@ theorem writeInv_prepare (h : WriteInv s) (b : List Commit) : WriteInv (prepare 
           exact not_conflicts hc he ho
         | conflict => exact ha
         | expired => exact ha
+        | claimed => exact ha
   simpa [prepare, WriteInv] using key
 
 theorem writeInv (h : Reach cfg s) : WriteInv s := by
@@ -452,6 +467,8 @@ theorem writeInv (h : Reach cfg s) : WriteInv s := by
       · exact ih
     | prepare b => exact writeInv_prepare ih b
     | publish => simpa [exec, publish, WriteInv] using ih
+    | claim o S wants => exact ih
+    | release o => exact ih
 
 /-- **No lost updates (first committer wins).** No two accepted commits, appended or in flight, with
 overlapping write sets have overlapping lifetimes: it is never the case that each one's snapshot is below
@@ -489,6 +506,7 @@ theorem guardInv_prepare (h : GuardInv s) (b : List Commit) : GuardInv (prepare 
           exact not_conflicts_guarded hc he hg
         | conflict => exact ha
         | expired => exact ha
+        | claimed => exact ha
   simpa [prepare, GuardInv] using key
 
 theorem guardInv (h : Reach cfg s) : GuardInv s := by
@@ -505,6 +523,8 @@ theorem guardInv (h : Reach cfg s) : GuardInv s := by
       · exact ih
     | prepare b => exact guardInv_prepare ih b
     | publish => simpa [exec, publish, GuardInv] using ih
+    | claim o S wants => exact ih
+    | release o => exact ih
 
 /-- **Guards hold (slice-2 §7.4).** Of two accepted commits, appended or in flight, where the later one
 guards a key the earlier one writes, the earlier one committed at or below the later one's snapshot: nothing a
@@ -516,20 +536,21 @@ theorem guards_hold (h : Reach cfg s) :
 /-! ## 5. Committed always wins -/
 
 /-- **Committed always wins.** A commit that conflicts with a version already accepted, appended or in
-flight, loses, however high it ranks: every answer it gets is a conflict or a missed deadline. (The
+flight, loses, however high it ranks: every answer it gets is a conflict, a missed deadline or a claim. (The
 condition on idempotency keys excludes the one exception: a commit sharing its key with another is
 answered as that one.) -/
 theorem committed_wins {b : List Commit} {c : Commit}
     (huniq : ∀ x ∈ b, x.idem = c.idem → x = c)
     (hseen : lookupSeen cfg s.seen s.clock c.idem = none)
     (hconf : conflicts (s.log ++ s.inflight) c = true) :
-    ∀ o, (c, o) ∈ (prepare cfg s b).2 → o = .conflict ∨ o = .expired := by
-  let Loses : Option Outcome → Prop := fun o => o = none ∨ o = some .conflict ∨ o = some .expired
+    ∀ o, (c, o) ∈ (prepare cfg s b).2 → o = .conflict ∨ o = .expired ∨ o = .claimed := by
+  let Loses : Option Outcome → Prop := fun o => o = none ∨ o = some .conflict ∨ o = some .expired ∨
+    o = some .claimed
   have key : Loses (lookupSeen cfg (decideBatch cfg s b).seen s.clock c.idem) ∧
-      (∀ o, (c, o) ∈ (decideBatch cfg s b).outcomes → o = .conflict ∨ o = .expired) ∧
+      (∀ o, (c, o) ∈ (decideBatch cfg s b).outcomes → o = .conflict ∨ o = .expired ∨ o = .claimed) ∧
       conflicts (s.log ++ s.inflight ++ (decideBatch cfg s b).accepted) c = true := by
     apply decideBatch_inv (fun a => Loses (lookupSeen cfg a.seen s.clock c.idem) ∧
-      (∀ o, (c, o) ∈ a.outcomes → o = .conflict ∨ o = .expired) ∧
+      (∀ o, (c, o) ∈ a.outcomes → o = .conflict ∨ o = .expired ∨ o = .claimed) ∧
       conflicts (s.log ++ s.inflight ++ a.accepted) c = true)
     · exact ⟨Or.inl hseen, by simp, by simpa using hconf⟩
     · intro a x hx ⟨hl, ho, hcf⟩
@@ -552,13 +573,13 @@ theorem committed_wins {b : List Commit} {c : Commit}
               simp only [List.mem_append, List.mem_singleton, Prod.mk.injEq] at ho'
               rcases ho' with ho' | ⟨-, rfl⟩
               · exact ho o' ho'
-              · rcases hl with h | h | h <;> simp_all
+              · rcases hl with h | h | h | h <;> simp_all
           · next hs =>
             have hj := judge_of_conflicts (cfg := cfg) (served := s.served) (now := s.clock) hcf
             first
             | simp only [record]
               rw [lookupSeen_cons_self]
-              rcases hj with h | h <;> simp [Loses, h]
+              rcases hj with h | h | h <;> simp [Loses, h]
             | intro o' ho'
               simp only [record, List.mem_append, List.mem_singleton, Prod.mk.injEq] at ho'
               rcases ho' with ho' | ⟨-, rfl⟩

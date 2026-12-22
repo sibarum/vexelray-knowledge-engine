@@ -283,6 +283,51 @@ servable timestamp. Everything accepted later is above the clock at the time (`r
 **Read your writes** (`read_your_writes`). A commit accepted in some state, appended or still waiting for its force,
 is seen on every key it writes by any read at a snapshot at or above its timestamp that is served in any later state.
 
+## Claims and commits without a deadline
+
+`KnowledgeProofs/Claims.lean`, for slice 6 (`docs/plans/slice-6-priority-and-embedders.md` §6.1), on the commit model.
+A priority transaction claims keys to write, and keys to hold because it relies on them. While its claims stand, no
+other commit writes a key they cover, and its own commit has no deadline. Every result above still holds: a claim only
+refuses commits. (`committed_wins` gains a third way to lose, `claimed`.)
+
+**Claims are exclusive** (`claims_exclusive`). Two owners' claims, one of them to write, cover no common key.
+
+**What is claimed is not touched** (`claimed_untouched`). While a claim stands, nothing accepted writes a key it covers.
+
+**A claimed commit wins** (`claimed_commit_wins`). If a commit's writes are under its owner's write claims, its guards
+are under its owner's claims, and nothing they cover had changed since its snapshot when they were granted, it
+commits, in any batch, whatever its rank and however late. Both ways of claiming meet that condition: as the
+transaction begins, with the snapshot taken afterwards (`claim_then_snapshot`), and later, checked against its snapshot
+(`claim_checked`).
+
+**The exemption ends with the claims.** A commit accepted releases its owner's claims (`commit_releases`), and a commit
+whose owner holds none is refused at its deadline (`deadline_still_bounds`). A commit resent after its idempotency key
+is forgotten never commits twice if it wrote anything, because its own first commit conflicts with it
+(`resent_priority_harmless`).
+
+**Holds are needed** (`unheld_guard_loses`). Claiming only what it writes, a priority transaction loses to a delete of a
+row it references. With the hold the delete is refused, and it commits long past its deadline (`held_guard_wins`).
+
+## Coverage of an asynchronous embedding version
+
+`KnowledgeProofs/Coverage.lean`, for slice 6 (§6.4 to §6.6), on the commit model with rows as `References.lean` has
+them. Vectors are committed after the entities they are computed from, and a tracker follows the log and reports how
+far the version is **covered**.
+
+**A vector matches its entity** (`vector_matches`). If the digest matched at the engine's snapshot and the commit
+guards the entity's row, the vector is of the entity's sources as they are at its commit timestamp. This is
+`guards_hold`, so embedding needs no protocol change.
+
+**Coverage is sound** (`coverage_sound`, `covered_current`). If the tracker at an applied watermark `A` reports `C`,
+then in every snapshot at or above `A`, in any later state, an entity without its current vector had its sources
+written or its vector removed after `C`.
+
+**Coverage rises** (`coverage_rises`). No step of the tracker lowers its report, whether it follows a commit, scans, or
+forgets its list and scans again.
+
+**A late vector is unseen** (`late_vector_unseen`). A read at `T` misses the vector of an edit at `T`, though the
+version is by then covered beyond `T`. So waiting for coverage has to come before the snapshot is taken.
+
 ### Not covered
 
 - One node only in the commit model. `Moving.lean` combines copies and handoff for one unit, but leaves out
@@ -295,7 +340,12 @@ is seen on every key it writes by any read at a snapshot at or above its timesta
 - The lower bound has no drift, as in Lundelius and Lynch, and assumes the set of runs is closed under the
   shifts. That holds for any deterministic algorithm whose behaviour depends only on its local view.
 - `SERIALIZABLE`: the read set is carried but nothing validates it. Unique indexes, deletes as tombstones,
-  priority transactions' write intents, and garbage collection of old versions are not modelled.
+  and garbage collection of old versions are not modelled.
+- `resent_priority_harmless` finds the first commit's versions in the log. Garbage collection could remove a deleted
+  row's; what refuses the resend then is the deadline, which binds it again once its claims are gone.
+- `Claims.lean` does not model a priority transaction's budget or age, only that `release` may come at any time.
+- `Coverage.lean` takes a digest to be the sources themselves, so it says nothing of two sources with one digest. Its
+  tracker scans the rows at its own position, and work handed to embedders is not modelled.
 - The timestamp cache is exact. That a bounded cache with a low-water mark, which only answers higher, keeps
   the results is argued in `KnowledgeProofs/Model.lean`, not proved.
 - Expiry of idempotency keys is by lookup only; the model never forgets an entry.
@@ -322,8 +372,10 @@ is seen on every key it writes by any read at a snapshot at or above its timesta
 | `KnowledgeProofs/References.lean` | rows and references over the log: with slice 2's guards, references never dangle at any timestamp; a delete without its range guard leaves one dangling |
 | `KnowledgeProofs/Backfill.lean` | an index built while writers run, backfilled below the watermark: exact from publication on, reads stable; publishing before the backfill misses rows |
 | `KnowledgeProofs/Feed.lean` | changefeeds over the log: every entry above `T` once, in order; replay then live misses nothing; a watermark is final; a session reads its own writes |
+| `KnowledgeProofs/Claims.lean` | priority transactions' claims: exclusive, untouched while they stand, and a commit under them wins however late; the deadline binds whoever holds none; without holds it can lose |
+| `KnowledgeProofs/Coverage.lean` | asynchronous embedding versions: a guarded vector matches its entity's sources; what the tracker reports is sound and never falls; a read already taken never sees a late vector |
 | `KnowledgeProofs/ClockSync.lean` | round-trip offset bound; safe deadline prediction; how much precedence a trusted stamp can gain; the HLC's lead; the Lundelius–Lynch lower bound |
-| `Differential.lean` | not a proof: the model as an oracle. Reads histories of model actions on stdin and prints what `Model.lean` does with them, for the Java sequencer's differential test (`knowledge-txn`'s `DifferentialTest`). Commit lines may carry guards (slice 2). Run with `lake env lean --run Differential.lean < histories.txt` after a build |
+| `Differential.lean` | not a proof: the model as an oracle. Reads histories of model actions on stdin and prints what `Model.lean` does with them, for the Java sequencer's differential test (`knowledge-txn`'s `DifferentialTest`). Commit lines may carry guards (slice 2) and the owner of their claims (slice 6). Run with `lake env lean --run Differential.lean < histories.txt` after a build |
 
 ## Building
 

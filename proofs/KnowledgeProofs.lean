@@ -12,3 +12,5 @@ import KnowledgeProofs.Partial
 import KnowledgeProofs.References
 import KnowledgeProofs.Backfill
 import KnowledgeProofs.Feed
+import KnowledgeProofs.Claims
+import KnowledgeProofs.Coverage

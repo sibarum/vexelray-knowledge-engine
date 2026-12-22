@@ -590,6 +590,8 @@ It is **pessimistic**, so nothing already acknowledged is ever revoked:
   1 hour, by default. Going over aborts the transaction.
 - **It is asked for, by a holder of `COMMIT_PRIORITY`** (P-7), at `SNAPSHOT` isolation. Holding the privilege does not
   raise a role's normal commits in rank.
+- **The exemption from X lasts only while it holds claims** (as proved in W0). Once it has committed or been ended, a
+  commit of its that arrives late or again is refused at its deadline like any other.
 
 ### 7.4 Read-only snapshot
 
@@ -1243,6 +1245,13 @@ timestamp (`forget_closed_breaks_read`), are fixed in §11.1.4.
   backfilled at its creation timestamp, below the applied watermark, is exact from its publication on, and its
   reads are stable (`Backfill.lean`, `backfill_exact`); published before the backfill finishes, it misses rows
   (`early_publish_misses`).
+- **Slice 6's proof targets, before its W1 and W4:** *Done.* The commit model has claims. They are exclusive
+  (`Claims.lean`, `claims_exclusive`), nobody writes what is claimed (`claimed_untouched`), and a commit under its
+  claims wins however long it took (`claimed_commit_wins`). Whoever holds none is still bound by X
+  (`deadline_still_bounds`). Without holds a priority transaction can lose (`unheld_guard_loses`). For asynchronous
+  embedding versions, a guarded vector matches its entity (`Coverage.lean`, `vector_matches`), what the tracker reports
+  is sound and never falls (`coverage_sound`, `coverage_rises`), and a snapshot already taken never sees a later vector
+  (`late_vector_unseen`).
 - **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
   histories through both and compare.
 - **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's

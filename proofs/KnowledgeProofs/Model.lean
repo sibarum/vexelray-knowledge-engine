@@ -50,6 +50,23 @@ it, and `KnowledgeProofs/Counterexamples.lean` runs it on the cases where a read
   over to it.
 * Several batches may be in flight at once (pipelined group commit). A new batch is validated against the
   log and the batches in flight.
+
+## Claims (slice 6, §6.1)
+
+A priority transaction may outlive the deadline, so it **claims** what it will write and holds what it relies on:
+while its claims stand, no other commit writes a key they cover. `claim` grants a transaction's claims, all or
+none, and `release` drops them. Choices:
+
+* A commit names the `owner` of its claims. It is exempt from the deadline only while that owner holds a claim:
+  a transaction that has committed, or was ended, is an ordinary commit from then on. So the exemption cannot
+  outlive the claims that justify it, and a commit resent after the idempotency window is refused as expired.
+  The `priority` flag is only the rank, as before.
+* Only an accepted commit releases its owner's claims in the same step. One that is refused leaves them for the
+  `release` that ends its transaction.
+* Granting is an action of its own, between batches. An implementation that decides commits and claims in one
+  pass is a sequence of `prepare`s and `claim`s.
+* A claim asked for by a transaction that already has its snapshot names it, and is refused if a covered key has a
+  newer version. One made as a transaction begins names none, because its snapshot is taken afterwards.
 -/
 
 namespace Knowledge
@@ -70,6 +87,26 @@ inductive ReadItem where
 def ReadItem.covers : ReadItem → Key → Bool
   | .key k', k => k' == k
   | .range lo hi, k => decide (lo ≤ k) && decide (k ≤ hi)
+
+/-- Whether two items cover a common key (`meets_iff`). -/
+def ReadItem.meets : ReadItem → ReadItem → Bool
+  | .key k, r => r.covers k
+  | r, .key k => r.covers k
+  | .range lo hi, .range lo' hi' => decide (max lo lo' ≤ min hi hi')
+
+/-- What a claim is for: keys its owner will write, or keys it only relies on. -/
+inductive ClaimKind where
+  | write
+  | hold
+  deriving DecidableEq, Repr
+
+/-- A claim: until it is released, only its owner's commit may write a key it covers. -/
+structure Claim where
+  /-- The priority transaction it belongs to. -/
+  owner : ℕ
+  item : ReadItem
+  kind : ClaimKind
+  deriving DecidableEq, Repr
 
 /-- A commit as the sequencer receives it. -/
 structure Commit where
@@ -92,6 +129,8 @@ structure Commit where
   /-- Its guards (slice-2 §7.4): keys and ranges it does not write but that must not have changed since its
   snapshot. A reference guards the row it names; a delete guards the range of references to it. -/
   guards : List ReadItem := []
+  /-- The priority transaction whose claims it commits under, if any (slice 6). -/
+  owner : Option ℕ := none
   deriving DecidableEq, Repr
 
 /-- An accepted commit: what the log holds. Each written key gets a version at `ts`. -/
@@ -110,6 +149,8 @@ inductive Outcome where
   | committed (ts : Ts)
   | conflict
   | expired
+  /-- It writes a key another transaction has claimed. -/
+  | claimed
   deriving DecidableEq, Repr
 
 /-- A decided idempotency key: when it was decided, and how. -/
@@ -150,10 +191,12 @@ structure State where
   served : List Served
   /-- Decided idempotency keys, newest first. -/
   seen : List Seen
+  /-- The claims granted and not yet released. -/
+  claims : List Claim := []
   deriving DecidableEq, Repr
 
 /-- The empty node. -/
-def State.init : State := ⟨0, [], [], [], []⟩
+def State.init : State := ⟨0, [], [], [], [], []⟩
 
 /-! ## Reads -/
 
@@ -192,6 +235,16 @@ def guarded (gs : List ReadItem) (ks : List Key) : Bool := ks.any (fun k => gs.a
 def conflicts (vs : List Entry) (c : Commit) : Bool :=
   vs.any (fun e => decide (c.snapshot < e.ts) && (overlaps e.writes c.writes || guarded c.guards e.writes))
 
+/-- Some claim of another owner covers a key `c` writes. -/
+def claimed (cls : List Claim) (c : Commit) : Bool :=
+  c.writes.any (fun k => cls.any (fun cl => decide (c.owner ≠ some cl.owner) && cl.item.covers k))
+
+/-- `c`'s owner holds a claim. -/
+def holding (cls : List Claim) (c : Commit) : Bool := cls.any (fun cl => decide (c.owner = some cl.owner))
+
+/-- The claims left once `o`'s are released; no owner, no change. -/
+def dropOwner (cls : List Claim) (o : Option ℕ) : List Claim := cls.filter (fun cl => decide (o ≠ some cl.owner))
+
 /-- The outcome recorded for idempotency key `k`, if it was decided no more than `W` before `now`. -/
 def lookupSeen (cfg : Config) (seen : List Seen) (now : Ts) (k : ℕ) : Option Outcome :=
   (seen.find? (fun e => e.idem == k && decide (now ≤ e.time + cfg.W))).map Seen.outcome
@@ -215,24 +268,28 @@ structure Acc where
   seen : List Seen
   accepted : List Entry
   outcomes : List (Commit × Outcome)
+  claims : List Claim
 
 /-- The log entry for `c` committed at `ts`. -/
 def Commit.entry (c : Commit) (ts : Ts) : Entry := ⟨c.id, c.idem, c.snapshot, ts, c.writes, c.guards⟩
 
-/-- Steps 1, 3 and 4 for a commit whose key was not seen: deadline, validation against `base` (the log and
+/-- Steps 1, 3 and 4 for a commit whose key was not seen: deadline (unless its owner holds claims), other owners'
+claims, validation against `base` (the log and
 batches in flight) and the batch's acceptances so far, then the timestamp. -/
 def judge (cfg : Config) (base : List Entry) (served : List Served) (now : Ts) (a : Acc) (c : Commit) :
     Outcome :=
-  if c.snapshot + cfg.X ≤ now then .expired
+  if c.snapshot + cfg.X ≤ now ∧ holding a.claims c = false then .expired
+  else if claimed a.claims c then .claimed
   else if conflicts (base ++ a.accepted) c then .conflict
   else .committed (assignTs cfg served a.clock c)
 
-/-- Record outcome `o` for `c`. -/
+/-- Record outcome `o` for `c`. An accepted commit releases its owner's claims. -/
 def record (now : Ts) (c : Commit) (o : Outcome) (a : Acc) : Acc where
   clock := match o with | .committed ts => max a.clock ts | _ => a.clock
   seen := ⟨c.idem, now, o⟩ :: a.seen
   accepted := match o with | .committed ts => a.accepted ++ [c.entry ts] | _ => a.accepted
   outcomes := a.outcomes ++ [(c, o)]
+  claims := match o with | .committed _ => dropOwner a.claims c.owner | _ => a.claims
 
 /-- Decide one commit: a seen key gets its recorded outcome and changes nothing else. -/
 def process (cfg : Config) (base : List Entry) (served : List Served) (now : Ts) (a : Acc) (c : Commit) :
@@ -243,12 +300,12 @@ def process (cfg : Config) (base : List Entry) (served : List Served) (now : Ts)
 
 /-- Decide a batch: walk it in rank order. -/
 def decideBatch (cfg : Config) (s : State) (b : List Commit) : Acc :=
-  (rankSort b).foldl (process cfg (s.log ++ s.inflight) s.served s.clock) ⟨s.clock, s.seen, [], []⟩
+  (rankSort b).foldl (process cfg (s.log ++ s.inflight) s.served s.clock) ⟨s.clock, s.seen, [], [], s.claims⟩
 
 /-- Steps 1–4: decide a batch and hold its accepted commits in flight. Returns each commit's outcome. -/
 def prepare (cfg : Config) (s : State) (b : List Commit) : State × List (Commit × Outcome) :=
   let a := decideBatch cfg s b
-  ({ s with clock := a.clock, inflight := s.inflight ++ a.accepted, seen := a.seen }, a.outcomes)
+  ({ s with clock := a.clock, inflight := s.inflight ++ a.accepted, seen := a.seen, claims := a.claims }, a.outcomes)
 
 /-- Step 5: the log force has completed; append and apply everything in flight. -/
 def publish (s : State) : State := { s with log := s.log ++ s.inflight, inflight := [] }
@@ -267,6 +324,34 @@ def canRead (cfg : Config) (s : State) (T : Ts) : Bool :=
 def serve (cfg : Config) (s : State) (r : ReadItem) (T : Ts) : State :=
   if canRead cfg s T then { s with served := ⟨r, T, visible s.log r T⟩ :: s.served } else s
 
+/-! ## Claims -/
+
+/-- Two claims that may not stand together: different owners, a common key, and at least one of them to write. -/
+def Claim.clash (a b : Claim) : Bool :=
+  decide (a.owner ≠ b.owner) && (decide (a.kind = .write) || decide (b.kind = .write)) && a.item.meets b.item
+
+/-- No version in `vs` newer than `S` is on a key `r` covers. -/
+def quiet (vs : List Entry) (r : ReadItem) (S : Ts) : Bool :=
+  vs.all (fun e => decide (e.ts ≤ S) || !e.writes.any r.covers)
+
+/-- The claims transaction `o` asks for. -/
+def claimsOf (o : ℕ) (wants : List (ReadItem × ClaimKind)) : List Claim := wants.map (fun w => ⟨o, w.1, w.2⟩)
+
+/-- Whether the claims `cs` can be granted: none clashes with one that stands and, for a transaction with snapshot
+`S`, nothing they cover has changed since. -/
+def grantable (s : State) (S : Option Ts) (cs : List Claim) : Bool :=
+  cs.all (fun c => s.claims.all (fun d => !c.clash d)) &&
+    match S with
+    | none => true
+    | some S => cs.all (fun c => quiet (s.log ++ s.inflight) c.item S)
+
+/-- Grant the claims `cs`, all or none. -/
+def grant (s : State) (S : Option Ts) (cs : List Claim) : State :=
+  { s with claims := if grantable s S cs then s.claims ++ cs else s.claims }
+
+/-- Drop `o`'s claims: its transaction has ended. -/
+def release (s : State) (o : ℕ) : State := { s with claims := dropOwner s.claims (some o) }
+
 /-! ## Executions -/
 
 /-- What can happen on the node. -/
@@ -279,6 +364,10 @@ inductive Action where
   | prepare (b : List Commit)
   /-- The log force completes. -/
   | publish
+  /-- A priority transaction asks for claims: as it begins, or later with its snapshot. -/
+  | claim (o : ℕ) (S : Option Ts) (wants : List (ReadItem × ClaimKind))
+  /-- A priority transaction ends: committed, aborted, ended by an admin, too old, or its link lost. -/
+  | release (o : ℕ)
   deriving DecidableEq, Repr
 
 /-- The effect of one action. -/
@@ -287,6 +376,8 @@ def exec (cfg : Config) : Action → State → State
   | .read r T, s => serve cfg s r T
   | .prepare b, s => (prepare cfg s b).1
   | .publish, s => publish s
+  | .claim o S wants, s => grant s S (claimsOf o wants)
+  | .release o, s => release s o
 
 /-- The effect of a sequence of actions. -/
 def run (cfg : Config) (s : State) (as : List Action) : State := as.foldl (fun s a => exec cfg a s) s

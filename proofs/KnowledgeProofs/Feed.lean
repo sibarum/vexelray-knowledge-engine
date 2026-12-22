@@ -65,6 +65,7 @@ theorem decideBatch_fresh (hp : cfg.honourPast = false) (b : List Commit) :
           exact lt_of_le_of_lt hcl hts
       | conflict => exact ⟨hcl, hacc⟩
       | expired => exact ⟨hcl, hacc⟩
+      | claimed => exact ⟨hcl, hacc⟩
 
 /-- One action: the clock does not go back, and whatever it accepts is above the clock before it. -/
 theorem exec_fresh (hp : cfg.honourPast = false) (a : Action) :
@@ -80,6 +81,8 @@ theorem exec_fresh (hp : cfg.honourPast = false) (a : Action) :
     obtain ⟨hcl, hacc⟩ := decideBatch_fresh (s := s) hp b
     exact ⟨hcl, (decideBatch cfg s b).accepted, by simp [exec, prepare], hacc⟩
   | publish => exact ⟨le_refl _, [], by simp [exec, publish], by simp⟩
+  | claim o S wants => exact ⟨le_refl _, [], by simp [exec, grant], by simp⟩
+  | release o => exact ⟨le_refl _, [], by simp [exec, release], by simp⟩
 
 /-- Any run: the clock does not go back, and whatever it accepts is above the clock it started at. -/
 theorem run_fresh (hp : cfg.honourPast = false) (as : List Action) :
