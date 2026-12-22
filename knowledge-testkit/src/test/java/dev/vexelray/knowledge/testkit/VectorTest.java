@@ -368,8 +368,13 @@ final class VectorTest {
         // COMMIT_PRIORITY ranks the writer first in the batch it shares with the activation, whose snapshot is newer.
         Txn writer = e.begin(new TxnOptions(dev.vexelray.knowledge.api.Isolation.SNAPSHOT, null, false, true));
         Ref<Chunk> c = writer.newRef(dev.vexelray.knowledge.testkit.kb.Chunk_.TYPE);
-        writer.put(new Chunk(c, doc, "late", 0));
-        writer.embed(DocV1_.SPACE, c, A, null);
+        CompletableFuture<Outcome> written = CompletableFuture.supplyAsync(() -> {     // each claims, so is stepped
+            writer.put(new Chunk(c, doc, "late", 0));
+            writer.embed(DocV1_.SPACE, c, A, null);
+            return null;
+        });
+        BuildTest.stepUntil(d, written, io);
+        written.join();
         CompletableFuture<Outcome> wrote = writer.commitAsync(CommitOptions.none());     // queued, not yet sequenced
         CompletableFuture<Outcome> activated = new CompletableFuture<>();
         Thread ddl = new Thread(() -> {

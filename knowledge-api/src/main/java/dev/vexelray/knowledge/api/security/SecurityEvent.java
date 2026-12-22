@@ -12,7 +12,7 @@ import java.util.Objects;
  * @param role   the role it is about: who logged in or tried to, who made a change, who used a privilege
  * @param peer   the peer's address, or {@code null}: the runtime does not tell it yet (M6 plan G2)
  * @param event  what happened: one of {@link #LOGIN}, {@link #LOGIN_REFUSED}, {@link #CHANGE},
- *               {@link #CHANGE_REFUSED} or {@link #PRIVILEGE}
+ *               {@link #CHANGE_REFUSED}, {@link #PRIVILEGE}, {@link #PRIORITY_BEGUN} or {@link #PRIORITY_ENDED}
  * @param detail what more is known: the mechanism, the change, the refusal or the privilege; never a secret
  */
 public record SecurityEvent(Timestamp at, String role, String peer, String event, String detail) {
@@ -27,6 +27,10 @@ public record SecurityEvent(Timestamp at, String role, String peer, String event
     public static final String CHANGE_REFUSED = "change refused";
     /** A session used a privilege: its first use, or each with {@code knowledge.audit.privileges=all}. */
     public static final String PRIVILEGE = "privilege";
+    /** A priority transaction began; the detail is its id and what it claimed. Every one is recorded. */
+    public static final String PRIORITY_BEGUN = "priority begun";
+    /** A priority transaction ended; the detail is its id and how. */
+    public static final String PRIORITY_ENDED = "priority ended";
 
     public SecurityEvent {
         Objects.requireNonNull(at, "at");

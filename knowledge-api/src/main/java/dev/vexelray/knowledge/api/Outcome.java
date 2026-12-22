@@ -42,7 +42,9 @@ public sealed interface Outcome {
 
     /**
      * Refused: a priority transaction has claimed a row it writes (architecture.md §7.3). Unlike a {@link Conflict},
-     * retrying at once cannot help: the claim stands until that transaction ends.
+     * retrying at once cannot help: the claim stands until that transaction ends. In an open transaction the write call
+     * throws it, as {@link WriteRefused}; it is the outcome of a commit whose rows were claimed after it wrote them, and
+     * of a micro-commit.
      *
      * @param rows  the claimed rows or index entries, described
      * @param since when the earliest of those claims was made

@@ -11,6 +11,7 @@ import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.RowCursor;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.api.security.Role;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.encoding.MalformedException;
 import dev.vexelray.knowledge.encoding.RowCodec;
@@ -71,7 +72,7 @@ final class ShardFeed implements Changefeed {
                 throw new EngineException("feed too old: its snapshot at " + start + " is below the GC horizon "
                         + shard.horizon());
             }
-            snapshot = new Transaction(shard, TxnOptions.snapshot(), start);
+            snapshot = new Transaction(shard, TxnOptions.snapshot(), start, Role.OWNER, null);
         }
         try {
             this.tap = shard.feeds.open(start);

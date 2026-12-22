@@ -94,7 +94,7 @@ final class SpecsTest {
     @Test
     void beginAndCommitOptionsComeBackEqual() {
         for (TxnOptions o : List.of(TxnOptions.snapshot(), TxnOptions.readCommitted(),
-                TxnOptions.trustedAt(Samples.TS).withPriority())) {
+                TxnOptions.trustedAt(Samples.TS), TxnOptions.snapshot().withPriority())) {
             Begin b = across(Specs.begin(1, 500, 2, o, Samples.TS));
             assertEquals(o, Specs.options(b));
             assertEquals(Samples.TS, Specs.timestamp(b.floor()));

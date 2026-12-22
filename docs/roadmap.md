@@ -18,7 +18,7 @@ Distribution (M8 on) is designed in throughout, and switched on afterwards.
 | [4](plans/slice-4-vectors.md) | M5 | Embedding versions, scoring modes, flat search and HNSW | ✅ Done |
 | [R](plans/slice-R-runtime.md) | — | The shard on `vexelray-runtime` daemons; the server runtime | ✅ Done |
 | [5](plans/slice-5-server.md) | M7, first half | The wire, sessions, the client, embedded mode, changefeeds, micro-commits | ✅ Done |
-| [6](plans/slice-6-priority-and-embedders.md) | M7, second half | Priority transactions, asynchronous embedding versions | Ruled 2026-12-21; the proofs (W0) and claims in the sequencer (W1) are done, next is W2 |
+| [6](plans/slice-6-priority-and-embedders.md) | M7, second half | Priority transactions, asynchronous embedding versions | Ruled 2026-12-21; the proofs (W0), claims in the sequencer (W1) and priority transactions in process (W2) are done, next is W3 |
 | [M6](plans/slice-M6-auth.md) | M6 | Authentication and authorisation | ✅ Done |
 
 ## Next: finishing the MVP

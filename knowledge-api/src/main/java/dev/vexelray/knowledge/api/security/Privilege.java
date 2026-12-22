@@ -11,7 +11,7 @@ public enum Privilege {
     /** Stamping one's own snapshot and proposing commit timestamps (architecture.md §6.2). */
     TRUSTED_CLOCK,
 
-    /** Priority transactions (§7.3). Grantable from M6; a transaction may claim it once slice 6 builds them. */
+    /** Priority transactions (§7.3): claiming rows, which stops every other write to them until it ends. */
     COMMIT_PRIORITY,
 
     /** {@code READ UNCOMMITTED} isolation. Grantable from M6; there is no such isolation yet. */

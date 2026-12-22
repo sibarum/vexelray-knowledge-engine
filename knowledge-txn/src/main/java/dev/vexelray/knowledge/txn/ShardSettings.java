@@ -29,79 +29,87 @@ import dev.vexelray.knowledge.vector.VectorIndexPlugins;
  * @param feeds           how changefeeds are kept: the log's window and each feed's buffer (slice 5 plan C-8, C-9)
  * @param securityAudit   how long the security audit keeps its records, and which uses of privileges it records
  *                        (M6 plan A-14)
+ * @param priority        the limits on priority transactions (slice 6 plan P-6)
  */
 public record ShardSettings(PhysicalClock clock, StoreConfig store, SequencerConfig sequencer, long maxOffsetMicros,
                             long retentionMicros, int generatorId, long waitMillis, AuditSink audit, long maxRows,
                             IndexPlugins indexes, VectorIndexPlugins vectorIndexes, CheckpointPolicy checkpoints,
-                            FeedSettings feeds, SecurityAuditSettings securityAudit) {
+                            FeedSettings feeds, SecurityAuditSettings securityAudit,
+                            PrioritySettings priority) {
 
     /** The slice 1 defaults on the system clock. */
     public static ShardSettings defaults() {
         return new ShardSettings(PhysicalClock.system(), StoreConfig.DEFAULT, SequencerConfig.DEFAULT, 500_000L,
                 300_000_000L, 1, 30_000L, null, 1_000_000L, IndexPlugins.builtIn(), VectorIndexPlugins.builtIn(),
-                CheckpointPolicy.DEFAULT, FeedSettings.DEFAULT, SecurityAuditSettings.DEFAULT);
+                CheckpointPolicy.DEFAULT, FeedSettings.DEFAULT, SecurityAuditSettings.DEFAULT, PrioritySettings.DEFAULT);
     }
 
     public ShardSettings with(PhysicalClock clock) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 
     public ShardSettings with(StoreConfig store) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 
     /** The same with retention R, in microseconds. */
     public ShardSettings withRetention(long retentionMicros) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 
     /** The same with an audit sink. */
     public ShardSettings with(AuditSink audit) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 
     /** The same with {@code query.maxRows}. */
     public ShardSettings withMaxRows(long maxRows) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 
     public ShardSettings with(SequencerConfig sequencer) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 
     /** The same with exactly {@code plugins} as the secondary index plugins: an {@code All<IndexPlugin>}, say. */
     public ShardSettings withIndexes(java.util.List<? extends IndexPlugin> plugins) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, IndexPlugins.of(plugins), vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, IndexPlugins.of(plugins), vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 
     /** The same with {@code plugins} beside the built-in vector index plugins. */
     public ShardSettings withVectorIndexes(VectorIndexPlugin... plugins) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes.with(plugins), checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes.with(plugins), checkpoints, feeds, securityAudit, priority);
     }
 
     /** The same with changefeeds kept by {@code feeds}. */
     /** These settings with the security audit's retention and what it records (M6 plan A-14). */
     public ShardSettings with(SecurityAuditSettings securityAudit) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 
     public ShardSettings with(FeedSettings feeds) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
+    }
+
+    /** The same with these limits on priority transactions. */
+    public ShardSettings with(PrioritySettings priority) {
+        return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 
     /** The same with the vector step checkpointing by {@code checkpoints}. */
     public ShardSettings with(CheckpointPolicy checkpoints) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
-                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit);
+                waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority);
     }
 }

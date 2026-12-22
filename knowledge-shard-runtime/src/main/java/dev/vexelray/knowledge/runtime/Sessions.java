@@ -574,10 +574,10 @@ public final class Sessions {
                 throw new EngineException("transaction " + b.txn() + " is already open in this session");
             }
             // What the client claims is checked against its role's privileges where the transaction begins (A-13):
-            // TRUSTED_CLOCK for a trusted one. Priority is not built (slice 6), for any session, the owner's too.
+            // TRUSTED_CLOCK for a trusted one. Priority is not built over a link yet: claiming waits for the sequencer,
+            // which this daemon must not (slice 6, W3).
             if (b.priority()) {
-                throw new EngineException("priority transactions are not built (slice 6): COMMIT_PRIORITY may be"
-                        + " granted, and is honoured once they are");
+                throw new EngineException("priority transactions are not built over a link (slice 6, W3)");
             }
             Txn t = engine(from).begin(Specs.options(b));
             Timestamp floor = Specs.timestamp(b.floor());
@@ -683,7 +683,7 @@ public final class Sessions {
             }
             Timestamp at = Specs.timestamp(s.snapshot());
             ShardEngine as = engine(from);
-            t = at == null ? as.begin(TxnOptions.snapshot()) : shard.beginApplied(at, as.role());
+            t = shard.beginApplied(at, as.role());
             for (WriteSpec w : s.writes()) {
                 if (w.row() == null) {
                     t.delete(w.table(), Specs.id(w.rowId()));

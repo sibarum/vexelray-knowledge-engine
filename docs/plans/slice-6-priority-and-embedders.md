@@ -1,7 +1,7 @@
 # Slice 6: priority transactions and asynchronous embedding versions
 
 Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0
-(the proofs) and W1 (claims in the sequencer) are done; next is W2. This is the second half of M7 in
+(the proofs), W1 (claims in the sequencer) and W2 (priority transactions in process) are done; next is W3. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -220,13 +220,42 @@ deleted (`unheld_guard_loses`).
   nothing behind.
 - **A `Claimed` outcome is remembered** by its idempotency key, as a `Conflict` is, so `$idempotency` rows have a new tag
   (5). It has its form on the wire already, since `OutcomeSpec` had room for it.
-- **§1 item 5, measured:** old and new classes in one JVM, 15 alternating rounds each, twice, on a real directory. A lone
-  commit: 0.99 and 0.99 of before (1.95 ms). 10,000 micro-commits: 1.03 and 0.91 (about 470 ms). Within the 1.1.
+- **§1 item 5:** a lone commit took 0.99 of before. The stream's figures first given here (1.03 and 0.91) came from a
+  harness that favoured whichever version it loaded first, so they said nothing. W2 measured it again, W1 included.
 - **Left for W2:**
   - An index build whose last commit meets a hold on `$table` is refused and tries again at once. It must wait for the
     hold instead, or it spins until that transaction ends.
   - Checking that a unique value is free as its hold is granted.
   - The earlier refusal in `Transaction`'s write calls.
+
+**As built in W2** (2026-12-21). Priority transactions work in process. Over a link they are still refused, until W3.
+
+- **`Priorities`** begins and ends them. Taking a claim, starting to commit and ending exclude each other per
+  transaction. So no claim is queued after its release, and one ended by an admin or by age never commits.
+- **What a claim covers is worked out twice:** before the grant and again at the snapshot. If the catalog or a row's
+  place in its hierarchy changed between, the claims are dropped and it starts again.
+- **A claim covers what it names.** `rows` and `table` do not include extensions or vectors, so claiming a table does not
+  stop its embedders. `subtree` includes both, since moving or deleting it rewrites them.
+- **Claiming a table needs a grant to write it** (insert, update or delete). Otherwise a role could block a table that
+  it cannot change. The plan did not say.
+- **Every key a write touches is claimed,** index entries too, and one write call is one trip to the sequencer unless its
+  claims cover it already. So a migration of a whole table should claim the table.
+- **A write call that throws leaves the transaction as it was,** for every transaction. It had to for claims: a
+  refused write may not stay buffered.
+- **The unique check at the grant was not needed.** Nobody can take a held value, and the grant refuses if anything in
+  its range changed since the snapshot. So whether it is free is what the transaction itself sees.
+- **A micro-commit ends `Claimed`,** never by an exception, and only after its idempotency key is looked up.
+- **An index build waits** while its table's definition is held, and other builds go on.
+- **Found: an index build could make a priority transaction conflict.** §6.2 said a build stamps its entries below any
+  claim. That was wrong: a build that started after the transaction's snapshot stamped them above it. Builds are now
+  stamped at the schema change that made the index. A build that starts so late that those versions may be gone waits
+  until no priority transaction is open.
+- **Found: a commit over 16 MiB failed the whole shard,** from any client, since the log refused it inside the
+  sequencer's step. The byte limit now applies to every transaction, and refuses the write call that goes over.
+- **Shown by** `ClaimTest` and `PriorityHistoryTest`. Taking out each kind of hold makes its own test fail. The history run
+  has 16 writers and three priority transactions, each open longer than 3 × X, and no anomaly.
+- **§1 item 5, measured again:** each version alone in its JVM, 10 runs of each, alternating. A lone commit is 1.00 of
+  before the slice (1.98 ms), and 10,000 micro-commits 0.96 (704 ms against 732 ms).
 
 ### 6.3 The API and administration (`knowledge-api`)
 
@@ -240,7 +269,7 @@ try (Txn t = engine.begin(options)) {
 ```
 
 - `Security.priorities()` answers the open priority transactions to `ADMIN`: role, when begun, snapshot, rows claimed,
-  bytes written. `Security.end(id)` aborts one.
+  bytes written. `Security.endPriority(id)` aborts one.
 - Each priority transaction's beginning and end is recorded in `$audit`, with how it ended. A-14 records only a
   session's first use of a privilege. These are rare and block others, so all of them are recorded.
 

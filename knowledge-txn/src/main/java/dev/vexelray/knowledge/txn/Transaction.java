@@ -15,6 +15,7 @@ import dev.vexelray.knowledge.api.RowCursor;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
+import dev.vexelray.knowledge.api.WriteRefused;
 import dev.vexelray.knowledge.api.entity.EntityType;
 import dev.vexelray.knowledge.api.entity.Extension;
 import dev.vexelray.knowledge.api.entity.ExtensionType;
@@ -93,6 +94,15 @@ final class Transaction implements Txn {
     private final Map<CommitRequest.ObjectKey, Row> origins = new java.util.HashMap<>();
     private final Map<Integer, byte[]> guards = new LinkedHashMap<>();
     private final List<CommitRequest.ReadItem> reads = new ArrayList<>();
+    /** What this priority transaction is known by; {@code null} for any other. */
+    private final Priorities.Open priority;
+    private boolean refusedAtCommit;
+    /** About how large the commit's log record would be. */
+    private long bytes;
+    /** What takes back the write call being made, in the order done; what it writes; what it must hold. */
+    private final List<Runnable> undo = new ArrayList<>();
+    private final List<CommitRecord.Write> staged = new ArrayList<>();
+    private final List<ClaimRequest.Want> holds = new ArrayList<>();
     private boolean finished;
     private boolean firstStatement = true;
     /** The role it acts as (M6), and what that role may do at the statement's snapshot; none for {@code $owner}. */
@@ -100,24 +110,176 @@ final class Transaction implements Txn {
     private Access access;
     private Timestamp accessAt;
 
-    Transaction(Shard shard, TxnOptions options, Timestamp snapshot) {
-        this(shard, options, snapshot, Role.OWNER);
-    }
-
     /**
      * A transaction acting as {@code role} (M6 plan §6.4): its reads and writes are checked against the role's grants at
      * each statement's snapshot, which is the transaction's own under {@code SNAPSHOT} (A-15).
+     *
+     * @param priority what a priority transaction is known by, or {@code null} for any other
      */
-    Transaction(Shard shard, TxnOptions options, Timestamp snapshot, String role) {
+    Transaction(Shard shard, TxnOptions options, Timestamp snapshot, String role, Priorities.Open priority) {
         this.shard = shard;
         this.options = options;
         this.begun = snapshot;
         this.statement = snapshot;
         this.role = role;
+        this.priority = priority;
         if (!role.equals(Role.OWNER)) {
             access(snapshot);                   // refuses a role that does not exist, before anything is opened
         }
-        shard.opened(snapshot);
+        if (priority == null) {
+            shard.opened(snapshot);
+        } else {
+            shard.priorities.reads(priority, snapshot);
+        }
+    }
+
+    /**
+     * Leaves a write of a claimed row to be refused by its commit, and answers this: for a micro-commit, whose sender
+     * may be sending again one that was decided already, and is owed that outcome.
+     */
+    Transaction refusedAtCommit() {
+        refusedAtCommit = true;
+        return this;
+    }
+
+    // ---- changes: each write call's, all or none, and a priority transaction's claims (slice 6 plan §6.2) ----
+
+    /**
+     * Makes one write call's changes. If it throws, the transaction is as it was before the call. Once the changes are
+     * made, a priority transaction claims what they need; any other is refused here if someone has claimed a row.
+     */
+    private <R> R changing(java.util.function.Supplier<R> change) {
+        long before = bytes;
+        Timestamp first = firstWrite;
+        try {
+            R result = change.get();
+            settle();
+            return result;
+        } catch (RuntimeException | Error e) {
+            for (int i = undo.size() - 1; i >= 0; i--) {
+                undo.get(i).run();
+            }
+            bytes = before;
+            firstWrite = first;
+            throw e;
+        } finally {
+            undo.clear();
+            staged.clear();
+            holds.clear();
+        }
+    }
+
+    private void changing(Runnable change) {
+        changing(() -> {
+            change.run();
+            return null;
+        });
+    }
+
+    private <K, V> V set(Map<K, V> map, K key, V value) {
+        boolean had = map.containsKey(key);
+        V old = map.put(key, value);
+        undo.add(() -> {
+            if (had) {
+                map.put(key, old);
+            } else {
+                map.remove(key);
+            }
+        });
+        return old;
+    }
+
+    /** A bound on what a write adds to its commit's log record: its key and value, and how each is framed. */
+    private static long size(CommitRecord.Write w) {
+        return 16L + w.keyLength() + w.valueLength();
+    }
+
+    /** What a commit's record holds beside its writes and its idempotency key, at most. */
+    private static final int RECORD_OVERHEAD = 256;
+
+    private void settle() {
+        long most = shard.settings.store().log().maxRecordBytes() - RECORD_OVERHEAD;
+        if (bytes > most) {
+            String why = "it writes more than a commit holds, " + most + " bytes";
+            if (priority != null) {
+                shard.priorities.end(priority, why);
+                throw new EngineException("the priority transaction has ended: " + why);
+            }
+            throw new EngineException("the transaction would write more than a commit holds, " + most + " bytes");
+        }
+        if (priority == null) {
+            Outcome.Claimed claimed = refusedAtCommit ? null : shard.sequencer.claimed(0, staged);
+            if (claimed != null) {
+                throw new WriteRefused(claimed);
+            }
+            return;
+        }
+        List<ClaimRequest.Want> wants = new ArrayList<>(holds);
+        for (CommitRecord.Write w : staged) {
+            wants.add(new ClaimRequest.Want(new CommitRequest.KeyRead(w.objectId(), w.key()), ClaimRequest.Kind.WRITE));
+        }
+        List<ClaimRequest.Want> more = shard.sequencer.uncovered(priority.id, wants);
+        if (!more.isEmpty()) {
+            Map<Integer, Catalog.Table> tables = schema(statement).byId();
+            long claiming = more.stream().filter(w -> w.kind() == ClaimRequest.Kind.WRITE
+                            && w.item() instanceof CommitRequest.KeyRead k && tables.containsKey(k.objectId()))
+                    .map(w -> (CommitRequest.KeyRead) w.item())
+                    .map(k -> new CommitRequest.ObjectKey(k.objectId(), k.key())).distinct().count();
+            shard.priorities.budget(priority, claiming);
+            if (shard.priorities.claim(priority, begun, more) instanceof ClaimRequest.Grant.Refused(Outcome why)) {
+                throw new WriteRefused(why);
+            }
+            priority.rows += claiming;
+        }
+        priority.bytes = bytes;
+    }
+
+    private void hold(CommitRequest.ReadItem item) {
+        holds.add(new ClaimRequest.Want(item, ClaimRequest.Kind.HOLD));
+    }
+
+    /**
+     * What a priority transaction holds for a row it writes, so that no other commit can make its own fail (P-3): the
+     * table's definition, the rows it references or extends, the values it has in unique indexes, and for a row it
+     * deletes the references to it. The same that {@link #constraints} guards at commit. A held value cannot be taken
+     * by another transaction, and was not since the snapshot; whether it is free is then what this transaction sees.
+     */
+    private void holds(Catalog.Table t, Id id, Row after, Timestamp at) {
+        hold(new CommitRequest.KeyRead(SystemObjects.TABLE, t.catalogKey()));
+        if (after == null) {
+            for (Map.Entry<Catalog.Table, RefDef> e : schema(at).referencesTo(t.def().name())) {
+                SecondaryIndex idx = reverseIndex(e.getKey(), e.getValue());
+                SecondaryIndex.Bounds b = idx.bounds(KeyRange.equal(id));
+                hold(new CommitRequest.RangeRead(idx.objectId(), b.from(), b.to()));
+            }
+            return;
+        }
+        for (RefDef r : t.def().references()) {
+            if (after.get(t.def().columnIndex(r.column())) instanceof Id v) {
+                holdRow(table(r.target(), at), v, at);
+            }
+        }
+        if (t.def().extensionOf() != null) {
+            holdRow(table(t.def().extensionOf(), at), id, at);
+        }
+        for (SecondaryIndex index : shard.indexes(t)) {
+            index.uniqueCheck(id, after).ifPresent(u -> hold(
+                    new CommitRequest.RangeRead(u.objectId(), u.prefix(), Keys.prefixEnd(u.prefix()))));
+        }
+    }
+
+    private void holdRow(Catalog.Table t, Id id, Timestamp at) {
+        byte[] key = rowKey(t, id, at);
+        if (key != null) {
+            hold(new CommitRequest.KeyRead(t.id(), key));
+        }
+    }
+
+    /** After reading: a priority transaction ended meanwhile no longer keeps the versions it read from. */
+    private void alive() {
+        if (priority != null) {
+            shard.priorities.alive(priority);
+        }
     }
 
     /** What its role may do at {@code at}; {@code null} for {@code $owner}, which may do everything (A-12). */
@@ -383,7 +545,9 @@ final class Transaction implements Txn {
         shard.serve(read, at);
         reads.add(read);
         try {
-            return shard.store.get(objectId, key, at);
+            byte[] value = shard.store.get(objectId, key, at);
+            alive();
+            return value;
         } catch (IOException e) {
             throw new EngineException("reading " + what, e);
         }
@@ -399,6 +563,10 @@ final class Transaction implements Txn {
 
     @Override
     public Id insert(String table, Row row) {
+        return changing(() -> inserting(table, row));
+    }
+
+    private Id inserting(String table, Row row) {
         Timestamp at = statement();
         Catalog.Table t = writable(table, at);
         requires(Action.INSERT, t, at);
@@ -416,6 +584,10 @@ final class Transaction implements Txn {
 
     @Override
     public void update(String table, Id id, Row row) {
+        changing(() -> updating(table, id, row));
+    }
+
+    private void updating(String table, Id id, Row row) {
         Timestamp at = statement();
         Catalog.Table t = writable(table, at);
         check(t, row, at);
@@ -442,6 +614,10 @@ final class Transaction implements Txn {
 
     @Override
     public void delete(String table, Id id) {
+        changing(() -> deleting(table, id));
+    }
+
+    private void deleting(String table, Id id) {
         Timestamp at = statement();
         Catalog.Table t = writable(table, at);
         requires(Action.DELETE, t, at);
@@ -495,10 +671,15 @@ final class Transaction implements Txn {
         }
         CommitRequest.ObjectKey written = new CommitRequest.ObjectKey(t.id(), idKey(id));
         if (!origins.containsKey(written)) {
-            origins.put(written, before);
+            set(origins, written, before);
         }
-        rows.put(written, new Written(t, id, after));
-        guards.putIfAbsent(t.id(), t.catalogKey());
+        set(rows, written, new Written(t, id, after));
+        if (!guards.containsKey(t.id())) {
+            set(guards, t.id(), t.catalogKey());
+        }
+        if (priority != null) {
+            holds(t, id, after, at);
+        }
         if (firstWrite == null) {
             firstWrite = at;
         }
@@ -573,13 +754,19 @@ final class Transaction implements Txn {
     }
 
     private void buffer(CommitRecord.Write w) {
-        writes.put(new CommitRequest.ObjectKey(w.objectId(), w.key()), w);
+        CommitRecord.Write old = set(writes, new CommitRequest.ObjectKey(w.objectId(), w.key()), w);
+        bytes += size(w) - (old == null ? 0 : size(old));
+        staged.add(w);
     }
 
     // ---- hierarchies ----
 
     @Override
     public void reparent(Ref<?> ref, Ref<?> newParent) {
+        changing(() -> reparenting(ref, newParent));
+    }
+
+    private void reparenting(Ref<?> ref, Ref<?> newParent) {
         Timestamp at = statement();
         Catalog.Table t = seenOf(ref.id(), at);
         if (!t.def().hierarchical()) {
@@ -682,6 +869,10 @@ final class Transaction implements Txn {
 
     @Override
     public <B, X extends Extension<B>> void promote(Ref<B> base, X extension) {
+        changing(() -> promoting(base, extension));
+    }
+
+    private <B, X extends Extension<B>> void promoting(Ref<B> base, X extension) {
         if (extension == null) {
             throw new EngineException("promote to null");
         }
@@ -724,6 +915,10 @@ final class Transaction implements Txn {
 
     @Override
     public <B, X extends Extension<B>> void demote(Ref<B> base, ExtensionType<X, B> type) {
+        changing(() -> demoting(base, type));
+    }
+
+    private <B, X extends Extension<B>> void demoting(Ref<B> base, ExtensionType<X, B> type) {
         Timestamp at = statement();
         shard.registry.require(type.javaType(), type);
         Catalog.Table x = seen(type.table().name(), at);
@@ -752,6 +947,10 @@ final class Transaction implements Txn {
 
     @Override
     public void embed(String table, Id id, String key, Vec vec, String instruction) {
+        changing(() -> embedding(table, id, key, vec, instruction));
+    }
+
+    private void embedding(String table, Id id, String key, Vec vec, String instruction) {
         Timestamp at = statement();
         SpaceOn on = spaceOn(table, key, at);
         EmbeddingDef space = on.space();
@@ -777,6 +976,10 @@ final class Transaction implements Txn {
 
     @Override
     public void unembed(String table, Id id, String key) {
+        changing(() -> unembedding(table, id, key));
+    }
+
+    private void unembedding(String table, Id id, String key) {
         Timestamp at = statement();
         SpaceOn on = spaceOn(table, key, at);
         requires(Action.UPDATE, on.entity(), at);
@@ -820,6 +1023,10 @@ final class Transaction implements Txn {
 
     @Override
     public <T> void put(T entity) {
+        changing(() -> putting(entity));
+    }
+
+    private <T> void putting(T entity) {
         if (entity == null) {
             throw new EngineException("put(null)");
         }
@@ -859,6 +1066,10 @@ final class Transaction implements Txn {
 
     @Override
     public void delete(Ref<?> ref) {
+        changing(() -> deleting(ref));
+    }
+
+    private void deleting(Ref<?> ref) {
         Timestamp at = statement();
         Catalog.Table t = seenOf(ref.id(), at);
         requires(Action.DELETE, t, at);
@@ -1000,7 +1211,9 @@ final class Transaction implements Txn {
                         return of != null && passes(entity, id, of, Action.SELECT, at);
                     });
                 }
-                return shard.vectors.search(vectors, metric, query, beam, at, seen, own);
+                VectorIndexes.Hits hits = shard.vectors.search(vectors, metric, query, beam, at, seen, own);
+                alive();
+                return hits;
             }
 
             @Override
@@ -1028,6 +1241,7 @@ final class Transaction implements Txn {
         } catch (IOException e) {
             throw new EngineException("scanning object " + objectId, e);
         }
+        alive();
         for (CommitRecord.Write w : writes.values()) {
             if (read.covers(w.objectId(), w.key())) {
                 if (w.isTombstone()) {
@@ -1083,19 +1297,27 @@ final class Transaction implements Txn {
     @Override
     public CompletableFuture<Outcome> commitAsync(CommitOptions commit) {
         open();
+        byte[] idempotencyKey = Shard.widen(role, commit.idempotencyKey());
+        if (idempotencyKey != null && !writes.isEmpty() && bytes + 2L * idempotencyKey.length
+                > shard.settings.store().log().maxRecordBytes() - RECORD_OVERHEAD) {
+            throw new EngineException("the transaction, with its idempotency key, is more than a commit holds");
+        }
+        if (priority != null) {
+            shard.priorities.committing(priority);
+        }
         finished = true;
         if (writes.isEmpty()) {
-            shard.closed(begun);
+            done("committed nothing", false);
             return CompletableFuture.completedFuture(new Outcome.Committed(statement));
         }
         Timestamp stamp = shard.hlc.current();
         if (commit.stamp() != null) {
             if (!options.trusted()) {
-                shard.closed(begun);
+                done("its commit was refused", false);
                 throw new EngineException("only a trusted client proposes a commit timestamp");
             }
             if (!shard.hlc.withinOffset(commit.stamp())) {
-                shard.closed(begun);
+                done("its commit was refused", false);
                 throw new EngineException("a commit stamp of " + commit.stamp() + " is more than max_offset ahead");
             }
             stamp = commit.stamp();
@@ -1109,11 +1331,11 @@ final class Transaction implements Txn {
         try {
             violated = constraints(guardItems);
         } catch (RuntimeException e) {
-            shard.closed(begun);
+            done("its commit failed: " + e.getMessage(), false);
             throw e;
         }
         if (violated != null) {
-            shard.closed(begun);
+            done("constraint violated: " + violated, false);
             return CompletableFuture.completedFuture(new Outcome.ConstraintViolated(violated));
         }
         Timestamp snapshot = options.isolation() == Isolation.READ_COMMITTED ? firstWrite : begun;
@@ -1125,11 +1347,33 @@ final class Transaction implements Txn {
                 }
             }
         }
-        CommitRequest request = new CommitRequest(shard.nextTxnId(), Shard.widen(role, commit.idempotencyKey()),
+        CommitRequest request = new CommitRequest(shard.nextTxnId(), idempotencyKey,
                 snapshot, stamp,
                 options.trusted(), options.priority(), List.copyOf(writes.values()), List.copyOf(guardItems.values()),
-                reads, unique);
-        return shard.sequencer.submit(request).whenComplete((o, e) -> shard.closed(begun));
+                reads, unique, priority == null ? 0 : priority.id);
+        return shard.sequencer.submit(request).whenComplete((o, e) -> done(o == null ? "its commit failed: " + e
+                : ended(o), o instanceof Outcome.Committed));
+    }
+
+    /** How a commit ended, for the audit: no rows or values. */
+    private static String ended(Outcome o) {
+        return switch (o) {
+            case Outcome.Committed(Timestamp at) -> "committed at " + at;
+            case Outcome.Conflict c -> "its commit conflicted";
+            case Outcome.Claimed c -> "its commit met a claim";
+            case Outcome.DeadlineExceeded d -> "its commit was past its deadline";
+            case Outcome.ConstraintViolated v -> "its commit violated a constraint";
+            case Outcome.Duplicate(Outcome first) -> "a duplicate: " + ended(first);
+        };
+    }
+
+    /** It reads no more: its snapshot holds back nothing, and a priority transaction's claims go. */
+    private void done(String how, boolean committed) {
+        if (priority == null) {
+            shard.closed(begun);
+        } else {
+            shard.priorities.finished(priority, how, committed);
+        }
     }
 
     /**
@@ -1254,7 +1498,7 @@ final class Transaction implements Txn {
     public void close() {
         if (!finished) {
             finished = true;
-            shard.closed(begun);
+            done("abandoned", false);
         }
     }
 
@@ -1262,9 +1506,10 @@ final class Transaction implements Txn {
         if (finished) {
             throw new EngineException("the transaction has committed or closed");
         }
+        alive();
     }
 
-    private static byte[] idKey(Id id) {
+    static byte[] idKey(Id id) {
         try {
             return Keys.encode(ID, List.of(id));
         } catch (IllegalArgumentException e) {

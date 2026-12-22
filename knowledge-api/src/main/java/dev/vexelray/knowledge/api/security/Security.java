@@ -79,4 +79,21 @@ public interface Security {
      * @throws AccessDenied if the role holds no {@link Privilege#AUDIT_READ}
      */
     List<SecurityEvent> audit(dev.vexelray.knowledge.api.Timestamp from, dev.vexelray.knowledge.api.Timestamp to);
+
+    /**
+     * The open priority transactions, the first to begin first (architecture.md §7.3): who holds claims, since when, and
+     * the snapshot old versions are kept from.
+     *
+     * @throws AccessDenied if the role holds no {@link Privilege#ADMIN}
+     */
+    List<PriorityInfo> priorities();
+
+    /**
+     * Ends the open priority transaction {@code id}: its claims are released, nothing it wrote is kept, and its next
+     * call throws.
+     *
+     * @return whether this ended it; not if there is none, or it is already committing
+     * @throws AccessDenied if the role holds no {@link Privilege#ADMIN}
+     */
+    boolean endPriority(long id);
 }

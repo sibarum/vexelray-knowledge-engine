@@ -86,7 +86,7 @@ final class PrivilegeTest {
     }
 
     @Test
-    void aTrustedTransactionNeedsTrustedClockAndPriorityIsNotBuilt() {
+    void aTrustedTransactionNeedsTrustedClockAndAPriorityOneCommitPriority() {
         Engine plain = as("plain");
         Engine clock = as("clock", Privilege.TRUSTED_CLOCK);
         Engine prior = as("prior", Privilege.COMMIT_PRIORITY);
@@ -98,8 +98,14 @@ final class PrivilegeTest {
         }
         TxnOptions priority = new TxnOptions(TxnOptions.snapshot().isolation(), null, false, true);
         for (Engine e : new Engine[]{plain, clock, prior}) {
+            if (e == prior && e instanceof ShardEngine) {
+                e.begin(priority).close();
+                continue;
+            }
+            // Over a link, not built until slice 6's W3.
             EngineException x = assertThrows(EngineException.class, () -> e.begin(priority).close());
-            assertTrue(x.getMessage().contains("not built"), x.getMessage());
+            assertTrue(x.getMessage().contains(e instanceof ShardEngine ? "COMMIT_PRIORITY" : "not built"),
+                    x.getMessage());
         }
     }
 

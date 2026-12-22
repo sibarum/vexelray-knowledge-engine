@@ -159,7 +159,7 @@ public final class ShardEngine implements Engine {
         }
     }
 
-    /** A transaction at {@code snapshot}, which the shard has applied, as this engine's role: a micro-commit's. */
+    /** A transaction at {@code snapshot}, which the shard has applied, or now if {@code null}, as this engine's role: a micro-commit's. */
     Txn beginApplied(dev.vexelray.knowledge.api.Timestamp snapshot) {
         return shard.beginApplied(snapshot, role);
     }

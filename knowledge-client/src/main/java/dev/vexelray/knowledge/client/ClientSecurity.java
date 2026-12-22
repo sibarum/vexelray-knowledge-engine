@@ -125,4 +125,18 @@ final class ClientSecurity implements Security {
                         dev.vexelray.knowledge.wire.Specs.stamp(to)));
         return a.events().stream().map(SecuritySpecs::event).toList();
     }
+
+    @Override
+    public List<dev.vexelray.knowledge.api.security.PriorityInfo> priorities() {
+        throw notBuilt();
+    }
+
+    @Override
+    public boolean endPriority(long id) {
+        throw notBuilt();
+    }
+
+    private static EngineException notBuilt() {
+        return new EngineException("priority transactions are not built over a link (slice 6, W3)");
+    }
 }

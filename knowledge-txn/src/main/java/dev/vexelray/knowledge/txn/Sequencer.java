@@ -261,6 +261,12 @@ public final class Sequencer {
     private final Map<String, Seen> seen = new HashMap<>();
     private final List<InFlight> inFlight = new ArrayList<>();
     private final Claims claims = new Claims();
+    /** Whether anyone holds claims: set under the lock, read without it, so that writes cost nothing while nobody does. */
+    private volatile boolean claiming;
+    /** Owners whose release is queued: their claims refuse nothing more before a commit is judged. */
+    private final java.util.Set<Long> ending = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Whether claims were released since the last publish; the step's own. */
+    private boolean freed;
     private final Map<CommitRequest.ObjectKey, Timestamp> inFlightKeys = new HashMap<>();
     private final List<CommitRecord.Write> unsavedSeen = new ArrayList<>();
     private final List<Timestamp> unsavedSeenAt = new ArrayList<>();
@@ -323,9 +329,52 @@ public final class Sequencer {
      * transaction queued before this is decided first.
      */
     public CompletableFuture<Void> release(long owner) {
+        ending.add(owner);
         SubmittedRelease s = new SubmittedRelease(new Release(owner), new CompletableFuture<>());
         enqueue(s);
         return s.answer;
+    }
+
+    /**
+     * What an open transaction's writes would meet now: the claims of other owners than {@code owner} on their keys, or
+     * {@code null} for none. Only a warning, so that a write fails early; a commit is judged again.
+     */
+    Outcome.Claimed claimed(long owner, List<CommitRecord.Write> writes) {
+        if (!claiming) {
+            return null;
+        }
+        List<String> rows = new ArrayList<>();
+        Timestamp since = null;
+        lock.lock();
+        try {
+            for (CommitRecord.Write w : writes) {
+                Claims.InTheWay c = claims.inTheWay(owner, new ClaimRequest.Want(
+                        new CommitRequest.KeyRead(w.objectId(), w.key()), ClaimRequest.Kind.WRITE), ending);
+                if (c != null) {
+                    rows.add(describer.describe(w.objectId(), w.key()));
+                    since = earliest(since, c.since());
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+        return rows.isEmpty() ? null : new Outcome.Claimed(rows, since);
+    }
+
+    /** Those of {@code wants} that {@code owner}'s claims do not cover yet. */
+    List<ClaimRequest.Want> uncovered(long owner, java.util.Collection<ClaimRequest.Want> wants) {
+        lock.lock();
+        try {
+            return wants.stream().filter(w -> !claims.covers(owner, w)).toList();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void release0(long owner) {
+        freed |= claims.holding(owner);
+        claims.release(owner);
+        ending.remove(owner);
     }
 
     private void enqueue(Submitted s) {
@@ -413,14 +462,14 @@ public final class Sequencer {
         try {
             Timestamp now = clock.now();
             List<Work> ranked = new ArrayList<>(batch.size());
-            List<Long> ending = new ArrayList<>();
+            List<Long> last = new ArrayList<>();
             for (Work w : batch) {
                 if (!(w instanceof Release(long owner))) {
                     ranked.add(w);
                 } else if (ranked.stream().anyMatch(e -> owner(e) == owner)) {
-                    ending.add(owner);
+                    last.add(owner);
                 } else {
-                    claims.release(owner);
+                    release0(owner);
                 }
             }
             ranked.sort(rank(now));
@@ -455,7 +504,8 @@ public final class Sequencer {
                 }
                 decided.add(new Decided(c, o));
             }
-            ending.forEach(claims::release);
+            last.forEach(this::release0);
+            claiming = !claims.isEmpty();
             return new Batch(decided, grants);
         } finally {
             lock.unlock();
@@ -603,7 +653,7 @@ public final class Sequencer {
             inFlightKeys.put(k, latest(inFlightKeys.get(k), ts));
         }
         if (c.owner() != 0) {
-            claims.release(c.owner());
+            release0(c.owner());
         }
         return new Outcome.Committed(ts);
     }
@@ -759,7 +809,8 @@ public final class Sequencer {
         } finally {
             lock.unlock();
         }
-        if (!records.isEmpty()) {
+        if (!records.isEmpty() || freed) {
+            freed = false;              // an index build may wait for claims to go, as others wait for the watermark
             publishedWake.run();
         }
     }

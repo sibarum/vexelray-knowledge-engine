@@ -11,6 +11,7 @@ import dev.vexelray.knowledge.storage.store.StoreConfig;
 import dev.vexelray.knowledge.txn.SequencerConfig;
 import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.txn.FeedSettings;
+import dev.vexelray.knowledge.txn.PrioritySettings;
 import dev.vexelray.knowledge.txn.SecurityAuditSettings;
 import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.knowledge.txn.Wakeup;
@@ -78,6 +79,9 @@ public final class ShardStarter {
                                   @Setting(value = "knowledge.feed.buffer", def = "10000") int feedBuffer,
                                   @Setting(value = "knowledge.audit.retention", def = "30d") String auditRetention,
                                   @Setting(value = "knowledge.audit.privileges", def = "first") String auditPrivileges,
+                                  @Setting(value = "knowledge.priority.rows", def = "100000") long priorityRows,
+                                  @Setting(value = "knowledge.priority.max", def = "4") int priorityMax,
+                                  @Setting(value = "knowledge.priority.age", def = "1h") String priorityAge,
                                   All<IndexPlugin> indexes) {
         ShardSettings d = ShardSettings.defaults();
         LogConfig log = new LogConfig(logBytes, StoreConfig.DEFAULT.log().maxRecordBytes());
@@ -87,7 +91,8 @@ public final class ShardStarter {
                 s.rankClampMicros(), maxBatch, s.cacheCapacity());
         return new ShardSettings(d.clock(), store, sequencer, Durations.micros(maxOffset), Durations.micros(retention),
                 generator, d.waitMillis(), d.audit(), d.maxRows(), d.indexes(), d.vectorIndexes(), d.checkpoints(),
-                new FeedSettings(Durations.micros(feedWindow), feedBuffer), auditSettings(auditRetention, auditPrivileges))
+                new FeedSettings(Durations.micros(feedWindow), feedBuffer), auditSettings(auditRetention, auditPrivileges),
+                new PrioritySettings(priorityRows, priorityMax, Durations.micros(priorityAge)))
                 .withIndexes(indexes.list());
     }
 

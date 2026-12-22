@@ -81,6 +81,8 @@ public final class Shard implements AutoCloseable {
     final Wakeup wakeup;
     /** The security audit (M6 plan A-14). */
     final SecurityAudit audit;
+    /** The open priority transactions (slice 6 plan §6.2). */
+    final Priorities priorities;
     private final Map<TableDef, List<NamedCheck>> compiledChecks = new ConcurrentHashMap<>();
     private final AtomicLong txnIds;
     /** The applied watermark as the shard opened: what its recovery reached. */
@@ -109,6 +111,7 @@ public final class Shard implements AutoCloseable {
         this.audit = new SecurityAudit(store, hlc, settings.securityAudit());
         audit.wake(() -> wakeup.wake(Step.SEQUENCER));
         sequencer.systemWriter(Sequencer.both(generator, audit));
+        this.priorities = new Priorities(this, settings.priority());
     }
 
     /**
@@ -170,7 +173,7 @@ public final class Shard implements AutoCloseable {
         return List.of(
                 new Step(Step.SEQUENCER, sequencer::step),
                 new Step(Step.FLUSHER, store::flushStep),
-                new Step(Step.COMPACTOR, () -> store.compactStep(horizon()) | audit.prune()),
+                new Step(Step.COMPACTOR, () -> priorities.step() | store.compactStep(horizon()) | audit.prune()),
                 new Step(Step.BUILDER, builder::step),
                 new Step(Step.VECTORS, vectors::step));
     }
@@ -192,7 +195,7 @@ public final class Shard implements AutoCloseable {
     /** After a publish, once reads at it are let through: wakes the steps that wait for that. */
     private void published() {
         feeds.published();
-        if (builder.awaitingRead) {
+        if (builder.awaitingRead || builder.awaitingClaims) {
             wakeup.wake(Step.BUILDER);
         }
         if (vectors.published()) {
@@ -285,8 +288,7 @@ public final class Shard implements AutoCloseable {
 
     /**
      * Refuses what {@code options} claims that the role does not hold (A-13): a trusted transaction or its own snapshot
-     * needs {@code TRUSTED_CLOCK}. Priority is refused to every role whatever it holds, since the protocol change it
-     * needs is slice 6's: {@code COMMIT_PRIORITY} may be granted now, and is honoured then.
+     * needs {@code TRUSTED_CLOCK}, and a priority transaction {@code COMMIT_PRIORITY}.
      */
     static void privileged(TxnOptions options, Access access) {
         if ((options.trusted() || options.trustedSnapshot() != null)
@@ -294,9 +296,9 @@ public final class Shard implements AutoCloseable {
             throw access.denied("begin a trusted transaction: it needs TRUSTED_CLOCK, without which it reads and"
                     + " commits at the engine's timestamps");
         }
-        if (options.priority()) {
-            throw new EngineException("priority transactions are not built (slice 6): COMMIT_PRIORITY may be"
-                    + " granted, and is honoured once they are");
+        if (options.priority() && !access.holds(dev.vexelray.knowledge.api.security.Privilege.COMMIT_PRIORITY)) {
+            throw access.denied("begin a priority transaction: it needs COMMIT_PRIORITY, since its claims stop every"
+                    + " other write to what they cover");
         }
     }
 
@@ -309,6 +311,9 @@ public final class Shard implements AutoCloseable {
     public Txn begin(TxnOptions options, String role) {
         if (!role.equals(Role.OWNER)) {
             privileged(options, access(role));
+        }
+        if (options.priority()) {
+            return priorities.begin(options, role);
         }
         Timestamp snapshot;
         if (options.trustedSnapshot() != null) {
@@ -323,13 +328,14 @@ public final class Shard implements AutoCloseable {
         } else {
             snapshot = hlc.now();
         }
-        return new Transaction(this, options, snapshot, role);
+        return new Transaction(this, options, snapshot, role, null);
     }
 
     /**
      * Begins a transaction at {@code snapshot}, a timestamp this shard has applied, such as a changefeed's watermark:
      * what a micro-commit validated at its sender's view is (slice 5 plan C-10). Unlike a trusted snapshot it needs no
-     * trust, since it reads nothing not yet applied, and so moves no clock.
+     * trust, since it reads nothing not yet applied, and so moves no clock. A write of a claimed row is refused by its
+     * commit, not by the call, so that one resent under a key already decided is answered as it was.
      *
      * @throws EngineException if {@code snapshot} is above the applied watermark, or further back than the deadline X
      */
@@ -337,8 +343,11 @@ public final class Shard implements AutoCloseable {
         return beginApplied(snapshot, Role.OWNER);
     }
 
-    /** {@link #beginApplied(Timestamp)}, acting as {@code role}, as a micro-commit of a role's stream is. */
+    /** {@link #beginApplied(Timestamp)}, acting as {@code role}, as a micro-commit of a role's stream is; {@code null} for now. */
     public Txn beginApplied(Timestamp snapshot, String role) {
+        if (snapshot == null) {
+            return new Transaction(this, TxnOptions.snapshot(), hlc.now(), role, null).refusedAtCommit();
+        }
         Timestamp applied = sequencer.appliedWatermark();
         if (snapshot.isAfter(applied)) {
             throw new EngineException("a snapshot of " + snapshot + " is above what the shard has applied, " + applied);
@@ -348,7 +357,21 @@ public final class Shard implements AutoCloseable {
             throw new EngineException("a snapshot of " + snapshot + " is further back than the deadline allows, "
                     + earliest);
         }
-        return new Transaction(this, TxnOptions.snapshot(), snapshot, role);
+        return new Transaction(this, TxnOptions.snapshot(), snapshot, role, null).refusedAtCommit();
+    }
+
+    /** The open priority transactions, the first to begin first. */
+    public List<dev.vexelray.knowledge.api.security.PriorityInfo> priorities() {
+        return priorities.list();
+    }
+
+    /**
+     * Ends the priority transaction {@code id}, as {@code by} asked: its claims go, and its next call throws.
+     *
+     * @return whether this ended it; not if there is none, or it is committing
+     */
+    public boolean endPriority(long id, String by) {
+        return priorities.end(id, by);
     }
 
     /**

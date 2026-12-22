@@ -59,9 +59,14 @@ final class Claims {
      * to write clashes with any, a hold only with one to write.
      */
     InTheWay inTheWay(long owner, ClaimRequest.Want want) {
+        return inTheWay(owner, want, java.util.Set.of());
+    }
+
+    /** The same, passing over the claims of {@code ending}. */
+    InTheWay inTheWay(long owner, ClaimRequest.Want want, java.util.Set<Long> ending) {
         Span s = span(want.item());
         for (Map.Entry<Long, Map<Place, TreeMap<byte[], End>>> o : owners.entrySet()) {
-            if (o.getKey() == owner) {
+            if (o.getKey() == owner || ending.contains(o.getKey())) {
                 continue;
             }
             for (ClaimRequest.Kind kind : ClaimRequest.Kind.values()) {
@@ -76,6 +81,15 @@ final class Claims {
             }
         }
         return null;
+    }
+
+    /** Whether {@code owner}'s claims to write cover {@code want}, or its holds do and it is only a hold. */
+    boolean covers(long owner, ClaimRequest.Want want) {
+        Map<Place, TreeMap<byte[], End>> mine = owners.getOrDefault(owner, Map.of());
+        Span s = span(want.item());
+        return covered(mine.get(new Place(s.objectId, ClaimRequest.Kind.WRITE)), s)
+                || want.kind() == ClaimRequest.Kind.HOLD
+                && covered(mine.get(new Place(s.objectId, ClaimRequest.Kind.HOLD)), s);
     }
 
     /** Adds {@code owner}'s claims, which {@link #inTheWay} found nothing against. */
@@ -114,6 +128,24 @@ final class Claims {
     /** Whether a span ending at {@code to} ends after {@code key}. */
     private static boolean endsAfter(byte[] to, byte[] key) {
         return to == null || Arrays.compareUnsigned(to, key) > 0;
+    }
+
+    /** Whether every key of {@code s} is in one of {@code spans}. */
+    private static boolean covered(TreeMap<byte[], End> spans, Span s) {
+        if (s.isEmpty()) {
+            return true;
+        }
+        if (spans == null) {
+            return false;
+        }
+        for (byte[] at = s.from; at != null && endsAfter(s.to, at); ) {
+            Map.Entry<byte[], End> e = spans.floorEntry(at);
+            if (e == null || !endsAfter(e.getValue().to, at)) {
+                return false;
+            }
+            at = e.getValue().to;
+        }
+        return true;
     }
 
     /** The first of {@code spans} that shares a key with {@code s}. */

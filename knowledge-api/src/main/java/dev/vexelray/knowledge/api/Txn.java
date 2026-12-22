@@ -21,6 +21,10 @@ import java.util.concurrent.CompletableFuture;
  * statement ({@link Isolation#READ_COMMITTED}), plus the transaction's own writes. Writes are buffered and sent at
  * commit; a write-write conflict with a commit after the snapshot refuses the whole transaction. Not thread-safe.
  *
+ * <p>A write call that throws leaves the transaction as it was before the call. One to a row that a priority
+ * transaction has claimed (architecture.md §7.3) throws {@link WriteRefused}: retrying helps only once that one has
+ * ended.
+ *
  * <p>Closing a transaction that has not committed abandons it: nothing it wrote is kept.
  */
 public interface Txn extends AutoCloseable {

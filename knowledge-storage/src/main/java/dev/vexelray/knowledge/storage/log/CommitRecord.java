@@ -62,6 +62,16 @@ public record CommitRecord(long txnId, Timestamp commitTs, byte[] idempotencyKey
             return key.clone();
         }
 
+        /** The key's length, without copying it. */
+        public int keyLength() {
+            return key.length;
+        }
+
+        /** The value's length, without copying it; 0 for a tombstone. */
+        public int valueLength() {
+            return value == null ? 0 : value.length;
+        }
+
         @Override
         public byte[] value() {
             return value == null ? null : value.clone();

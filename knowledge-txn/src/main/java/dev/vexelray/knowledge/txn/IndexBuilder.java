@@ -134,9 +134,11 @@ final class IndexBuilder {
     /**
      * Whether this step waits for the applied watermark: it was refused a read, or a commit wrote the catalog, so a
      * build may have been registered there that it can see only once the commit is readable. The shard wakes it
-     * after each publish while this holds.
-     */
+     * after each publish while this holds.     */
     volatile boolean awaitingRead;
+
+    /** Whether every build waits for a priority transaction to end; the shard wakes this step after each publish. */
+    volatile boolean awaitingClaims;
 
     /** {@code pending}, which this step waits for, waking it once complete. */
     private <T> CompletableFuture<T> woken(CompletableFuture<T> pending) {
@@ -175,8 +177,11 @@ final class IndexBuilder {
         for (Catalog.Table t : s.byId().values()) {
             for (String name : t.building()) {
                 if (!builds.containsKey(id(t.id(), name))) {
-                    builds.put(id(t.id(), name), new Build(t.id(), name, now, null));
-                    shard.opened(now);
+                    Timestamp at = start(t, now);
+                    if (at != null) {
+                        builds.put(id(t.id(), name), new Build(t.id(), name, at, null));
+                        shard.opened(at);
+                    }
                 }
             }
         }
@@ -190,9 +195,49 @@ final class IndexBuilder {
             }
         }
         if (builds.isEmpty()) {
-            return false;
+            return false;               // none, or one that waits to start
         }
-        return advance(builds.values().iterator().next(), s, now);
+        awaitingClaims = true;          // before the check, as above: a release after it wakes this step
+        for (Build b : builds.values()) {
+            if (!blocked(b, s)) {
+                awaitingClaims = false;
+                return advance(b, s, now);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The snapshot B of a new build on {@code t}: when the table's definition last changed. The entries are stamped B,
+     * and a later B could be above the snapshot of a priority transaction that began after the change: its commit
+     * would then conflict with an entry of a row it had claimed. One that began before the change cannot write the
+     * table, since it can no longer hold its definition.
+     *
+     * <p>Versions as old as that may be gone if the build starts long after, as it can after a crash. Then B is now,
+     * once no priority transaction is open.
+     *
+     * @return B, or {@code null} to look again when one has ended
+     */
+    private Timestamp start(Catalog.Table t, Timestamp now) throws IOException {
+        Timestamp changed = shard.store.newestTimestamp(SystemObjects.TABLE, t.catalogKey());
+        if (changed != null && changed.isAfter(now.plusMicros(-shard.settings.retentionMicros() / 2))) {
+            return Timestamp.min(changed, now);
+        }
+        awaitingClaims = true;
+        if (!shard.priorities.list().isEmpty()) {
+            return null;
+        }
+        awaitingClaims = false;
+        return now;
+    }
+
+    /**
+     * Whether {@code b} has only its publication left, and a priority transaction holds its table's definition (slice 6
+     * plan §6.2): the commit would be refused until that ends, so the build waits, and others go on.
+     */
+    private boolean blocked(Build b, Catalog.Schema s) {
+        return b.phase == Phase.FINISH && shard.sequencer.claimed(0, List.of(
+                CommitRecord.Write.delete(SystemObjects.TABLE, s.byId().get(b.table).catalogKey()))) != null;
     }
 
     private boolean advance(Build b, Catalog.Schema s, Timestamp now) throws IOException {

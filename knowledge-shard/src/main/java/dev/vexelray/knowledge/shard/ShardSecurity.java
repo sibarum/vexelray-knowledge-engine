@@ -142,4 +142,22 @@ final class ShardSecurity implements Security {
         uses.accept(dev.vexelray.knowledge.api.security.Privilege.AUDIT_READ);
         return shard.audit().read(from, to);
     }
+
+    @Override
+    public List<dev.vexelray.knowledge.api.security.PriorityInfo> priorities() {
+        admin("list priority transactions");
+        return shard.priorities();
+    }
+
+    @Override
+    public boolean endPriority(long id) {
+        admin("end a priority transaction");
+        return shard.endPriority(id, role);
+    }
+
+    private void admin(String what) {
+        if (!role.equals(Role.OWNER) && !shard.access(role).admin()) {
+            throw shard.access(role).denied(what + ": it needs ADMIN");
+        }
+    }
 }

@@ -7,7 +7,6 @@ import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
-import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.Write;
 
 import java.util.List;
@@ -77,7 +76,7 @@ final class ShardCommitStream implements CommitStream {
         CompletableFuture<Outcome> out;
         Txn t = null;
         try {
-            t = snapshot == null ? engine.begin(TxnOptions.snapshot()) : engine.beginApplied(snapshot);
+            t = engine.beginApplied(snapshot);
             apply(t, writes);
             out = t.commitAsync(options == null ? CommitOptions.none() : options);
         } catch (RuntimeException e) {

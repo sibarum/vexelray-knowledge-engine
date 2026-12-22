@@ -592,8 +592,10 @@ It is **pessimistic**, so nothing already acknowledged is ever revoked:
   raise a role's normal commits in rank.
 - **The exemption from X lasts only while it holds claims** (as proved in W0). Once it has committed or been ended, a
   commit of its that arrives late or again is refused at its deadline like any other.
-- *Built so far (2026-12-21, W1):* claims in the sequencer, checked against the Lean model. No transaction can ask for
-  them until W2.
+- **Claiming a table needs a grant to write it.** A claim of rows or a table leaves out their extensions and vectors; one
+  of a subtree includes them.
+- *Built so far (2026-12-21, W2):* all of this in process, with an admin's view and a record of each in `$audit`. Over a
+  link they are refused until W3.
 
 ### 7.4 Read-only snapshot
 
@@ -1016,7 +1018,7 @@ External authentication is M11.
   `Transaction`'s reads (A-7). A row the role cannot see is absent.
 - **A session proves a password (SCRAM-SHA-256) or a token (HMAC over both nonces) without sending it** (A-8),
   because TCP links are not yet encrypted (§17 Q28).
-- `COMMIT_PRIORITY` and `READ_UNCOMMITTED` are grantable, with nothing to use them on until slice 6 and `READ
+- `COMMIT_PRIORITY` (used since slice 6) and `READ_UNCOMMITTED` are grantable, the second with nothing to use it on until `READ
   UNCOMMITTED` isolation (A-13). A stored security audit records logins, changes to roles and grants, and each
   session's use of a privilege. Recording every check is not done, since that is one per row under row security (A-14).
 - **Decided for slice 6** (its P-12, ruled 2026-12-21): a table action `EMBED` allows writing an entity's vectors and
@@ -1043,7 +1045,7 @@ External authentication is M11.
   JDK's, named only in `knowledge-auth`, and works under native-image with empty config. A wrong password and an
   unknown role are refused alike, with a salt derived from a server secret. Failed logins are delayed per name,
   doubling from 100 ms to 10 s. Nothing runs on a link before its login; a request heard first waits for it.
-- **Privileges:** `TRUSTED_CLOCK` is honoured where a transaction begins; `priority` stays refused until slice 6.
+- **Privileges:** `TRUSTED_CLOCK` is honoured where a transaction begins; `COMMIT_PRIORITY` too, since slice 6's W2, in process.
   `stream.inflight` and `sessions.max` are role attributes, the tightest inherited (§17 Q8). Idempotency keys are
   widened with the role, so one role cannot learn or block another's (A-17, ruled as built).
 - **The audit** (`$audit`): logins and refusals, every change and refused change, and each session's first use of a

@@ -59,8 +59,10 @@ public interface Engine extends AutoCloseable {
     Outcome register(Definitions definitions);
 
     /**
-     * Begins a transaction.
+     * Begins a transaction. A priority transaction ({@link TxnOptions#withPriority}) needs {@code COMMIT_PRIORITY}, and
+     * is refused if too many are open or it claims more than its budget.
      *
+     * @throws WriteRefused    if another priority transaction has claimed part of what this one asks to claim
      * @throws EngineException if a trusted snapshot lies outside {@code [now − X, now + max_offset]}
      */
     Txn begin(TxnOptions options);

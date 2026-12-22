@@ -347,7 +347,7 @@ final class EngineTest {
         }
         if (!(e instanceof ShardEngine)) {
             // Over a link the session is the owner, or an admin, so it holds TRUSTED_CLOCK (M6, A-13). Priority is not
-            // built for any session (slice 6); in process the owner is unrestricted (A-12).
+            // built over a link yet (slice 6, W3); in process the owner is unrestricted (A-12).
             assertThrows(EngineException.class, () -> e.begin(new TxnOptions(TxnOptions.snapshot().isolation(), null,
                     false, true)), "no priority over a link");
         }
