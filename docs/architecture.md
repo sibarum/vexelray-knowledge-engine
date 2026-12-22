@@ -406,6 +406,22 @@ others keep serving.
 - **Cost.** Each live version stores its own vectors and indexes, so an upgrade temporarily needs the storage of both.
   The backfill runs at a throttled rate as low-priority work, so it does not starve foreground writes.
 
+**Decided for slice 6** ([slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md), ruled
+2026-12-21). Where these differ from the list above, these hold:
+
+- **An embedder asks the engine for work** (its P-9), rather than tailing the changefeed. A feed reaches back only its
+  window, too short for a backfill. The engine tracks which entities are not yet embedded, in memory, from the rows
+  (P-11), and hands them out with their sources and a token.
+- **A vector write is conditional on the source digest,** not the entity's version (P-10). The server compares the
+  token with the entity's sources at its own snapshot, and the guard `embed` already takes on the entity covers an edit
+  after that. The commit protocol does not change.
+- **Waiting for coverage comes before the snapshot** (P-13). A vector commits after the edit it is computed from, so a
+  read at *T* never sees it, however long it waits. A transaction may ask at `begin` to wait until everything committed
+  before the call is covered, and then takes its snapshot. Otherwise a search answers at once, stale vectors
+  included, and its audit record gives the coverage and the stale results.
+- **An asynchronous version may become `active`** once its coverage has reached its creation (P-14). Its backfill is
+  bounded by the number of vectors in flight, not by a lower rank (P-15).
+
 ---
 
 ## 6. Time, versions and conflicts
@@ -559,6 +575,21 @@ It is **pessimistic**, so nothing already acknowledged is ever revoked:
 - A **lock budget** per transaction (rows, ranges, or bytes) stops one batch from freezing a whole table. Exceeding it
   aborts the transaction.
 - Two priority transactions that conflict fall back to the ranking in §6.4.
+
+**Decided for slice 6** ([slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md), ruled
+2026-12-21). Where these differ from the list above, these hold:
+
+- **Claims are granted all or none as it begins, and its snapshot is taken after** (its P-2), so no earlier commit can
+  conflict with them. A later write outside them claims its row when it is made.
+- **It also holds what it relies on** (P-3): rows its references name, references to a row it deletes, unique values and
+  its tables' definitions. Without holds, another commit could still make it fail.
+- **The first to claim wins** (P-4). A claim or write that meets another's claim is refused at once, whatever its
+  rank, so nothing waits and nothing can deadlock. Ranking decides only between claims in one batch.
+- **A normal write to a claimed row ends `Claimed`,** not in conflict (P-5). Reads are never refused.
+- **The budget** (P-6) is 100,000 rows, one log record (16 MiB) of writes, 4 such transactions at once, and an age of
+  1 hour, by default. Going over aborts the transaction.
+- **It is asked for, by a holder of `COMMIT_PRIORITY`** (P-7), at `SNAPSHOT` isolation. Holding the privilege does not
+  raise a role's normal commits in rank.
 
 ### 7.4 Read-only snapshot
 
@@ -984,6 +1015,8 @@ External authentication is M11.
 - `COMMIT_PRIORITY` and `READ_UNCOMMITTED` are grantable, with nothing to use them on until slice 6 and `READ
   UNCOMMITTED` isolation (A-13). A stored security audit records logins, changes to roles and grants, and each
   session's use of a privilege. Recording every check is not done, since that is one per row under row security (A-14).
+- **Decided for slice 6** (its P-12, ruled 2026-12-21): a table action `EMBED` allows writing an entity's vectors and
+  taking embedding work without `UPDATE`, so an embedder's role cannot change the text.
 
 **As built in M6** ([slice-M6-auth.md](plans/slice-M6-auth.md) §10, W0 to W6, 2026-12-20 to 2026-12-21):
 
@@ -1133,7 +1166,7 @@ with its own plan in `docs/plans/`:
 | **4** | M5: vector sets, scoring modes, flat and HNSW indexes, synchronous embedding versions (asynchronous ones are M7) | [slice-4-vectors.md](plans/slice-4-vectors.md) |
 | **5** | M7's first half: the wire, sessions, the client (remote and embedded), changefeeds, streamed micro-commits | [slice-5-server.md](plans/slice-5-server.md); ruled 2026-12-06, built by 2026-12-17 (§7.2, §8, §11.0, §11.4 and §13, *As built in slice 5*). Its latency bounds (C-16) were set 2026-12-17, at twice the measured numbers. The gateway runtime moves to M9 (its C-2) |
 | **M6** | M6: built-in authentication, roles, grants, row security, the engine privileges, a stored security audit (its A-1). Before slice 6, which needs its `COMMIT_PRIORITY` | [slice-M6-auth.md](plans/slice-M6-auth.md); ruled 2026-12-20, built by 2026-12-21 (§1, §4.4, §5.3, §12, §13, *As built in M6*). Its latency bound (A-21) was set 2026-12-21: a policy costs at most 1.5 times its absence |
-| **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); drafted 2026-12-21, its decisions not yet ruled |
+| **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21. It closes the MVP; single-node `SERIALIZABLE` and `READ UNCOMMITTED` (§6.5) are left unplaced (its P-1) |
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -1213,8 +1246,8 @@ timestamp (`forget_closed_breaks_read`), are fixed in §11.1.4.
 - **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
   histories through both and compare.
 - **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's
-  processor already has the graph and can refuse such a cycle at compile time. Priority transactions claim keys in
-  one fixed order, which a Lean proof can show admits no cycle.
+  processor already has the graph and can refuse such a cycle at compile time. Priority transactions' claims
+  never wait, since one that meets another is refused at once, so they need no lock order (slice 6, P-4).
 - **Direction: proofs as build output.** A protocol DSL whose one source generates the Java daemons, the Lean model
   and the documentation, with the build failing when an invariant breaks: exhaustive small-scope checking on every
   build, and hand-written proofs re-checked every build. Prior art: P, Ivy, IronFleet. It needs a discrete,
@@ -1284,11 +1317,16 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     fused multiply-add, combined as (0+4, 1+5, 2+6, 3+7), (0+2, 1+3), (0+1); `int8` summed exactly in `int32`. *Open:*
     entity systems.
 14. **Per-client starvation (§6.4).** Escalate a repeatedly conflicting retry to a short pessimistic transaction
-    with write intents? After how many conflicts, and does it need a privilege?
+    with write intents? After how many conflicts, and does it need a privilege? *Left open by slice 6 (2026-12-21, its
+    P-7):* its claims are the mechanism, but letting any client claim after a few conflicts lets any client block rows,
+    so it waits for numbers from real contention.
 15. **Embedders (§5.5).** External clients only, or an engine-hosted runtime kind that runs models? *Provisional:
-    external clients on the changefeed; the engine runs no models.*
+    external clients on the changefeed; the engine runs no models.* *Decided (2026-12-21, slice 6, its P-8 and P-9):*
+    external clients only. They ask the engine for work rather than tail the changefeed.
 16. **Queries on a partly covered embedding version (§5.5).** Wait for coverage, return partial results with their
     coverage, or fall back to the default version? *Provisional: wait, with a hint to accept partial results.*
+    *Decided (2026-12-21, slice 6, its P-13), the other way round:* answer at once and report the coverage, and wait
+    only when asked, before the snapshot is taken.
 17. **Entity ID layout (§3.4).** *Decided:* 96 bits now, widened to 128 by zero-padding with existing IDs kept
     verbatim. *Provisional:* the bit allocation in §3.4's table; when to widen (a generator or classifier count
     nearing its limit), and whether a database widens all at once or reads both widths for a time.

@@ -1,6 +1,7 @@
 # Slice 6: priority transactions and asynchronous embedding versions
 
-Status: **drafted 2026-12-21; its decisions (§4) wait for the author.** This is the second half of M7 in
+Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). Nothing is
+built yet; next is W0. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -104,9 +105,11 @@ The earlier slices' rules hold unchanged. In addition:
 
 ## 4. Decisions for this slice
 
-**To be ruled by the author.** The right-hand column is the recommendation.
+**Ruled as recommended** (the author, 2026-12-21): each row's right-hand column is now the decision. Those that change
+architecture.md are carried into it: P-2 to P-7 into §7.3 and §16.1, P-7 into §17 Q14, P-8 into Q15, P-9 to P-15 into
+§5.5, P-12 into §12.2, P-13 into Q16, and P-1 into §15. The bounds P-16 leaves to W6 are still the author's.
 
-| | Question | Recommendation |
+| | Question | Decision |
 |---|---|---|
 | **P-1** | What slice 6 holds, and whether it closes the MVP. | **Both pieces in one slice,** priority transactions first since they need proofs. Either could ship alone. The MVP then closes without `SERIALIZABLE` and `READ UNCOMMITTED`, which are written down as unplaced. *Alternative:* two slices. |
 | **P-2** | What a priority transaction claims, and when. | **It declares claims as it begins, and its later writes claim as they are made.** `begin` takes rows, whole tables, or subtrees. The sequencer grants them all or none, and the snapshot is taken *after* the grant, so no earlier commit can conflict with them. A write outside them claims its row at that call, and is refused there if the row changed after the snapshot or is claimed. *Rejected:* refusing undeclared writes, since a cascade reaches rows its caller cannot list. |
@@ -330,7 +333,7 @@ Each step ends with `mvn verify` green and a commit on `develop`.
 
 | Step | What | Shown by |
 |---|---|---|
-| **W0** | The rulings on §4. Claims in the model, `Claims.lean`, `Coverage.lean` | `lake build`, no `sorry`, standard axioms only |
+| **W0** | The rulings on §4 (done). Claims in the model, `Claims.lean`, `Coverage.lean` | `lake build`, no `sorry`, standard axioms only |
 | **W1** | `Claims` in the sequencer; the deadline's exemption; `Outcome.Claimed` | `DifferentialTest` with claims; §1 item 5 |
 | **W2** | Priority transactions: begin, holds, budget, age; administration; the audit | `ClaimTest`, `PriorityHistoryTest` in process |
 | **W3** | Priority over the wire and as a role | §1 items 3 and 4 on daemons and through a client |

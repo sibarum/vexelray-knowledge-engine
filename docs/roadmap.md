@@ -18,17 +18,17 @@ Distribution (M8 on) is designed in throughout, and switched on afterwards.
 | [4](plans/slice-4-vectors.md) | M5 | Embedding versions, scoring modes, flat search and HNSW | ✅ Done |
 | [R](plans/slice-R-runtime.md) | — | The shard on `vexelray-runtime` daemons; the server runtime | ✅ Done |
 | [5](plans/slice-5-server.md) | M7, first half | The wire, sessions, the client, embedded mode, changefeeds, micro-commits | ✅ Done |
-| [6](plans/slice-6-priority-and-embedders.md) | M7, second half | Priority transactions, asynchronous embedding versions | Drafted 2026-12-21; its decisions wait for the author |
+| [6](plans/slice-6-priority-and-embedders.md) | M7, second half | Priority transactions, asynchronous embedding versions | Ruled 2026-12-21; next is W0 |
 | [M6](plans/slice-M6-auth.md) | M6 | Authentication and authorisation | ✅ Done |
 
 ## Next: finishing the MVP
 
 **Slice 6: the rest of M7** (M6, whose `COMMIT_PRIORITY` it needs, is done)
-- **Priority transactions** ([§7.3](architecture.md#73-priority-transaction)): pessimistic write intents claimed up
-  front, exempt from the deadline X, with a lock budget. A commit protocol change, so proved in Lean first.
+- **Priority transactions** ([§7.3](architecture.md#73-priority-transaction)): pessimistic write intents,
+  claimed as it begins; exempt from the deadline X, with a lock budget. A commit protocol change, so proved in Lean first.
 - **Asynchronous embedding versions** ([§5.5](architecture.md#55-embedding-versions-and-upgrades)): external embedders
-  that read the changefeed and write vectors back with micro-commits; stale-refusing conditional writes; a coverage
-  watermark per version.
+  that ask the engine for work and write vectors back with micro-commits; stale-refusing conditional writes; a
+  coverage watermark per version.
 
 ## After the MVP: distribution
 
