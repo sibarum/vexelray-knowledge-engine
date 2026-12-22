@@ -13,11 +13,11 @@ import dev.vexelray.knowledge.storage.store.VersionStore;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.TimeUnit;
 
 /**
  * The asynchronous embedding versions' trackers, one {@link Coverage} for each that is not retired (slice 6 plan §6.4):
@@ -46,10 +46,16 @@ final class Coverages {
     private boolean catalogFed;
     private boolean queued;
     private boolean waiting;
+    /** Guarded by {@code feed}: whether someone waits for a coverage, which any commit applied may bring. */
+    private boolean awaited;
 
     private volatile boolean catalogChanged = true;
     /** Guarded by this: the trackers, by version key. */
     private final Map<String, Coverage> versions = new TreeMap<>();
+    /** Guarded by this: the applied watermark the trackers were last matched to the catalog at. */
+    private Timestamp matched = Timestamp.ZERO;
+    /** Guarded by this: who waits for a coverage. */
+    private final List<CoverageWait> waits = new ArrayList<>();
 
     Coverages(Shard shard, EmbedSettings settings) {
         this.shard = shard;
@@ -84,7 +90,7 @@ final class Coverages {
     /** Called after each publish, once reads at it are let through; answers whether the step has work from it. */
     boolean published() {
         synchronized (feed) {
-            boolean work = queued || catalogFed || waiting;
+            boolean work = queued || catalogFed || waiting || awaited;
             queued = false;
             waiting = false;
             if (catalogFed) {
@@ -159,9 +165,9 @@ final class Coverages {
         for (Coverage c : each) {
             synchronized (this) {
                 work |= c.step();
-                notifyAll();
             }
         }
+        look();
         return work;
     }
 
@@ -200,7 +206,7 @@ final class Coverages {
         }
         versions.clear();
         versions.putAll(now);
-        notifyAll();
+        matched = at;
     }
 
     private static boolean tracked(EmbeddingDef e) {
@@ -227,34 +233,96 @@ final class Coverages {
         return c == null ? new CoverageInfo(e.key(), Timestamp.ZERO, Timestamp.ZERO, 0, true) : c.info();
     }
 
+    /** What an asynchronous version not yet known to be filled is refused with, before the reason. */
+    private static String cannot(String key) {
+        return "embedding " + key + " cannot be active: ";
+    }
+
     /**
      * Why {@code e}, asynchronous, cannot become active yet (P-14): its coverage has not reached its creation, so its
      * backfill is not done. {@code null} if it can. Waits for the tracker to reach {@code at}, and for a scan that has
      * found nothing amiss so far.
      */
     String unfilled(EmbeddingDef e, Timestamp at) {
-        shard.awaitApplied(at);
-        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shard.settings.waitMillis());
-        String cannot = "embedding " + e.key() + " cannot be active: ";
+        String why = await(e, at, true).get(shard.settings.waitMillis());
+        return why.isEmpty() ? null : why;
+    }
+
+    /** The timestamp {@code e} is covered to in a snapshot at {@code at}; {@code null} if it is not followed. */
+    synchronized Timestamp at(EmbeddingDef e, Timestamp at) {
+        if (!tracked(e)) {
+            return null;
+        }
+        Coverage c = versions.get(e.key());
+        return c == null ? Timestamp.ZERO : c.at(at);
+    }
+
+    /**
+     * Waits for {@code e}, in the catalog at {@code at}, to be covered to {@code at}, or if {@code filling}, for its
+     * backfill to be known done or not as of it.
+     */
+    CoverageWait await(EmbeddingDef e, Timestamp at, boolean filling) {
+        requireTracked(e);
+        CoverageWait w = new CoverageWait(this, e.key(), at, filling);
         synchronized (this) {
-            while (true) {
-                Coverage c = versions.get(e.key());
-                String why = c == null ? null : c.unfilled(at);
-                if (why != null) {
-                    return why.isEmpty() ? null : cannot + why;
-                }
-                long left = TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime());
-                if (left <= 0) {
-                    return cannot + "its tables are still being read to find what has no current vector";
-                }
-                try {
-                    wait(left);
-                } catch (InterruptedException x) {
-                    Thread.currentThread().interrupt();
-                    throw new EngineException("interrupted waiting for embedding " + e.key() + "'s coverage", x);
-                }
+            waits.add(w);
+            synchronized (feed) {
+                awaited = true;                 // before it is looked at, so a commit applied after that wakes the step
             }
         }
+        look();
+        return w;
+    }
+
+    /** How many wait, not counting those given up on. */
+    synchronized int waits() {
+        return (int) waits.stream().filter(w -> !w.over.isDone()).count();
+    }
+
+    /** Ends the waits that are over, and forgets those given up on. */
+    private void look() {
+        Map<CoverageWait, String> over = new LinkedHashMap<>();
+        synchronized (this) {
+            if (waits.isEmpty()) {
+                return;
+            }
+            waits.removeIf(w -> {
+                String why = w.over.isDone() ? "" : verdict(w);
+                if (why != null) {
+                    over.put(w, why);
+                }
+                return why != null;
+            });
+            synchronized (feed) {
+                awaited = !waits.isEmpty();
+            }
+        }
+        over.forEach((w, why) -> w.over.complete(why));     // with no lock held: it runs what the waiter asked for
+    }
+
+    /** Why {@code w} cannot be met, {@code ""} if it is, {@code null} while that is open. Under this object. */
+    private String verdict(CoverageWait w) {
+        Coverage c = versions.get(w.key);
+        if (c == null) {
+            return matched.isBefore(w.at) ? null : "embedding " + w.key + " was retired or dropped";
+        }
+        if (!w.filling) {
+            return c.covers(w.at) ? "" : null;
+        }
+        String why = c.unfilled(w.at);
+        return why == null || why.isEmpty() ? why : cannot(w.key) + why;
+    }
+
+    /** Why {@code w}, given up on, was not met in time. */
+    synchronized String late(CoverageWait w) {
+        if (w.filling) {
+            return cannot(w.key) + "its tables are still being read to find what has no current vector";
+        }
+        Coverage c = versions.get(w.key);
+        CoverageInfo i = c == null ? null : c.info();
+        return "embedding " + w.key + " is covered to " + (i == null ? Timestamp.ZERO : i.covered()) + ", not to "
+                + w.at + ": " + (i == null || i.scanning() ? "its tables are still being read to find what has no"
+                + " current vector" : i.pending() + " entities have no current vector");
     }
 
     // ---- work ----
@@ -264,18 +332,20 @@ final class Coverages {
 
     /**
      * At most {@code n} entities without their current vector, the longest pending first, handed out to {@code role} for
-     * the lease (P-9). Each is read at one snapshot of the role's; one it may not see or write is passed over.
+     * the lease (P-9). Each is read at one snapshot of the role's; one it may not see or embed is passed over. It stops
+     * once their sources pass {@code bytes}, so what is handed out fits the message it goes in.
      */
-    List<EmbedWork> take(String key, int n, String role) {
+    List<EmbedWork> take(String key, int n, String role, long bytes) {
         if (n < 1) {
             throw new EngineException("take at least one entity, not " + n);
         }
         List<EmbedWork> out = new ArrayList<>();
+        long size = 0;
         try (Transaction t = new Transaction(shard, TxnOptions.snapshot(), shard.hlc.now(), role, null)) {
             EmbeddingDef e = t.toEmbed(key);
             requireTracked(e);
             Coverage.Pending after = null;
-            while (out.size() < n) {
+            while (out.size() < n && size < bytes) {
                 List<Coverage.Pending> next;
                 synchronized (this) {
                     releaseRefused();
@@ -291,7 +361,8 @@ final class Coverages {
                     EmbedWork w = t.work(e, e.tables().get(p.entity().table()), p.entity().id());
                     if (w != null && leased(key, p.entity(), w.token())) {
                         out.add(w);
-                        if (out.size() == n) {
+                        size += bytes == Long.MAX_VALUE ? 0 : t.size(e, w);
+                        if (out.size() == n || size >= bytes) {
                             break;
                         }
                     }

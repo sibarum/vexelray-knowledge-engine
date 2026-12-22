@@ -422,8 +422,9 @@ others keep serving.
 - **An asynchronous version may become `active`** once its coverage has reached its creation (P-14). Its backfill is
   bounded by the number of vectors in flight, not by a lower rank (P-15).
 - *Built (2026-12-22, W4), in process:* the tracker, on a step of its own; `Engine.take` and `Engine.coverage`;
-  `Write.embed`, whose outcome is `Stale` once the sources have changed; and P-14's life cycle. Over a link, waiting for
-  coverage at `begin` and the client's `Embedder` are W5's.
+  `Write.embed`, whose outcome is `Stale` once the sources have changed; and P-14's life cycle.
+- *Built (2026-12-22, W5), in process and over a link:* `TxnOptions.covering`, whose wait holds no thread of the server's;
+  the audit line's coverage, which is of the search's own snapshot; and the client's `Embedder`, which owns no thread.
 
 ---
 
@@ -1028,7 +1029,8 @@ External authentication is M11.
   UNCOMMITTED` isolation (A-13). A stored security audit records logins, changes to roles and grants, and each
   session's use of a privilege. Recording every check is not done, since that is one per row under row security (A-14).
 - **Decided for slice 6** (its P-12, ruled 2026-12-21): a table action `EMBED` allows writing an entity's vectors and
-  taking embedding work without `UPDATE`, so an embedder's role cannot change the text.
+  taking embedding work without `UPDATE`, so an embedder's role cannot change the text. *Built 2026-12-22 (W5):* it has
+  no row policies of its own, and under row security reaches the rows the role reads.
 
 **As built in M6** ([slice-M6-auth.md](plans/slice-M6-auth.md) §10, W0 to W6, 2026-12-20 to 2026-12-21):
 

@@ -127,7 +127,7 @@ final class Samples {
         Stamp s = Specs.stamp(TS);
         return List.of(
                 new Begin(1, 500, 2, "SNAPSHOT", s, s, true, true, List.of(new ClaimSpec("rows", "member", List.of(id())),
-                        new ClaimSpec("table", "club", List.of()))),
+                        new ClaimSpec("table", "club", List.of())), "bio@v1"),
                 new Get(1, 500, 2, "member", id()),
                 new Scan(1, 500, 2, 3, 1000, "member"),
                 new ScanIndex(1, 500, 2, 3, 1000, "member_name", Specs.range(RANGES.get(3), INDEX)),
@@ -152,8 +152,9 @@ final class Samples {
                 new Ids(1, 500, "member", 256),
                 new Subscribe(1, 500, 4, List.of("member"), s, true),
                 new Unsubscribe(1, 500, 4),
-                new Stream(1, 500, KEY, s, List.of(new WriteSpec("member", id(), rowBytes()),
-                        new WriteSpec("member", Specs.id(ID2), null))),
+                new Stream(1, 500, KEY, s, List.of(new WriteSpec("member", id(), rowBytes(), null),
+                        new WriteSpec("member", Specs.id(ID2), null, null),
+                        new WriteSpec("member", id(), null, new VectorSpec("bio@v1", Specs.vec(VECS.get(0)), "a bio", -7)))),
                 new Reparent(1, 500, 2, id(), Specs.id(ID2)),
                 new Snapshot(1, 500, 2),
                 new Settle(1, 500, KEY),
@@ -167,6 +168,8 @@ final class Samples {
                 new ReadAudit(1, 500, new Stamp(0, 0), new Stamp(Long.MAX_VALUE, Integer.MAX_VALUE)),
                 new Priorities(1, 500),
                 new EndPriority(1, 500, 7),
+                new TakeWork(1, 500, "bio@v1", 32),
+                new AskCoverage(1, 500, "bio@v1"),
                 new Challenge(1, "r=rOprNGfwEbeRWgbNEkqOxyz,s=AAAA,i=4096"),
                 new Welcome(1, "ada", "v=AAAA"),
                 new Done(1),
@@ -191,7 +194,10 @@ final class Samples {
                         List.of(new TokenSpec("00112233445566ff", "ada", 1, 2))),
                 new Audited(1, List.of(new SecurityEventSpec(new Stamp(1_000, 2), "ada", null, "login", "SCRAM-SHA-256"),
                         new SecurityEventSpec(new Stamp(1_001, 0), "bob", "10.0.0.1", "change", "drop role eve"))),
-                new PriorityList(1, List.of(new PrioritySpec(7, "ada", s, s, 3, 400)), true));
+                new PriorityList(1, List.of(new PrioritySpec(7, "ada", s, s, 3, 400)), true),
+                new WorkList(1, List.of(Specs.work(new dev.vexelray.knowledge.api.vector.EmbedWork("member", ID, ROW, -7),
+                        ALL_TYPES))),
+                new CoverageFound(1, "bio@v1", s, s, 3, true));
     }
 
     /** Whether two values are the same, field by field, arrays by content: records compare arrays by identity. */

@@ -277,6 +277,11 @@ public final class Shard implements AutoCloseable {
         return oldest == null ? retained : Timestamp.min(oldest.getKey(), retained);
     }
 
+    /** How many waits for an embedding version's coverage are open. */
+    public int coverageWaits() {
+        return coverages.waits();
+    }
+
     /**
      * How many transactions are open: begun, and neither committed nor closed. Each holds back the horizon, so a server
      * shows with it that a lost client's are released (slice 5 plan §1 item 4).
@@ -287,6 +292,63 @@ public final class Shard implements AutoCloseable {
             n += each;
         }
         return n;
+    }
+
+    /**
+     * The wait {@code options} asks for before its snapshot is taken (slice 6 plan P-13): until the version it names is
+     * covered to now, so that what was committed before this call has its vector. {@code null} if there is nothing to wait
+     * for. A server, which must not wait on its thread, asks for it, then begins with options that no longer do.
+     *
+     * @throws EngineException if {@code role} may not begin such a transaction, or sees no such version
+     */
+    public CoverageWait covering(TxnOptions options, String role) {
+        if (options.covering() == null) {
+            return null;
+        }
+        Timestamp now = hlc.now();
+        Access access = role.equals(Role.OWNER) ? null : access(role, now);
+        if (access != null) {
+            privileged(options, access);
+        }
+        String name = options.covering();
+        EmbeddingDef space = space(access == null ? schema(now) : access.visible(), name).orElseThrow(() ->
+                new EngineException(name.indexOf('@') >= 0 ? "no embedding " + name
+                        : "no default version of embedding " + name));
+        if (space.synchronous() && space.state() != EmbeddingState.RETIRED) {
+            if (space.state() == EmbeddingState.BUILDING) {
+                throw new EngineException("embedding " + space.key() + " is synchronous and still building: nothing says"
+                        + " which of its entities have their vectors");
+            }
+            return null;                        // enforced by every commit
+        }
+        return coverages.await(space, now, false);
+    }
+
+    /**
+     * The wait a schema change needs before it can be decided: whether the asynchronous version it makes active has been
+     * filled (P-14). {@code null} if it needs none. {@link #ddl} waits for the same itself.
+     */
+    public CoverageWait filling(Ddl ddl, String role) {
+        if (!(ddl instanceof Ddl.SetEmbeddingState(String key, EmbeddingState to)) || to == EmbeddingState.RETIRED) {
+            return null;
+        }
+        Timestamp now = hlc.now();
+        Access access = role.equals(Role.OWNER) ? null : access(role, now);
+        EmbeddingDef space = schema(now).embedding(key).orElse(null);
+        if (space == null || space.synchronous() || space.state() != EmbeddingState.BUILDING
+                || access != null && !space.tables().stream().allMatch(access::owns)) {
+            return null;
+        }
+        return coverages.await(space, now, true);
+    }
+
+    /** The version {@code name} names in {@code s}: by its key, as {@code doc@v1}, or by its base, the default one. */
+    static Optional<EmbeddingDef> space(Catalog.Schema s, String name) {
+        if (name.indexOf('@') >= 0) {
+            return s.embedding(name);
+        }
+        return s.embeddings().values().stream()
+                .filter(e -> e.base().equals(name) && e.state() == EmbeddingState.DEFAULT).findFirst();
     }
 
     /** Begins a transaction (slice 1 plan §7.5), as {@code $owner}, which may do everything (M6, A-12). */
@@ -319,6 +381,13 @@ public final class Shard implements AutoCloseable {
     public Txn begin(TxnOptions options, String role) {
         if (!role.equals(Role.OWNER)) {
             privileged(options, access(role));
+        }
+        CoverageWait covering = covering(options, role);
+        if (covering != null) {
+            String why = covering.get(settings.waitMillis());
+            if (!why.isEmpty()) {
+                throw new EngineException(why);
+            }
         }
         if (options.priority()) {
             return priorities.begin(options, role);
@@ -1070,7 +1139,12 @@ public final class Shard implements AutoCloseable {
 
     /** Embedding work for {@code role}: {@link dev.vexelray.knowledge.api.Engine#take}. */
     public List<dev.vexelray.knowledge.api.vector.EmbedWork> take(String key, int n, String role) {
-        return coverages.take(key, n, role);
+        return take(key, n, role, Long.MAX_VALUE);
+    }
+
+    /** {@link #take(String, int, String)}, stopping once the sources handed out pass {@code bytes}. */
+    public List<dev.vexelray.knowledge.api.vector.EmbedWork> take(String key, int n, String role, long bytes) {
+        return coverages.take(key, n, role, bytes);
     }
 
     /** Applies one write of a micro-commit to {@code t}, a transaction {@link #beginApplied} began. */

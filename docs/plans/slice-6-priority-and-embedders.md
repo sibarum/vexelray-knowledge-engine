@@ -1,8 +1,9 @@
 # Slice 6: priority transactions and asynchronous embedding versions
 
 Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0
-(the proofs), W1 (claims in the sequencer), W2 (priority transactions in process), W3 (over the wire, as a role) and W4
-(coverage, embedding work and conditional vectors, in process) are done; next is W5. This is the second half of M7 in
+(the proofs), W1 (claims in the sequencer), W2 (priority transactions in process), W3 (over the wire, as a role), W4
+(coverage, embedding work and conditional vectors, in process) and W5 (waiting for coverage, `EMBED`, the same over the
+wire, and the `Embedder`) are done; next is W6. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -359,6 +360,29 @@ promise from the reader's side. Two points:
   tracker that starts without waiting for a batch already fed but not yet published. No test can hold that moment open,
   so the wait rests on reading the code.
 
+**As built in W5** (2026-12-22): `covering`, the audit line and `EMBED`. What the plan leaves open or puts otherwise:
+
+- **A wait is an object, `CoverageWait`,** ended by the coverage step. In process the caller waits on it, at most the
+  engine's wait limit (30 s). `Sessions` keeps it with the request, and a local message says when to go on, so a wait
+  holds neither its thread nor one of the job pool, where the waiters could have kept out the embedders they wait for.
+- **Making an asynchronous version active waits the same way** over a link. In W4 it could hold the `Sessions` thread
+  for 30 s.
+- **`covering` takes a version, or a base for its default** (`doc@v2` or `doc`). A synchronous version that is active or
+  the default has nothing to wait for. One still building is refused, since nothing says what it lacks, and so is a
+  retired one, a role that does not see it, and a snapshot chosen beforehand. It goes with `READ COMMITTED`, and with
+  a priority transaction, which claims only after the wait.
+- **The audit line is of the statement's snapshot.** A report made at one position promises only of snapshots at or
+  above it, so a search in an older snapshot is answered from the last report kept from before it, and says `not covered yet` if none reaches back that far. The line gains `covered to <C>, <n> of <k> stale`
+  for an asynchronous version only. `EmbedRaceTest` checks every such line against the history.
+- **`EMBED` is a table grant with no row policies.** Under row security it reaches the rows the role reads, and `UPDATE`
+  the rows its policy lets it update. It gives no right to claim rows. A refusal says `may not embed <table>`.
+- **Planted faults:** twelve in the wait, the audit line, `EMBED`, the server's sessions and the `Embedder`. Ten were
+  caught at once. Two were not, and their tests were made stronger until they were: a role that embeds a row it does
+  not see, and a wait that only commits to other tables could end.
+- **Found by the full build:** reports less than 10 ms apart were not kept at first, so a search right after its wait
+  could say `not covered yet`. Every report that raises the coverage is kept now, and the older half is thinned once
+  there are 4,096.
+
 ### 6.7 The embedder (`knowledge-client`)
 
 ```java
@@ -374,6 +398,16 @@ while (running) {
   failures are given to the application, since one text the model always refuses holds coverage back for good. The
   application's way out is to embed it itself, or change it.
 - It works on any `Engine`, in process or over a link.
+
+**As built in W5** (2026-12-22):
+
+- **`Embedder.of` takes a version whose one source is text;** `ofRows` takes any, and gives the model the source rows. A
+  null text is given as the empty one. A batch is 32 unless told otherwise.
+- **A model that fails on a batch is run on each of it alone,** so one text it cannot embed keeps no vector from the
+  others. A wrong number of vectors, or one of the wrong type or size, is a failure too, and never written.
+- **`onFailure` is called only within `step`,** with the entity, its sources, how often it has failed since its last
+  vector, and why. A vector the engine refuses for good is told there too, at a later step.
+- **It is an `AutoCloseable`,** since it holds a stream. Closing it leaves what is sent to land.
 
 ### 6.8 The wire (`knowledge-wire`)
 
@@ -408,6 +442,20 @@ while (running) {
   `ClaimTest`'s 19 hold back the index builder, so they run in process only.
 - **`StreamThroughputTest` failed about every other run** at this commit, and on W2's code as well. Found and fixed in
   §6.9.
+
+**As built in W5** (2026-12-22), for embedding:
+
+- **`TakeWork` and `AskCoverage`** are the requests, answered with `WorkList` and `CoverageFound`. `Begin` gained
+  `covering`, and `WriteSpec` a nullable `VectorSpec`. With neither a row nor a vector it is a deletion.
+- **Taking work runs on the job pool** (`TakeJob`), since under row security it may read many entities before one that
+  the role reaches.
+- **A `WorkList` stops once its sources pass a page** (16 MiB), as a page of rows does. The limit is kept while work is
+  leased, so nothing is leased and then left out of the answer.
+- **A wait is ended a little before the client's own deadline** if that comes first, so the client hears how far the
+  version is covered and not only that no answer came. It ends with its link, too.
+- **Shown by** `EmbedWorkTest`, `EmbedRaceTest`, `CoveringTest`, `EmbedderTest` and `UpgradeTest`, each in process, on
+  daemons (`EmbedRaceTest` since W4) and through a client; two of them as a granted role under row security as well; and
+  `CoverageLinkTest`: a link cut while a begin waits, a client with a short deadline, and 96 MiB of text to embed.
 
 ### 6.9 What a read waits for (`proofs/`, `knowledge-txn`)
 

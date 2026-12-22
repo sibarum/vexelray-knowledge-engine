@@ -296,6 +296,15 @@ final class GuardsTest {
                 PlantedRequest.class)));
     }
 
+    /** Slice 6: the embedder steps on its application's thread, so the rule on threads must read it. */
+    @Test
+    void theEmbedderIsReadByTheRuleOnThreads() {
+        ConstantPool embedder = ConstantPool.module(module("knowledge-client").anchor())
+                .get(ENGINE + "client/Embedder.class");
+        assertEquals(List.of(), threads(embedder));
+        assertTrue(!threads(ConstantPool.of(Planted.class)).isEmpty(), "one that did would be seen");
+    }
+
     static final String CLAIMS = ENGINE + "txn/Claims";
 
     /** What makes or changes the claims (slice 6 plan §9, guard 1). */

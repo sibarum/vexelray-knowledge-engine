@@ -665,8 +665,8 @@ public final class Executor {
 
     // ---- vectors (slice 4 plan §7.4, §7.7) ----
 
-    /** A stored vector and its stored coefficient. */
-    private record Stored(Vec vec, float coef) {
+    /** A stored vector, its stored coefficient, and the digest of what it was computed from, with its instruction. */
+    private record Stored(Vec vec, float coef, String instruction, long digest) {
     }
 
     /** Entity {@code id}'s vector in the vector table {@code vectors}, read once per query; null if it has none. */
@@ -682,7 +682,7 @@ public final class Executor {
 
     private static Stored stored(EmbeddingDef space, Row row) {
         return row == null ? null : new Stored(Elements.decode(space.type(), space.dims(), (byte[]) row.get(0)),
-                (float) (double) (Double) row.get(1));
+                (float) (double) (Double) row.get(1), (String) row.get(2), (long) row.get(3));
     }
 
     /**
@@ -747,7 +747,7 @@ public final class Executor {
         if (!path.contains(" scored")) {
             path += ": " + scoredLast + " scored";
         }
-        vectors.add(n.space().key() + " " + n.mode().text() + " " + path);
+        vectors.add(n.space().key() + " " + n.mode().text() + " " + path + coverage(n, best));
         Shape scoreShape = n.scoreAs() == null ? null : n.scope().get(n.scoreAs());
         return map(best.iterator(), s -> {
             if (scoreShape == null) {
@@ -757,6 +757,24 @@ public final class Executor {
             m.put(n.scoreAs(), new Bound(null, scoreShape, Row.of((double) s.score())));
             return m;
         });
+    }
+
+    /**
+     * What the audit line says of an asynchronous version (slice 6 plan P-13): how far it is covered at the snapshot, and
+     * how many of the {@code best} have a vector of sources they no longer have.
+     */
+    private String coverage(Physical.Nearest n, List<Scored> best) {
+        if (n.space().synchronous()) {
+            return "";
+        }
+        long stale = best.stream().filter(s -> {
+            Bound b = s.row().get(n.source());
+            Stored v = vector(n.space(), n.vectors(), s.id());
+            return v.digest() != QueryReads.digest(n.space(), b.shape().table().def(), b.row(), v.instruction());
+        }).count();
+        dev.vexelray.knowledge.api.Timestamp covered = reads.covered(n.space());
+        return (covered == null ? "" : covered.equals(dev.vexelray.knowledge.api.Timestamp.ZERO) ? ", not covered yet"
+                : ", covered to " + covered) + ", " + stale + " of " + best.size() + " stale";
     }
 
     /** A nearest's best rows, best first, and how many vectors it scored. */

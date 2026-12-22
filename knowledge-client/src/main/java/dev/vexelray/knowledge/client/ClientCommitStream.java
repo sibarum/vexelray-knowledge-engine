@@ -90,17 +90,12 @@ final class ClientCommitStream implements CommitStream {
             if (w == null) {
                 throw new EngineException("a null write");
             }
-            if (w.vector() != null) {
-                throw new EngineException("a vector is not sent over a link yet");
-            }
-            if (w.deletes()) {
-                out.add(new WriteSpec(w.table(), Specs.id(w.id()), null));
-                continue;
-            }
-            TableDef t = engine.tableNamed(w.table());
             try {
-                t.check(w.row());
-                out.add(new WriteSpec(w.table(), Specs.id(w.id()), Specs.row(t.types(), w.row())));
+                out.add(Specs.write(w, table -> {
+                    TableDef t = engine.tableNamed(table);
+                    t.check(w.row());
+                    return t.types();
+                }));
             } catch (IllegalArgumentException e) {
                 throw new EngineException(e.getMessage(), e);
             }

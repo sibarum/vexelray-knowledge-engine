@@ -76,12 +76,16 @@ final class VectorGrantTest {
         }
     }
 
-    record Case(String name, Action needs, BiConsumer<VectorGrantTest, Txn> op) {
+    /** An operation, and the actions each of which alone allows it. */
+    record Case(String name, List<Action> needs, BiConsumer<VectorGrantTest, Txn> op) {
+        Case(String name, Action needs, BiConsumer<VectorGrantTest, Txn> op) {
+            this(name, List.of(needs), op);
+        }
     }
 
     static final List<Case> CASES = List.of(
-            new Case("embed", Action.UPDATE, (x, t) -> t.embed(DocV1_.SPACE, x.chunk, VectorTest.B, null)),
-            new Case("unembed", Action.UPDATE, (x, t) -> t.unembed(CHUNK, x.chunk.id(), DocV1_.SPACE.key())),
+            new Case("embed", List.of(Action.UPDATE, Action.EMBED), (x, t) -> t.embed(DocV1_.SPACE, x.chunk, VectorTest.B, null)),
+            new Case("unembed", List.of(Action.UPDATE, Action.EMBED), (x, t) -> t.unembed(CHUNK, x.chunk.id(), DocV1_.SPACE.key())),
             new Case("vector", Action.SELECT, (x, t) -> t.vector(DocV1_.SPACE, x.chunk)),
             new Case("the space's table", Action.SELECT, (x, t) -> t.get("$vec:doc@v1:" + CHUNK, x.chunk.id())),
             new Case("nearest", Action.SELECT, (x, t) -> t.query(IrText.parseRel("(project (nearest (scan " + CHUNK
@@ -107,15 +111,17 @@ final class VectorGrantTest {
     void vectorsTakeTheGrantsOfTheirEntityTable() {
         List<String> failures = new ArrayList<>();
         for (Case c : CASES) {
-            EngineException with = run(c, List.of(c.needs()));
-            if (with != null) {
-                failures.add(c.name() + ": refused with " + c.needs() + ": " + with.getMessage());
+            for (Action a : c.needs()) {
+                EngineException with = run(c, List.of(a));
+                if (with != null) {
+                    failures.add(c.name() + ": refused with " + a + ": " + with.getMessage());
+                }
             }
             if (run(c, List.of()) == null) {
                 failures.add(c.name() + ": allowed with no grants");
             }
             List<Action> others = new ArrayList<>(List.of(Action.values()));
-            others.remove(c.needs());
+            others.removeAll(c.needs());
             EngineException without = run(c, others);
             if (!(without instanceof AccessDenied)) {
                 failures.add(c.name() + ": with every other grant, " + (without == null ? "allowed"

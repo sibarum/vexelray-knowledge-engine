@@ -112,6 +112,11 @@ final class Coverage {
     /** The scan's place: the next entity to look at; {@code null} when no scan is in progress. */
     private Entity scan;
     private Timestamp covered = Timestamp.ZERO;
+    /** What was reported, by the position it was reported at: what a snapshot older than the position is answered by. */
+    private final TreeMap<Timestamp, Timestamp> reported = new TreeMap<>();
+
+    /** How many reports are kept: each that raised the coverage of late, and ever fewer of the older. */
+    private static final int REPORTS = 4_096;
     /** In the order made, so the first to end is first. */
     private final LinkedHashMap<Entity, Lease> leases = new LinkedHashMap<>();
 
@@ -257,6 +262,17 @@ final class Coverage {
         return true;
     }
 
+    /** Forgets every second one of the older half of the reports: a snapshot between two is answered by the one before. */
+    private void thin() {
+        Iterator<Timestamp> each = reported.keySet().iterator();
+        for (int i = 0; i < REPORTS / 2; i++) {
+            each.next();
+            if (i % 2 == 1) {
+                each.remove();
+            }
+        }
+    }
+
     /** Raises the report to what the position and the pending entities allow, unless a scan is in progress. */
     private void report() {
         if (scan != null) {
@@ -268,12 +284,22 @@ final class Coverage {
             c = since.equals(Timestamp.ZERO) ? since : Timestamp.min(c, since.previous());
         }
         covered = Timestamp.max(covered, c);
+        if (reported.isEmpty() || covered.isAfter(reported.lastEntry().getValue())) {
+            reported.put(position, covered);
+            if (reported.size() > REPORTS) {
+                thin();
+            }
+        }
     }
 
     /** Moves to the applied watermark if nothing at or below it is left to follow, as when nobody writes. */
     private void settle() {
+        settle(of.watermark());
+    }
+
+    /** Moves to {@code w}, at or below the applied watermark, likewise. */
+    private void settle(Timestamp w) {
         if (started && target == null) {
-            Timestamp w = of.watermark();
             if (w.isAfter(position) && of.followed(this, w)) {
                 position = w;
                 report();
@@ -286,6 +312,25 @@ final class Coverage {
     CoverageInfo info() {
         settle();
         return new CoverageInfo(space.key(), covered, position, pending.size(), scan != null || !started);
+    }
+
+    /** Whether it is covered to {@code at}. */
+    boolean covers(Timestamp at) {
+        settle();
+        return !covered.isBefore(at);
+    }
+
+    /**
+     * The timestamp it is known to be covered to in a snapshot at {@code at}. What was reported at a position promises
+     * only of snapshots at or above it: one below may show an entity whose vector landed since.
+     */
+    Timestamp at(Timestamp at) {
+        settle(Timestamp.min(of.watermark(), at));
+        if (!position.isAfter(at)) {
+            return covered;
+        }
+        Map.Entry<Timestamp, Timestamp> r = reported.floorEntry(at);
+        return r == null ? Timestamp.ZERO : r.getValue();
     }
 
     /**

@@ -71,6 +71,24 @@ final class EmbedRaceTest {
     record Landed(Id id, int text, Timestamp at) {
     }
 
+    /** An entity without its current vector in the snapshot {@code at}, of which a search said it is covered so far. */
+    record Lacking(Id id, Timestamp at, Timestamp covered) {
+    }
+
+    final Queue<Lacking> lacking = new ConcurrentLinkedQueue<>();
+
+    /** Those last changed at or before the timestamp the search said was covered. */
+    List<String> uncovered() {
+        List<String> out = new ArrayList<>();
+        for (Lacking l : lacking) {
+            Map.Entry<Timestamp, Integer> changed = texts.get(l.id()).floorEntry(l.at());
+            if (changed == null || !changed.getKey().isAfter(l.covered())) {
+                out.add(l + ", but it was last changed at " + changed);
+            }
+        }
+        return out;
+    }
+
     final Queue<Landed> landed = new ConcurrentLinkedQueue<>();
     final Queue<String> misread = new ConcurrentLinkedQueue<>();
     final AtomicInteger stale = new AtomicInteger();
@@ -81,7 +99,7 @@ final class EmbedRaceTest {
     @BeforeEach
     void open() throws IOException {
         driver = new LocalDriver();
-        e = Hosts.inProcess(Hosts.open(io, EngineTest.SETTINGS.with(new EmbedSettings(1_000, 200_000, 64)), driver));
+        e = Hosts.open(io, EngineTest.SETTINGS.with(new EmbedSettings(1_000, 200_000, 64)), driver);
         assertTrue(e.ddl(Ddl.createTable(EmbedWorkTest.NOTE)).committed());
         assertTrue(e.ddl(Ddl.createEmbedding(EmbedWorkTest.space(SPACE, false, EmbeddingState.BUILDING))).committed());
         Random r = new Random(1);
@@ -185,11 +203,20 @@ final class EmbedRaceTest {
         CompletableFuture.allOf(sent.toArray(CompletableFuture[]::new)).join();
     }
 
-    /** One snapshot, read through: each vector not marked stale is of the text beside it. */
+    /**
+     * One snapshot, read through: each vector not marked stale is of the text beside it. A search of the same snapshot
+     * says how far it is covered; which entities lack their vector in it is kept, to be checked against that after.
+     */
     private void readOnce() {
         try (Txn t = e.begin(TxnOptions.snapshot()); RowCursor c = t.scan("note")) {
+            // Now and then a snapshot is searched after more has landed: what is said must be of the snapshot.
+            LockSupport.parkNanos(snapshots.get() % 4 == 0 ? 20_000_000L : 0);
+            Timestamp covered = CoveringTest.covered(t.query(CoveringTest.nearest(SPACE, NOTES * 2)));
             while (c.next()) {
                 Embedded v = t.vector("note", c.id(), SPACE).orElse(null);
+                if (v == null || v.stale()) {
+                    lacking.add(new Lacking(c.id(), t.snapshot(), covered));
+                }
                 if (v != null && !v.stale() && textOf(v.vec()) != number(c.row())) {
                     misread.add("at " + t.snapshot() + " " + c.id() + " is " + number(c.row()) + " with a vector of "
                             + textOf(v.vec()));
@@ -271,6 +298,9 @@ final class EmbedRaceTest {
         race(true, SECONDS * 1_000_000_000L);
         assertEquals(List.of(), mismatched());
         assertEquals(List.of(), List.copyOf(misread));
+        assertEquals(List.of(), uncovered());
+        long told = lacking.stream().filter(l -> l.covered().isAfter(Timestamp.ZERO)).count();
+        assertTrue(told > 20, told + " of " + lacking.size() + " had a coverage to check");
         try (Txn t = e.begin(TxnOptions.snapshot()); RowCursor c = t.scan("note")) {
             while (c.next()) {
                 Embedded v = t.vector("note", c.id(), SPACE).orElseThrow();

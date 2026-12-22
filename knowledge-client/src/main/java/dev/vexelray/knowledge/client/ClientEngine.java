@@ -16,14 +16,18 @@ import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.Schema;
+import dev.vexelray.knowledge.wire.AskCoverage;
 import dev.vexelray.knowledge.wire.Began;
+import dev.vexelray.knowledge.wire.CoverageFound;
 import dev.vexelray.knowledge.wire.Describe;
 import dev.vexelray.knowledge.wire.Described;
 import dev.vexelray.knowledge.wire.Ended;
 import dev.vexelray.knowledge.wire.IdBlock;
 import dev.vexelray.knowledge.wire.Ids;
 import dev.vexelray.knowledge.wire.Specs;
+import dev.vexelray.knowledge.wire.TakeWork;
 import dev.vexelray.knowledge.wire.Wire;
+import dev.vexelray.knowledge.wire.WorkList;
 
 import java.util.Map;
 import java.util.Optional;
@@ -304,16 +308,16 @@ public final class ClientEngine implements Engine {
         return Optional.ofNullable(Specs.space(describe("embedding", key).space()));
     }
 
-    /** @throws EngineException always: embedding work is not on the wire until slice 6's W5 */
+    /** One lost with its link stays leased on the server, and is handed out again once its lease ends. */
     @Override
     public java.util.List<dev.vexelray.knowledge.api.vector.EmbedWork> take(String space, int n) {
-        throw new EngineException("embedding work is not handed out over a link yet");
+        return link.ask(WorkList.class, within, id -> new TakeWork(id, within, space, n)).work().stream()
+                .map(Specs::work).toList();
     }
 
-    /** @throws EngineException always: coverage is not on the wire until slice 6's W5 */
     @Override
     public dev.vexelray.knowledge.api.vector.CoverageInfo coverage(String space) {
-        throw new EngineException("coverage is not told over a link yet");
+        return Specs.coverage(link.ask(CoverageFound.class, within, id -> new AskCoverage(id, within, space)));
     }
 
     // ---- transactions ----

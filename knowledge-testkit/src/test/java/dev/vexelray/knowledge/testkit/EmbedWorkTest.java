@@ -74,7 +74,7 @@ final class EmbedWorkTest {
     @BeforeEach
     void open() throws IOException {
         driver = new LocalDriver();
-        e = Hosts.inProcess(Hosts.open(io, EngineTest.SETTINGS.with(new EmbedSettings(1_000, LEASE, 4)), driver));
+        e = Hosts.open(io, EngineTest.SETTINGS.with(new EmbedSettings(1_000, LEASE, 4)), driver);
         assertTrue(e.ddl(Ddl.createTable(NOTE)).committed());
         assertTrue(e.ddl(Ddl.createEmbedding(space(N1, false, EmbeddingState.BUILDING))).committed());
     }
@@ -349,7 +349,7 @@ final class EmbedWorkTest {
     void takingWorkNeedsItsSourcesAndTheRightToEmbed() {
         note("one");
         change(new SecurityChange.CreateRole(Role.user("bot")));
-        Engine bot = Hosts.inProcess(e).as("bot");
+        Engine bot = Hosts.as(e, "bot");
         assertRefused("no embedding", () -> bot.take(N1, 1));
         assertRefused("no embedding", () -> bot.coverage(N1));
         change(new SecurityChange.AddGrant(Grant.on("bot", Action.UPDATE, "note")));
@@ -359,6 +359,62 @@ final class EmbedWorkTest {
         assertTrue(send(bot, null, Write.embed(w, N1, V, null), CommitOptions.none()).committed());
         change(new SecurityChange.RemoveGrant(Grant.on("bot", Action.UPDATE, "note")));
         assertThrows(AccessDenied.class, () -> bot.take(N1, 1));
+    }
+
+    /** {@code EMBED} (P-12): an embedder's role writes vectors, and cannot change the text, make a row or delete one. */
+    @Test
+    void aRoleMayEmbedAndNotChangeTheText() {
+        Id a = note("one");
+        change(new SecurityChange.CreateRole(Role.user("bot")));
+        change(new SecurityChange.AddGrant(Grant.on("bot", Action.EMBED, "note")));
+        Engine bot = Hosts.as(e, "bot");
+        assertThrows(AccessDenied.class, () -> bot.take(N1, 1), "EMBED alone does not read the text");
+        change(new SecurityChange.AddGrant(Grant.on("bot", Action.SELECT, "note", "text")));
+        assertTrue(send(bot, null, Write.embed(work(bot, N1, 1).getFirst(), N1, V, null), CommitOptions.none()).committed());
+        assertEquals(0, covered(Timestamp.ZERO.next()).pending());
+        assertTrue(bot.coverage(N1).position().compareTo(Timestamp.ZERO) > 0);
+        assertTrue(EntityTest.commit(bot, t -> t.unembed("note", a, N1)).committed());
+        assertEquals(null, vector(a));
+        for (Consumer<Txn> write : List.<Consumer<Txn>>of(t -> t.update("note", a, Row.of("two", null)),
+                t -> t.insert("note", Row.of("new", null)), t -> t.delete("note", a))) {
+            assertThrows(AccessDenied.class, () -> {
+                try (Txn t = bot.begin(TxnOptions.snapshot())) {
+                    write.accept(t);
+                    t.commit(CommitOptions.none());
+                }
+            });
+        }
+        String why = assertThrows(AccessDenied.class, () -> {
+            change(new SecurityChange.RemoveGrant(Grant.on("bot", Action.EMBED, "note")));
+            bot.take(N1, 1);
+        }).getMessage();
+        assertTrue(why.contains("may not embed"), why);
+    }
+
+    /** Under row security {@code EMBED} reaches the rows the role reads; it has no policies of its own. */
+    @Test
+    void embedReachesTheRowsTheRoleReads() {
+        Id[] ids = new Id[2];
+        assertTrue(txn(t -> {
+            ids[0] = t.insert("note", Row.of("hers", "someone"));
+            ids[1] = t.insert("note", Row.of("its", "bot"));
+        }).committed());
+        change(new SecurityChange.CreateRole(Role.user("bot")));
+        change(new SecurityChange.AddGrant(Grant.on("bot", Action.EMBED, "note")));
+        change(new SecurityChange.AddGrant(Grant.on("bot", Action.SELECT, "note")));
+        change(new SecurityChange.SetRowSecurity("note", true));
+        change(new SecurityChange.CreatePolicy(Policy.of("note", "own", Action.SELECT, "(= owner $session.role)", null)));
+        awaitPending(2);
+        Engine bot = Hosts.as(e, "bot");
+        List<EmbedWork> w = bot.take(N1, 9);
+        assertEquals(List.of(ids[1]), w.stream().map(EmbedWork::id).toList());
+        assertTrue(send(bot, null, Write.embed(w.getFirst(), N1, V, null), CommitOptions.none()).committed());
+        EmbedWork hidden = work(e, N1, 1).getFirst();
+        assertEquals(ids[0], hidden.id());
+        assertInstanceOf(Outcome.Stale.class, send(bot, null, Write.embed(hidden, N1, V, null), CommitOptions.none()));
+        assertThrows(EngineException.class, () -> EntityTest.commit(bot, t -> t.embed("note", ids[0], N1, V, null)));
+        assertTrue(send(hidden).committed(), "it is good, from a role that sees the row");
+        assertThrows(IllegalArgumentException.class, () -> Policy.of("note", "p", Action.EMBED, "(= owner \"x\")", null));
     }
 
     @Test
@@ -378,11 +434,12 @@ final class EmbedWorkTest {
                     "(= owner $session.role)", null)));
         }
         awaitPending(50);
-        Engine bot = Hosts.inProcess(e).as("bot");
+        Engine bot = Hosts.as(e, "bot");
         assertEquals(List.of(ids[47]), bot.take(N1, 100).stream().map(EmbedWork::id).toList());
-        assertEquals(4 - 1, e.take(N1, 100).size(), "the owner of the store sees the rest");
+        List<EmbedWork> rest = e.take(N1, 100);
+        assertEquals(4 - 1, rest.size(), "the owner of the store sees the rest");
         // A vector for a row it does not reach is refused as for one that is gone.
-        EmbedWork hidden = new EmbedWork("note", ids[0], Row.of("n0"), 0);
+        EmbedWork hidden = rest.getFirst();
         assertInstanceOf(Outcome.Stale.class, send(bot, null, Write.embed(hidden, N1, V, null), CommitOptions.none()));
     }
 }

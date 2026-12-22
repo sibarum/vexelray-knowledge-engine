@@ -12,9 +12,11 @@ import java.util.List;
  *                  it claims what it writes, so no other commit can make it fail, and it has no deadline. It reads
  *                  at one snapshot, taken by the engine
  * @param claims    what a priority transaction claims as it begins; its later writes claim as they are made
+ * @param covering  the asynchronous embedding version it waits for as it begins ({@link #covering(String)}), or
+ *                  {@code null}
  */
 public record TxnOptions(Isolation isolation, Timestamp trustedSnapshot, boolean trusted, boolean priority,
-                         List<Claim> claims) {
+                         List<Claim> claims, String covering) {
 
     public TxnOptions {
         if (isolation == null) {
@@ -31,6 +33,16 @@ public record TxnOptions(Isolation isolation, Timestamp trustedSnapshot, boolean
         if (!priority && !claims.isEmpty()) {
             throw new IllegalArgumentException("only a priority transaction claims");
         }
+        if (covering != null && trustedSnapshot != null) {
+            throw new IllegalArgumentException("waiting for a version's coverage comes before the snapshot, so it cannot"
+                    + " be asked for with a snapshot already chosen");
+        }
+    }
+
+    /** With no version to wait for. */
+    public TxnOptions(Isolation isolation, Timestamp trustedSnapshot, boolean trusted, boolean priority,
+                      List<Claim> claims) {
+        this(isolation, trustedSnapshot, trusted, priority, claims, null);
     }
 
     /** With no claims to begin with. */
@@ -58,6 +70,19 @@ public record TxnOptions(Isolation isolation, Timestamp trustedSnapshot, boolean
      * throws {@link WriteRefused} if another has claimed any of it.
      */
     public TxnOptions withPriority(Claim... claims) {
-        return new TxnOptions(isolation, trustedSnapshot, trusted, true, List.of(claims));
+        return new TxnOptions(isolation, trustedSnapshot, trusted, true, List.of(claims), covering);
+    }
+
+    /**
+     * Waits, as the transaction begins, until every entity committed before the call has its current vector in {@code
+     * space}, and only then takes the snapshot (architecture.md §5.5). So a search of that version misses nothing written
+     * before the call, unless it was changed again since. Beginning it throws, saying how far the version is covered, if
+     * that takes longer than the engine waits (30 s by default). Without it, a search reads the vectors there are.
+     *
+     * @param space a version, as {@code doc@v2}, or a base for its default one, as {@code doc}. A synchronous version is
+     *              always covered, so there is nothing to wait for
+     */
+    public TxnOptions covering(String space) {
+        return new TxnOptions(isolation, trustedSnapshot, trusted, priority, claims, space);
     }
 }

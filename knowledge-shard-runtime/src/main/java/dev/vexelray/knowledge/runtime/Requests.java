@@ -2,6 +2,7 @@ package dev.vexelray.knowledge.runtime;
 
 import dev.vexelray.knowledge.wire.Abandon;
 import dev.vexelray.knowledge.wire.Alter;
+import dev.vexelray.knowledge.wire.AskCoverage;
 import dev.vexelray.knowledge.wire.Begin;
 import dev.vexelray.knowledge.wire.CloseCursor;
 import dev.vexelray.knowledge.wire.Commit;
@@ -31,6 +32,7 @@ import dev.vexelray.knowledge.wire.Snapshot;
 import dev.vexelray.knowledge.wire.SpaceAt;
 import dev.vexelray.knowledge.wire.Stream;
 import dev.vexelray.knowledge.wire.Subscribe;
+import dev.vexelray.knowledge.wire.TakeWork;
 import dev.vexelray.knowledge.wire.Unembed;
 import dev.vexelray.knowledge.wire.Unsubscribe;
 import dev.vexelray.knowledge.wire.Update;
@@ -56,7 +58,8 @@ public final class Requests {
             Map.entry(Hello.class, "nothing: it begins the login; OWNER only over an in-VM end (A-12)"),
             Map.entry(Proof.class, "nothing: it ends the login, refused alike for any failure (A-19)"),
             Map.entry(Begin.class, "a role that may log in; the transaction takes its access at its snapshot (A-15);"
-                    + " COMMIT_PRIORITY for a priority one, and a grant to write what it claims (slice 6)"),
+                    + " COMMIT_PRIORITY for a priority one, and a grant to write what it claims; to see the version it waits for"
+                    + " (slice 6)"),
             Map.entry(Snapshot.class, "its own transaction"),
             Map.entry(Commit.class, "its own transaction; each write was checked as made"),
             Map.entry(Abandon.class, "its own transaction"),
@@ -69,8 +72,8 @@ public final class Requests {
             Map.entry(Update.class, "UPDATE on the columns it changes, USING and CHECK (the transaction)"),
             Map.entry(Delete.class, "DELETE on the table, and USING (the transaction)"),
             Map.entry(Reparent.class, "UPDATE on the parent column (the transaction)"),
-            Map.entry(Embed.class, "UPDATE on the entity's table (A-4, the transaction)"),
-            Map.entry(Unembed.class, "UPDATE on the entity's table (A-4, the transaction)"),
+            Map.entry(Embed.class, "EMBED or UPDATE on the entity's table (A-4, the transaction)"),
+            Map.entry(Unembed.class, "EMBED or UPDATE on the entity's table (A-4, the transaction)"),
             Map.entry(Vector.class, "SELECT on the entity's table, and row security (the transaction)"),
             Map.entry(SpaceAt.class, "SELECT on the space's table, which it sees (A-20)"),
             Map.entry(Query.class, "SELECT on each column it names, or every column for whole rows (the analyser)"),
@@ -83,11 +86,15 @@ public final class Requests {
             Map.entry(Ids.class, "to see the table (A-20)"),
             Map.entry(Subscribe.class, "SELECT on every column of each table; none with row security (A-16)"),
             Map.entry(Unsubscribe.class, "its own feed"),
-            Map.entry(Stream.class, "INSERT, UPDATE or DELETE by write, and CHECK (the transaction)"),
+            Map.entry(Stream.class, "INSERT, UPDATE or DELETE by write, and CHECK; EMBED or UPDATE for a vector, and SELECT"
+                    + " on its sources (the transaction)"),
             Map.entry(Secure.class, "ADMIN, or for its own password and tokens the role itself (A-23, the catalog)"),
             Map.entry(Inspect.class, "nothing: what the role may not see is answered as absent (A-20); others'"
                     + " tokens need ADMIN"),
             Map.entry(ReadAudit.class, "AUDIT_READ (A-14)"),
             Map.entry(Priorities.class, "ADMIN (slice 6)"),
-            Map.entry(EndPriority.class, "ADMIN (slice 6)"));
+            Map.entry(EndPriority.class, "ADMIN (slice 6)"),
+            Map.entry(TakeWork.class, "EMBED or UPDATE on the version's tables, SELECT on its sources, and row security"
+                    + " (slice 6, P-12)"),
+            Map.entry(AskCoverage.class, "what taking work needs (slice 6)"));
 }

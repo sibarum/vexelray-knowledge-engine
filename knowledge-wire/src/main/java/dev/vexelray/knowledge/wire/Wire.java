@@ -15,6 +15,7 @@ import java.util.List;
  *   <li>A {@link Page} holds at most the rows asked for ({@link #PAGE_ROWS} by default, C-14) and stops once its rows
  *   pass {@link #PAGE_BYTES}, always holding at least one. A page of a thousand 16 MiB rows would not fit a frame; a
  *   page is therefore at most {@code PAGE_BYTES} and one row, well under {@code MAX_FRAME}.</li>
+ *   <li>A {@link WorkList} stops once its sources pass {@code PAGE_BYTES}, as a page does.</li>
  *   <li>Definitions, plans, IR and outcomes are small. A query whose IR or output row is over a frame by itself is
  *   refused, as the runtime refuses any message too large.</li>
  * </ul>
@@ -38,13 +39,13 @@ public final class Wire {
             Unembed.class, Vector.class, SpaceAt.class, Query.class, Explain.class, NextPage.class, CloseCursor.class, Commit.class,
             Abandon.class, Alter.class, Register.class, Describe.class, Ids.class, Subscribe.class, Unsubscribe.class,
             Stream.class, Reparent.class, Snapshot.class, Settle.class, Hello.class, Proof.class, Secure.class,
-            Inspect.class, ReadAudit.class, Priorities.class, EndPriority.class);
+            Inspect.class, ReadAudit.class, Priorities.class, EndPriority.class, TakeWork.class, AskCoverage.class);
 
     /** What a server sends: replies, each naming its request, and feed records. FULL (C-15). */
     public static final List<Class<? extends Record>> DOWN = List.of(Challenge.class, Welcome.class, Done.class,
             Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class, Ended.class,
             Described.class, IdBlock.class, Streamed.class, Refused.class, Changes.class, Watermark.class, FeedLost.class,
-            Inspected.class, Audited.class, PriorityList.class);
+            Inspected.class, Audited.class, PriorityList.class, WorkList.class, CoverageFound.class);
 
     private Wire() {
     }

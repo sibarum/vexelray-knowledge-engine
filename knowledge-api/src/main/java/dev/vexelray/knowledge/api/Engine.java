@@ -107,12 +107,11 @@ public interface Engine extends AutoCloseable {
      * ({@code knowledge.embed.lease}), and then handed out again; at most 256 per version are out at once
      * ({@code knowledge.embed.inflight}). Empty if nothing is waiting: more may come with the next write.
      *
-     * <p>It needs {@code SELECT} on the version's source columns and {@code UPDATE} on its tables. Under row security it
-     * gives only rows the role may read and write; the others stay without a vector until someone who may takes them.
+     * <p>It needs {@code SELECT} on the version's source columns, and {@code EMBED} or {@code UPDATE} on its tables. Under
+     * row security it gives only rows the role may read; the others stay without a vector until someone who may takes them.
      *
      * @param space the version's key, such as {@code doc@v2}
-     * @throws EngineException if there is no such version, it is synchronous or retired, or, until slice 6's W5, over a
-     *                         link
+     * @throws EngineException if there is no such version, it is synchronous or retired
      */
     java.util.List<dev.vexelray.knowledge.api.vector.EmbedWork> take(String space, int n);
 

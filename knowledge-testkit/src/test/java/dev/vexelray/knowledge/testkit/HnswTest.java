@@ -260,7 +260,8 @@ final class HnswTest {
             QueryResult r = checked(t, flat, ir);
             assertEquals(List.of(1, 2), chunks(r));
             assertEquals(List.of("doc@v9 l2 hnsw l2 ef 128, fell back to flat input: no index at this snapshot: 6 scored"),
-                    r.audit().vectors());
+                    r.audit().vectors().stream().map(l -> l.replaceFirst(", covered to [0-9.]+, 0 of 2 stale$", ""))
+                            .toList(), "an asynchronous version's line ends with its coverage");
         }
         driver.runUntilIdle();
         try (Txn t = e.begin(TxnOptions.snapshot()); Txn flat = e.begin(TxnOptions.snapshot(), cs -> 0)) {

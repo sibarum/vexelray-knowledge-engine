@@ -318,6 +318,16 @@ public final class Access {
         }
     }
 
+    /**
+     * Refuses unless it may write the vectors of {@code table}'s entities: {@code EMBED} on it, or {@code UPDATE} (slice 6
+     * plan P-12).
+     */
+    public void requireEmbed(String table) {
+        if (!may(Action.EMBED, table) && !may(Action.UPDATE, table)) {
+            throw denied("embed " + authority(table));
+        }
+    }
+
     /** Refuses unless it owns {@code table}. */
     public void requireOwner(String table) {
         if (!owns(table)) {
@@ -336,6 +346,7 @@ public final class Access {
             case INSERT -> "insert into";
             case UPDATE -> "update";
             case DELETE -> "delete from";
+            case EMBED -> "embed";
         };
     }
 

@@ -102,6 +102,8 @@ interface DocV1 {}
 | Filtered search | A filter never quietly returns fewer than *k*: the planner pre-filters selective queries |
 | Index plugins | HNSW is the first `VectorIndexPlugin`, registered in code. A plugin can cost recall, never correctness |
 | Versions | Several versions per space (`doc@v1`, `doc@v2`); synchronous versions are enforced at commit; switching the default is one catalog commit |
+| Asynchronous versions | Filled after the entities are written, by the application's own model: `Embedder` takes work, runs the model on the application's thread and sends the vectors back. A vector of text that has changed since is refused |
+| Coverage | How far an asynchronous version is filled is always known. A search's audit record gives it, with how many results are stale; `TxnOptions.covering("doc@v2")` waits until everything written before has its vector |
 | Durability | HNSW indexes are checkpointed to their own files and caught up from the log after a restart |
 | Recall | At least 0.95 against flat search on embedding-like data, held by tests |
 

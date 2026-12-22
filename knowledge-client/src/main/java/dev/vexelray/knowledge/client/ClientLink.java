@@ -61,6 +61,10 @@ import dev.vexelray.knowledge.wire.Update;
 import dev.vexelray.knowledge.wire.Watermark;
 import dev.vexelray.knowledge.wire.Vector;
 import dev.vexelray.knowledge.wire.VectorFound;
+import dev.vexelray.knowledge.wire.AskCoverage;
+import dev.vexelray.knowledge.wire.CoverageFound;
+import dev.vexelray.knowledge.wire.TakeWork;
+import dev.vexelray.knowledge.wire.WorkList;
 import dev.vexelray.runtime.api.Daemon;
 import dev.vexelray.runtime.api.Subscribe;
 import dev.vexelray.runtime.link.LinkState;
@@ -144,6 +148,8 @@ public final class ClientLink {
     private final Sender<Ids> ids;
     private final Sender<Priorities> priorities;
     private final Sender<EndPriority> endPriority;
+    private final Sender<TakeWork> takeWork;
+    private final Sender<AskCoverage> askCoverage;
     private final Sender<Settle> settle;
     private final Sender<Stream> stream;
     private final Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe;
@@ -200,7 +206,10 @@ public final class ClientLink {
                       Sender<Settle> settle, Sender<Stream> stream,
                       Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe, Sender<Unsubscribe> unsubscribe,
                       Sender<Hello> hello, Sender<Proof> proof, Sender<Secure> secure, Sender<Inspect> inspect,
-                      Sender<ReadAudit> readAudit, Sender<Priorities> priorities, Sender<EndPriority> endPriority) {
+                      Sender<ReadAudit> readAudit, Sender<Priorities> priorities, Sender<EndPriority> endPriority,
+                      Sender<TakeWork> takeWork, Sender<AskCoverage> askCoverage) {
+        this.takeWork = takeWork;
+        this.askCoverage = askCoverage;
         this.priorities = priorities;
         this.endPriority = endPriority;
         this.readAudit = readAudit;
@@ -439,6 +448,8 @@ public final class ClientLink {
             case Priorities p -> "link lost before the server answered";
             case EndPriority e -> "link lost: whether the priority transaction was ended is unknown";
             case Ids i -> "link lost before the server answered";
+            case TakeWork t -> "link lost before the server answered";
+            case AskCoverage c -> "link lost before the server answered";
             default -> LINK_LOST;
         };
     }
@@ -498,6 +509,8 @@ public final class ClientLink {
             case ReadAudit r -> readAudit.send(r);
             case Priorities r -> priorities.send(r);
             case EndPriority r -> endPriority.send(r);
+            case TakeWork r -> takeWork.send(r);
+            case AskCoverage r -> askCoverage.send(r);
             default -> throw new IllegalArgumentException("not a request this client sends: " + request);
         }
     }
@@ -625,6 +638,16 @@ public final class ClientLink {
 
     @Subscribe(capacity = MAILBOX)
     public void priorityList(PriorityList r) {
+        complete(r.id(), r);
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void workList(WorkList r) {
+        complete(r.id(), r);
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void coverageFound(CoverageFound r) {
         complete(r.id(), r);
     }
 

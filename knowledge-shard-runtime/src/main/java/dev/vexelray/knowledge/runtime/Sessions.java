@@ -2,6 +2,7 @@ package dev.vexelray.knowledge.runtime;
 
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.CommitOptions;
+import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
@@ -18,6 +19,7 @@ import dev.vexelray.knowledge.auth.ScramServer;
 import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.shard.ShardVerifiers;
 import dev.vexelray.knowledge.time.SecretEntropy;
+import dev.vexelray.knowledge.txn.CoverageWait;
 import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.wire.Challenge;
 import dev.vexelray.knowledge.wire.GrantSpec;
@@ -36,13 +38,16 @@ import dev.vexelray.knowledge.wire.PriorityList;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
 import dev.vexelray.runtime.core.Timer;
+import dev.vexelray.runtime.core.Timer.Scheduled;
 import dev.vexelray.runtime.link.Listening;
 import dev.vexelray.knowledge.wire.Abandon;
 import dev.vexelray.knowledge.wire.Alter;
+import dev.vexelray.knowledge.wire.AskCoverage;
 import dev.vexelray.knowledge.wire.Began;
 import dev.vexelray.knowledge.wire.Begin;
 import dev.vexelray.knowledge.wire.CloseCursor;
 import dev.vexelray.knowledge.wire.Commit;
+import dev.vexelray.knowledge.wire.CoverageFound;
 import dev.vexelray.knowledge.wire.Delete;
 import dev.vexelray.knowledge.wire.Describe;
 import dev.vexelray.knowledge.wire.Described;
@@ -74,11 +79,13 @@ import dev.vexelray.knowledge.wire.SpaceAt;
 import dev.vexelray.knowledge.wire.Specs;
 import dev.vexelray.knowledge.wire.Stream;
 import dev.vexelray.knowledge.wire.Streamed;
+import dev.vexelray.knowledge.wire.TakeWork;
 import dev.vexelray.knowledge.wire.Unembed;
 import dev.vexelray.knowledge.wire.Update;
 import dev.vexelray.knowledge.wire.Vector;
 import dev.vexelray.knowledge.wire.VectorFound;
 import dev.vexelray.knowledge.wire.Wire;
+import dev.vexelray.knowledge.wire.WorkList;
 import dev.vexelray.knowledge.wire.WriteSpec;
 import dev.vexelray.runtime.api.Daemon;
 import dev.vexelray.runtime.api.Local;
@@ -98,6 +105,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -130,6 +138,12 @@ import java.util.function.Supplier;
  * waiting for their answers, so a request that comes for the transaction meanwhile is not refused but held, and
  * handled in its turn. A transaction whose session ends meanwhile is closed, and its claims go, when the job is done.
  *
+ * <p><b>A wait for an embedding version's coverage holds no thread</b> (slice 6 plan P-13), neither this one nor one of
+ * the job pool: the request is kept in its session, and a {@link CoverageDue} says when it may go on. A transaction that
+ * asks for a coverage waits so before it begins, and a schema change before it makes an asynchronous version active.
+ *
+ * <p><b>Embedding work is handed out on the job pool</b> ({@link TakeJob}).
+ *
  * <p>Paced back to back: a client waits for each answer, so a frame between batches would be paid on every request
  * (30 Hz, about 33 ms, by the runtime's headless pacing).
  */
@@ -141,6 +155,13 @@ public final class Sessions {
 
     /** A request held until its transaction is this thread's again. */
     private record Held(long id, Runnable request) {
+    }
+
+    /**
+     * A request that waits for an embedding version's coverage (slice 6 plan P-13): the transaction it begins, or -1;
+     * its wait; and what is done once that is over, given {@code ""} or why it was not met.
+     */
+    private record Covering(long txn, CoverageWait until, Scheduled late, Consumer<String> then) {
     }
 
     /** Where a session is in logging in (M6 plan §6.3): only {@code Hello} is heard until it is {@code IN}. */
@@ -171,6 +192,8 @@ public final class Sessions {
         final Map<Long, PriorityWork> working = new HashMap<>();
         /** Requests heard for one of those meanwhile, in order. */
         final Map<Long, ArrayDeque<Held>> held = new HashMap<>();
+        /** Requests that wait for an embedding version's coverage, by their numbers. */
+        final Map<Long, Covering> covering = new HashMap<>();
         /** Micro-commits sent and not ended: counted down from the threads that end them. */
         final AtomicInteger streaming = new AtomicInteger();
     }
@@ -198,6 +221,9 @@ public final class Sessions {
     private final PeerSender<Audited> audited;
     private final PeerSender<PriorityList> priorities;
     private final Sender<RunPriority> priority;
+    private final Sender<RunTake> takes;
+    private final PeerSender<WorkList> works;
+    private final PeerSender<CoverageFound> coverages;
     private final PeerSender<IdBlock> blocks;
     private final PeerSender<Refused> refused;
     private final PeerSender<Streamed> streamed;
@@ -224,7 +250,11 @@ public final class Sessions {
                     PeerSender<Challenge> challenges, PeerSender<Welcome> welcomes, @Local Logins logins,
                     @Local ShardVerifiers verifiers, @Local SecretEntropy entropy, @Local Auth auth,
                     @Local Timer timer, Sender<Wake> wakes, PeerSender<Audited> audited,
-                    PeerSender<PriorityList> priorities, Sender<RunPriority> priority) {
+                    PeerSender<PriorityList> priorities, Sender<RunPriority> priority, Sender<RunTake> takes,
+                    PeerSender<WorkList> works, PeerSender<CoverageFound> coverages) {
+        this.takes = takes;
+        this.works = works;
+        this.coverages = coverages;
         this.priorities = priorities;
         this.priority = priority;
         this.audited = audited;
@@ -582,6 +612,8 @@ public final class Sessions {
     }
 
     private static void end(Session s) {
+        s.covering.values().forEach(Sessions::giveUp);
+        s.covering.clear();
         s.cursors.values().forEach(Cursor::close);
         s.busy.forEach(s.txns::remove);             // closed when their query's reply comes
         s.working.keySet().forEach(s.txns::remove); // and these when their call's does
@@ -618,15 +650,17 @@ public final class Sessions {
         if (later(from, b.id(), b.txn(), () -> begin(b, from))) {
             return;
         }
+        if (b.covering() != null) {
+            beginCovering(b, from);
+            return;
+        }
         if (b.priority()) {
             beginPriority(b, from);
             return;
         }
         answer(from, b.id(), began, () -> {
             Session s = session(from);
-            if (s.txns.containsKey(b.txn())) {
-                throw new EngineException("transaction " + b.txn() + " is already open in this session");
-            }
+            free(s, b.txn());
             Txn t = begin(engine(from), b);
             s.txns.put(b.txn(), t);
             return new Began(b.id(), Specs.stamp(t.snapshot()));
@@ -647,12 +681,70 @@ public final class Sessions {
         return t;
     }
 
+    private static void free(Session s, long txn) {
+        if (s.txns.containsKey(txn) || s.covering.values().stream().anyMatch(c -> c.txn() == txn)) {
+            throw new EngineException("transaction " + txn + " is already open in this session");
+        }
+    }
+
+    /** Begins {@code b} once the version it names is covered to now: the snapshot is taken after, as in process. */
+    private void beginCovering(Begin b, Peer from) {
+        Begin after = new Begin(b.id(), b.within(), b.txn(), b.isolation(), b.floor(), b.trustedSnapshot(), b.trusted(),
+                b.priority(), b.claims(), null);
+        CoverageWait wait;
+        try {
+            Session s = session(from);
+            free(s, b.txn());
+            wait = shard.covering(Specs.options(b), engine(from).role());
+        } catch (RuntimeException e) {
+            refused.send(from, Specs.refused(b.id(), e));
+            return;
+        }
+        await(from, b.id(), b.txn(), b.within(), wait, why -> {
+            if (why.isEmpty()) {
+                begin(after, from);
+            } else {
+                refused.send(from, Specs.refused(b.id(), new EngineException(why)));
+            }
+        });
+    }
+
+    /**
+     * Does {@code then} once {@code wait} is over: now if it is {@code null}, or else when a {@link CoverageDue} says so. It is
+     * given up on after the engine's wait limit, or a little before the client's own ends, so that the client hears why.
+     */
+    private void await(Peer from, long id, long txn, long within, CoverageWait wait, Consumer<String> then) {
+        if (wait == null) {
+            then.accept("");
+            return;
+        }
+        long most = Math.max(1, Math.min(shard.settings().waitMillis(), within - within / 10));
+        CoverageDue due = new CoverageDue(from, id);
+        session(from).covering.put(id, new Covering(txn, wait,
+                timer.after(java.time.Duration.ofMillis(most), CoverageDue.TOPIC, due), then));
+        wait.whenOver(() -> timer.after(java.time.Duration.ofNanos(1), CoverageDue.TOPIC, due));
+    }
+
+    /** A wait for a coverage is over, or has lasted as long as it may. */
+    @Subscribe(capacity = MAILBOX)
+    public void coverageDue(CoverageDue d) {
+        Session s = sessions.get(d.peer());
+        Covering c = s == null ? null : s.covering.remove(d.id());
+        if (c != null) {
+            c.late().cancel();
+            c.then().accept(c.until().end());
+        }
+    }
+
+    private static void giveUp(Covering c) {
+        c.late().cancel();
+        c.until().end();
+    }
+
     private void beginPriority(Begin b, Peer from) {
         try {
             Session s = session(from);
-            if (s.txns.containsKey(b.txn())) {
-                throw new EngineException("transaction " + b.txn() + " is already open in this session");
-            }
+            free(s, b.txn());
             ShardEngine as = engine(from);
             s.priority.add(b.txn());
             work(from, s, b.id(), b.txn(), PriorityWork.begin(() -> begin(as, b),
@@ -804,8 +896,8 @@ public final class Sessions {
 
     /**
      * A micro-commit (C-10): its writes applied to a transaction at the engine's snapshot now, or at the snapshot it
-     * carries if the shard has applied it ({@link Shard#beginApplied}), each a write of its whole row or a delete, and
-     * committed by its key, its outcome sent when it ends. One past the session's limit in flight is refused (C-12).
+     * carries if the shard has applied it ({@link Shard#beginApplied}), each a write of its whole row, a delete or a
+     * vector, and committed by its key, its outcome sent when it ends. One past the session's limit in flight is refused (C-12).
      * The key is the client's, so a resend after a lost link is answered with the first outcome.
      */
     @Subscribe(capacity = MAILBOX)
@@ -831,7 +923,10 @@ public final class Sessions {
             ShardEngine as = engine(from);
             t = shard.beginApplied(at, as.role());
             for (WriteSpec w : s.writes()) {
-                if (w.row() == null) {
+                if (w.vector() != null) {
+                    Shard.write(t, new dev.vexelray.knowledge.api.Write(w.table(), Specs.id(w.rowId()), null,
+                            Specs.vector(w.vector())));
+                } else if (w.row() == null) {
                     t.delete(w.table(), Specs.id(w.rowId()));
                 } else {
                     t.update(w.table(), idOf(from, w.table(), w.rowId()), row(from, w.table(), w.row()));
@@ -873,6 +968,14 @@ public final class Sessions {
             held.add(new Held(a.id(), () -> abandon(a, from)));
             return;
         }
+        of.covering.entrySet().removeIf(e -> {
+            if (e.getValue().txn() != a.txn()) {
+                return false;
+            }
+            giveUp(e.getValue());
+            refused.send(from, new Refused(e.getKey(), Specs.REFUSED, "the transaction was abandoned", null));
+            return true;
+        });
         answer(from, a.id(), done, () -> {
             Session s = session(from);
             s.priority.remove(a.txn());
@@ -1260,7 +1363,49 @@ public final class Sessions {
         if (later(from, () -> alter(a, from))) {
             return;
         }
-        answer(from, a.id(), ended, () -> new Ended(a.id(), Specs.outcome(engine(from).ddl(Specs.ddl(a)))));
+        Ddl ddl;
+        CoverageWait filling;
+        try {
+            ddl = Specs.ddl(a);
+            filling = shard.filling(ddl, engine(from).role());
+        } catch (RuntimeException e) {
+            refused.send(from, Specs.refused(a.id(), e));
+            return;
+        }
+        await(from, a.id(), -1, a.within(), filling, why -> answer(from, a.id(), ended, () ->
+                new Ended(a.id(), Specs.outcome(why.isEmpty() ? engine(from).ddl(ddl)
+                        : new Outcome.ConstraintViolated(why)))));
+    }
+
+    /** Hands out embedding work, on the job pool (slice 6 plan §6.8). */
+    @Subscribe(capacity = MAILBOX)
+    public void takeWork(TakeWork w, Peer from) {
+        if (later(from, () -> takeWork(w, from))) {
+            return;
+        }
+        try {
+            takes.send(new RunTake(from, w.id(), engine(from).role(), w.space(), w.n()));
+        } catch (RuntimeException e) {
+            refused.send(from, Specs.refused(w.id(), e));
+        }
+    }
+
+    /** Work handed out, for its client. If that is gone, the work comes round again when its lease ends. */
+    @Subscribe(capacity = MAILBOX)
+    public void taken(TakeRan r) {
+        if (r.refused() != null) {
+            refused.send(r.peer(), r.refused());
+        } else {
+            works.send(r.peer(), r.work());
+        }
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void askCoverage(AskCoverage c, Peer from) {
+        if (later(from, () -> askCoverage(c, from))) {
+            return;
+        }
+        answer(from, c.id(), coverages, () -> Specs.coverage(c.id(), engine(from).coverage(c.space())));
     }
 
     @Subscribe(capacity = MAILBOX)

@@ -160,7 +160,8 @@ final class AccessTest {
                 if (r.nextBoolean()) {
                     to.add(names.get(r.nextInt(n)));
                 }
-                Action action = Action.values()[r.nextInt(Action.values().length)];
+                List<Action> of = java.util.Arrays.stream(Action.values()).filter(a -> a != Action.EMBED).toList();
+                Action action = of.get(r.nextInt(of.size()));       // EMBED has no policies
                 String using = action == Action.INSERT ? null : "(> a 0)";
                 String check = action == Action.INSERT ? "(> a 0)" : null;
                 List<Policy> on = policies.computeIfAbsent(table, k -> new ArrayList<>());

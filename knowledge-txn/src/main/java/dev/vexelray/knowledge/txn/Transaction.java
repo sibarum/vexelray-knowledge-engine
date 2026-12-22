@@ -977,9 +977,24 @@ final class Transaction implements Txn {
             if (a != null) {
                 a.require(Action.SELECT, table, space.sources());
             }
-            requires(Action.UPDATE, seen(table, at), at);
+            embeds(seen(table, at), at);
         }
         return space;
+    }
+
+    /** Refuses a write of {@code t}'s entities' vectors without {@code EMBED} or {@code UPDATE} on it (P-12). */
+    private void embeds(Catalog.Table t, Timestamp at) {
+        Access a = access(at);
+        if (a != null) {
+            a.requireEmbed(t.def().name());
+        }
+    }
+
+    /** Whether its role may write entity {@code id}'s vector: by {@code EMBED} where it sees the row, by {@code UPDATE} where it may update it. */
+    private boolean embeddable(Catalog.Table t, Id id, Row row, Timestamp at) {
+        Access a = access(at);
+        return a == null || a.may(Action.EMBED, t.def().name()) && passes(t, id, row, Action.SELECT, at)
+                || a.may(Action.UPDATE, t.def().name()) && passes(t, id, row, Action.UPDATE, at);
     }
 
     /**
@@ -992,7 +1007,7 @@ final class Transaction implements Txn {
         TableDef def = on.entity().def();
         Row row = current(on.entity(), id, at);
         if (row == null || !passes(on.entity(), id, row, Action.SELECT, at)
-                || !passes(on.entity(), id, row, Action.UPDATE, at)) {
+                || !embeddable(on.entity(), id, row, at)) {
             return null;
         }
         Row vector = current(on.vectors(), id, at);
@@ -1005,11 +1020,18 @@ final class Transaction implements Txn {
                 Vectors.digest(space, def, row, null));
     }
 
+    /** The bytes {@code w}'s sources take, encoded. */
+    int size(EmbeddingDef space, dev.vexelray.knowledge.api.vector.EmbedWork w) {
+        TableDef def = seen(w.table(), statement()).def();
+        return dev.vexelray.knowledge.encoding.RowCodec.encode(space.sources().stream()
+                .map(s -> def.columns().get(def.columnIndex(s)).type()).toList(), w.sources()).length;
+    }
+
     private void embedding(String table, Id id, String key, Vec vec, String instruction, Long token) {
         Timestamp at = statement();
         SpaceOn on = spaceOn(table, key, at);
         EmbeddingDef space = on.space();
-        requires(Action.UPDATE, on.entity(), at);
+        embeds(on.entity(), at);
         if (space.state() == EmbeddingState.RETIRED) {
             throw new EngineException("embedding " + key + " is retired");
         }
@@ -1021,7 +1043,7 @@ final class Transaction implements Txn {
             throw new EngineException(id + " is not a " + table);
         }
         Row row = current(on.entity(), id, at);
-        boolean there = row != null && passes(on.entity(), id, row, Action.UPDATE, at);
+        boolean there = row != null && embeddable(on.entity(), id, row, at);
         if (token != null) {
             if (row != null) {
                 conditional.add(new Conditional(key, space.tables().indexOf(table), rowKey(on.entity(), id, at), token));
@@ -1047,9 +1069,9 @@ final class Transaction implements Txn {
     private void unembedding(String table, Id id, String key) {
         Timestamp at = statement();
         SpaceOn on = spaceOn(table, key, at);
-        requires(Action.UPDATE, on.entity(), at);
+        embeds(on.entity(), at);
         Row of = current(on.entity(), id, at);
-        if (of == null || passes(on.entity(), id, of, Action.UPDATE, at)) {
+        if (of == null || embeddable(on.entity(), id, of, at)) {
             deleteRow(on.vectors(), id, at);
         }
     }
@@ -1069,12 +1091,7 @@ final class Transaction implements Txn {
     public Optional<EmbeddingDef> embedding(String name) {
         Timestamp at = statement();
         Access a = access(at);
-        Catalog.Schema s = a == null ? schema(at) : a.visible();
-        if (name.indexOf('@') >= 0) {
-            return s.embedding(name);
-        }
-        return s.embeddings().values().stream()
-                .filter(e -> e.base().equals(name) && e.state() == EmbeddingState.DEFAULT).findFirst();
+        return Shard.space(a == null ? schema(at) : a.visible(), name);
     }
 
     // ---- entities ----
@@ -1281,6 +1298,11 @@ final class Transaction implements Txn {
                 VectorIndexes.Hits hits = shard.vectors.search(vectors, metric, query, beam, at, seen, own);
                 alive();
                 return hits;
+            }
+
+            @Override
+            public Timestamp covered(EmbeddingDef space) {
+                return shard.coverages.at(space, at);
             }
 
             @Override

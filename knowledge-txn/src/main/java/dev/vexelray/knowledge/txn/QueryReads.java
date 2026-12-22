@@ -62,6 +62,21 @@ public interface QueryReads {
     }
 
     /**
+     * The timestamp the asynchronous version {@code space} is known to be covered to at the statement's snapshot: an
+     * entity without its current vector there was changed after it. {@link Timestamp#ZERO} if nothing is known, and
+     * {@code null} for a version whose coverage is not followed.
+     */
+    default Timestamp covered(dev.vexelray.knowledge.api.EmbeddingDef space) {
+        return null;
+    }
+
+    /** The digest a vector of {@code space} has if it is of {@code row}'s sources, an entity of {@code entity}. */
+    static long digest(dev.vexelray.knowledge.api.EmbeddingDef space, dev.vexelray.knowledge.api.TableDef entity, Row row,
+                       String instruction) {
+        return Vectors.digest(space, entity, row, instruction);
+    }
+
+    /**
      * What the statement's role may do at its snapshot, which the planner checks each name and column against (M6
      * plan §6.4); {@code null} for {@code $owner}, which may do everything.
      */

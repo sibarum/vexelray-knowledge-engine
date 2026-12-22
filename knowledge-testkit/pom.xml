@@ -22,6 +22,12 @@
             <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-shard</artifactId>
         </dependency>
+        <!-- The Embedder, which works on any engine: its suites run on every host. -->
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-client</artifactId>
+            <scope>test</scope>
+        </dependency>
         <!-- On the test classpath only, so it compiles the test entities (slice 2 §7.2); never a runtime dependency. -->
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>

@@ -45,6 +45,8 @@ public record Policy(String table, String name, Action action, String using, Str
                     throw new IllegalArgumentException(what + " has a CHECK predicate and no USING");
                 }
             }
+            case EMBED -> throw new IllegalArgumentException(what + ": EMBED has no policies of its own, and reaches the"
+                    + " rows SELECT's allow");
             case UPDATE -> {
                 if (using == null) {
                     throw new IllegalArgumentException(what + " has a USING predicate");

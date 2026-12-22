@@ -30,6 +30,9 @@ import dev.vexelray.knowledge.api.query.QueryTooLarge;
 import dev.vexelray.knowledge.api.query.Rel;
 import dev.vexelray.knowledge.api.vector.ElementType;
 import dev.vexelray.knowledge.api.vector.EmbeddingState;
+import dev.vexelray.knowledge.api.Write;
+import dev.vexelray.knowledge.api.vector.CoverageInfo;
+import dev.vexelray.knowledge.api.vector.EmbedWork;
 import dev.vexelray.knowledge.api.vector.Embedded;
 import dev.vexelray.knowledge.api.vector.ScoreMode;
 import dev.vexelray.knowledge.api.vector.Vec;
@@ -290,7 +293,7 @@ public final class Specs {
     /** A begin, as a request, with the client's read-your-writes floor. */
     public static Begin begin(long id, long within, long txn, TxnOptions o, Timestamp floor) {
         return new Begin(id, within, txn, o.isolation().name(), stamp(floor), stamp(o.trustedSnapshot()), o.trusted(),
-                o.priority(), o.claims().stream().map(Specs::claim).toList());
+                o.priority(), o.claims().stream().map(Specs::claim).toList(), o.covering());
     }
 
     public static ClaimSpec claim(Claim c) {
@@ -318,7 +321,7 @@ public final class Specs {
     /** The options a begin asks for. */
     public static TxnOptions options(Begin b) {
         return new TxnOptions(Isolation.valueOf(b.isolation()), timestamp(b.trustedSnapshot()), b.trusted(),
-                b.priority(), b.claims().stream().map(Specs::claim).toList());
+                b.priority(), b.claims().stream().map(Specs::claim).toList(), b.covering());
     }
 
     /**
@@ -484,6 +487,37 @@ public final class Specs {
                     : new WriteRefused(outcome(r.outcome()));
             default -> new EngineException(r.message());
         };
+    }
+
+    /**
+     * One write of a micro-commit. {@code types} are its table's columns', by its name; asked for only when it writes a row.
+     */
+    public static WriteSpec write(Write w, java.util.function.Function<String, List<ColumnType>> types) {
+        Write.Vector v = w.vector();
+        return new WriteSpec(w.table(), id(w.id()), w.row() == null ? null : row(types.apply(w.table()), w.row()),
+                v == null ? null : new VectorSpec(v.space(), vec(v.vec()), v.instruction(), v.token()));
+    }
+
+    /** The vector a micro-commit's write carries, or null. */
+    public static Write.Vector vector(VectorSpec v) {
+        return v == null ? null : new Write.Vector(v.space(), vec(v.vec()), v.instruction(), v.token());
+    }
+
+    /** An entity to embed, its sources of these {@code types}. */
+    public static WorkSpec work(EmbedWork w, List<ColumnType> types) {
+        return new WorkSpec(w.table(), id(w.id()), row(types, w.sources()), w.token());
+    }
+
+    public static EmbedWork work(WorkSpec w) {
+        return new EmbedWork(w.table(), id(w.rowId()), row(w.sources()), w.token());
+    }
+
+    public static CoverageFound coverage(long id, CoverageInfo c) {
+        return new CoverageFound(id, c.space(), stamp(c.covered()), stamp(c.position()), c.pending(), c.scanning());
+    }
+
+    public static CoverageInfo coverage(CoverageFound c) {
+        return new CoverageInfo(c.space(), timestamp(c.covered()), timestamp(c.position()), c.pending(), c.scanning());
     }
 
     /** The query's IR, in its own codec. */

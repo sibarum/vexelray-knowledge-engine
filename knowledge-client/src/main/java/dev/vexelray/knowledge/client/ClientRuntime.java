@@ -54,6 +54,10 @@ import dev.vexelray.knowledge.wire.Unsubscribe;
 import dev.vexelray.knowledge.wire.Update;
 import dev.vexelray.knowledge.wire.Vector;
 import dev.vexelray.knowledge.wire.VectorFound;
+import dev.vexelray.knowledge.wire.AskCoverage;
+import dev.vexelray.knowledge.wire.CoverageFound;
+import dev.vexelray.knowledge.wire.TakeWork;
+import dev.vexelray.knowledge.wire.WorkList;
 import dev.vexelray.knowledge.wire.Watermark;
 import dev.vexelray.runtime.api.Connect;
 import dev.vexelray.runtime.api.VexelRuntime;
@@ -69,10 +73,10 @@ import dev.vexelray.runtime.api.VexelRuntime;
                 Delete.class, Reparent.class, Embed.class, Unembed.class, Vector.class, SpaceAt.class, Scan.class,
                 ScanIndex.class, ScanUnder.class, Query.class, NextPage.class, CloseCursor.class, Explain.class,
                 Alter.class, Register.class, Describe.class, Ids.class, Settle.class, Stream.class, Subscribe.class,
-                Unsubscribe.class, Priorities.class, EndPriority.class},
+                Unsubscribe.class, Priorities.class, EndPriority.class, TakeWork.class, AskCoverage.class},
         down = {Challenge.class, Welcome.class, Inspected.class, Audited.class, Done.class, Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class,
                 Ended.class, Described.class, IdBlock.class, Streamed.class, Refused.class, Changes.class, Watermark.class,
-                FeedLost.class, PriorityList.class})
+                FeedLost.class, PriorityList.class, WorkList.class, CoverageFound.class})
 public final class ClientRuntime {
 
     private ClientRuntime() {

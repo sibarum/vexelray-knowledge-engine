@@ -56,6 +56,12 @@ public record ShardSettings(PhysicalClock clock, StoreConfig store, SequencerCon
                 waitMillis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority, embed);
     }
 
+    /** The same, waiting at most {@code millis} for what a call waits for. */
+    public ShardSettings withWait(long millis) {
+        return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
+                millis, audit, maxRows, indexes, vectorIndexes, checkpoints, feeds, securityAudit, priority, embed);
+    }
+
     /** The same with retention R, in microseconds. */
     public ShardSettings withRetention(long retentionMicros) {
         return new ShardSettings(clock, store, sequencer, maxOffsetMicros, retentionMicros, generatorId,
