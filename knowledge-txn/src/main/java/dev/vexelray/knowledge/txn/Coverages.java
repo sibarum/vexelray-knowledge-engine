@@ -123,7 +123,7 @@ final class Coverages {
     }
 
     Catalog.Schema schema(Timestamp at) throws IOException {
-        return shard.catalog.at(shard.store, at);
+        return shard.catalog.at(at);
     }
 
     VersionStore store() {

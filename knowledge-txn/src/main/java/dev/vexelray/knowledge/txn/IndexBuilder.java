@@ -173,7 +173,7 @@ final class IndexBuilder {
             return false;
         }
         awaitingRead = false;
-        Catalog.Schema s = shard.catalog.at(shard.store, now);
+        Catalog.Schema s = shard.catalog.at(now);
         for (Catalog.Table t : s.byId().values()) {
             for (String name : t.building()) {
                 if (!builds.containsKey(id(t.id(), name))) {

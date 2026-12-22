@@ -191,7 +191,7 @@ try (Txn t = engine.begin(TxnOptions.snapshot())) {
   the first bad checksum or short record, which is a torn tail and is truncated.
 - **Memtable:** a concurrent skip list keyed by version key. One writer (the sequencer), any number of readers.
 - **Segments:** immutable sorted files of blocks with a block index and footer (format version, checksum). Bloom
-  filters are later.
+  filters were left for later; format 2 has them (slice 6 plan §6.11).
 - **Manifest:** the live segments and the log position they cover, replaced by write-temp, force, atomic rename.
 - **Flush:** a full memtable becomes immutable, a new one takes writes, the flusher writes a segment and the
   manifest, and log segments wholly covered are deleted.

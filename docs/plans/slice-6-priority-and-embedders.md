@@ -3,7 +3,8 @@
 Status: **ruled 2026-12-21:** drafted and its decisions ruled as recommended by the author the same day (§4). W0
 (the proofs), W1 (claims in the sequencer), W2 (priority transactions in process), W3 (over the wire, as a role), W4
 (coverage, embedding work and conditional vectors, in process), W5 (waiting for coverage, `EMBED`, the same over the
-wire, and the `Embedder`) and W6 (native, and the embedding numbers, §6.10) are done; next is W7. This is the second half of M7 in
+wire, and the `Embedder`) and W6 (native, and the embedding numbers, §6.10) are done, and so is the fix of the slowdown W6 found (§6.11);
+next is W7. This is the second half of M7 in
 [architecture.md](../architecture.md) §15, and with it the MVP (M0 to M7) is built. What is built, the decisions it
 needs, the order to build it in, and how each step is shown to be done.
 
@@ -524,9 +525,45 @@ while (running) {
     that a segment does not hold a key.
   - A micro-commit makes several such calls, and a session with a role makes many more (§6.9), so TCP suffers most.
   - No test saw it, because `StreamThroughputTest` and the others stay inside one 64 MiB memtable.
-  - **Not fixed here.** It is on the path of every read and of access control, so it is a change of its own, for the
-    author to place. The two parts: know the current version of the catalog without a scan, and keep a point read
-    from touching segments that cannot hold its key.
+  - **Fixed since:** §6.11.
+
+### 6.11 Reads once a store has segments
+
+**As built** (2026-12-22), before W7, by the author's choice. Three parts:
+
+- **The catalog is found without reading it.** `VersionStore.follow` notes when some objects change, as commits are
+  applied (`Changes`). `Catalog` and `SecurityCatalog` keep each decoded state by the change that made it, so a snapshot
+  finds its state by the newest change at or below it. A state not kept is read *at that change*, never at the caller's
+  time, so it cannot hold half of a commit being applied. The last 1,024 changes are kept; a snapshot older than those,
+  or than the opening, scans as before.
+- **Validation skips segments that hold nothing new.** The sequencer asks whether a key or range was written *after the
+  snapshot* (`newestTimestampAfter`, `newestTimestampInAfter`). A segment whose newest timestamp is not after it is not
+  read, so a commit on a recent snapshot reads no file to be judged.
+- **Segment format 2** adds to the index the segment's newest timestamp and, for each block, a Bloom filter over its keys
+  (10 bits a key, 7 probes). A point read skips a segment that can hold nothing newer than what it has found, and a
+  block whose filter refuses the key. Format 1 still reads, without skipping, until a compaction takes it.
+- **The trap:** a newer segment does not always hold the newer version, because an index build writes entries at its
+  snapshot, below commits already flushed. So skipping goes by timestamps, never by a segment's place in the list.
+- **Shown by.** `FlushedReadsTest`: 100 commits as a role read no block, before and after a restart, and old snapshots
+  keep their schema and grants. `VersionStoreTest` and `SegmentFileTest` check the new reads against the model, in both
+  formats. Six planted faults were each caught, one of them only after its test was made stricter.
+- **Measured** by `EmbedThroughputTest` with 192 MiB written, median of seven rounds, against the commit before on the
+  same machine:
+
+  | | In process | Client, in-VM | Client, loopback TCP |
+  |---|---|---|---|
+  | the stream, commits/s | 3,243 → 37,397 | 2,316 → 29,483 | 619 → 16,914 |
+  | vectors/s | 2,742 → 17,369 | 2,001 → 14,442 | 852 → 10,976 |
+
+  The stream runs as fast as it does in the memtable. Single rounds, each under a tenth of a second, still vary: the
+  slowest for vectors were 3,325, 6,150 and 9,493. An edit is still covered in a median of about 4 ms.
+- **A test made less dependent on the machine.** `UpgradeTest` failed once in a full build: 34 writes fitted into the
+  upgrade, and it wants more than 50. Twelve runs of each build, idle and with every core busy, did not show it again
+  and gave about as many writes before this change as after (118 to 138, and 94 to 154, when busy). It now waits for
+  the writes.
+- **Left: no block is cached.** Filling a version reads each document three or four times, and each time reads and
+  checks its block, so vectors in process reach about two thirds of their rate in the memtable. A cache would need a
+  size, which is the author's to set. A scan of a range (a unique check, for one) still reads a block of every segment.
 
 ---
 

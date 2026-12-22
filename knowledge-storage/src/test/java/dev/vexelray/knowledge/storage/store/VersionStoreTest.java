@@ -116,6 +116,118 @@ final class VersionStoreTest {
             assertArrayEquals(Model.get(commits, o, k, at), store.get(o, k, at), o + ":" + Arrays.toString(k) + " at " + at);
         }
         assertEquals(Model.state(commits, at), Model.state(store, at), "state at " + at);
+        for (int q = 0; q < 5; q++) {
+            int o = Model.OBJECTS[r.nextInt(3)];
+            byte[] k = Model.KEYS.get(r.nextInt(Model.KEYS.size()));
+            // GC may drop a tombstone at or below the horizon, so only what is above one is certain.
+            Timestamp since = Timestamp.max(at.equals(Timestamp.MAX) ? horizon : at, horizon);
+            assertEquals(newestAfter(commits, o, k, null, since), store.newestTimestampAfter(o, k, since));
+            byte[] to = Model.KEYS.get(r.nextInt(Model.KEYS.size()));
+            if (Arrays.compareUnsigned(k, to) < 0) {
+                assertEquals(newestAfter(commits, o, k, to, since), store.newestTimestampInAfter(o, k, to, since));
+            }
+        }
+    }
+
+    /** By brute force: the newest write after {@code since} of {@code from}, or of the range up to {@code to}. */
+    static Timestamp newestAfter(List<CommitRecord> commits, int o, byte[] from, byte[] to, Timestamp since) {
+        Timestamp newest = null;
+        for (CommitRecord c : commits) {
+            for (CommitRecord.Write w : c.writes()) {
+                boolean in = to == null ? Arrays.equals(w.key(), from)
+                        : Arrays.compareUnsigned(w.key(), from) >= 0 && Arrays.compareUnsigned(w.key(), to) < 0;
+                if (w.objectId() == o && in && c.commitTs().isAfter(since)
+                        && (newest == null || c.commitTs().isAfter(newest))) {
+                    newest = c.commitTs();
+                }
+            }
+        }
+        return newest;
+    }
+
+    static void flushed(VersionStore store, long at, byte... keyAndValue) throws IOException {
+        commit(store, List.of(new CommitRecord(at, Timestamp.ofMicros(at), null,
+                List.of(new CommitRecord.Write(1, new byte[] {keyAndValue[0]}, new byte[] {keyAndValue[1]})))));
+        store.freeze();
+        store.flushStep();
+    }
+
+    /** Validation against a snapshot at or after everything flushed reads no file; against an older one, it does. */
+    @Test
+    void askingWhatChangedAfterARecentSnapshotReadsNoSegment() throws IOException {
+        VersionStore store = VersionStore.open(new FaultyFileIO(), SMALL);
+        flushed(store, 10, (byte) 1, (byte) 1);
+        flushed(store, 20, (byte) 1, (byte) 2);
+        long before = store.blocksRead();
+        assertNull(store.newestTimestampAfter(1, new byte[] {1}, Timestamp.ofMicros(20)));
+        assertNull(store.newestTimestampInAfter(1, new byte[0], null, Timestamp.ofMicros(20)));
+        assertEquals(before, store.blocksRead());
+        assertEquals(Timestamp.ofMicros(20), store.newestTimestampAfter(1, new byte[] {1}, Timestamp.ofMicros(19)));
+        assertEquals(Timestamp.ofMicros(20), store.newestTimestampInAfter(1, new byte[0], null, Timestamp.ofMicros(19)));
+        assertEquals(before + 2, store.blocksRead(), "the newer segment each time, and not the older");
+    }
+
+    /**
+     * An index build writes its entries at its snapshot, below commits already flushed: a newer segment may hold the
+     * older version.
+     */
+    @Test
+    void aVersionAppliedLateDoesNotHideANewerOneInAnOlderSegment() throws IOException {
+        VersionStore store = VersionStore.open(new FaultyFileIO(), SMALL);
+        flushed(store, 20, (byte) 1, (byte) 2);
+        flushed(store, 10, (byte) 1, (byte) 1);
+        assertArrayEquals(new byte[] {2}, store.get(1, new byte[] {1}, Timestamp.MAX));
+        assertArrayEquals(new byte[] {1}, store.get(1, new byte[] {1}, Timestamp.ofMicros(15)));
+    }
+
+    /** At any time after following began, the objects read the same at {@code asOf(S)} as at S, and never at less. */
+    @Test
+    void followedObjectsReadTheSameAsOfTheirLastChange() throws IOException {
+        Random r = new Random(115);
+        for (int run = 0; run < 30; run++) {
+            FileIO io = new FaultyFileIO();
+            VersionStore store = VersionStore.open(io, SMALL);
+            Changes changes = store.follow(1, 2);
+            assertEquals(Timestamp.ZERO, changes.asOf(Timestamp.MAX));
+            List<CommitRecord> commits = new ArrayList<>();
+            Timestamp began = Timestamp.ZERO;
+            for (long txn = 0; txn < 150; txn++) {
+                CommitRecord c = Model.commit(r, txn, Timestamp.ofMicros(10 + 10 * txn));
+                commit(store, List.of(c));
+                commits.add(c);
+                if (r.nextInt(10) == 0) {
+                    store.flushStep();
+                }
+                if (r.nextInt(40) == 0) {
+                    store.close();
+                    store = VersionStore.open(io, SMALL);
+                    changes = store.follow(1, 2);
+                    began = changes.asOf(Timestamp.MAX);
+                }
+                Timestamp at = Timestamp.ofMicros(r.nextInt((int) (15 + 10 * txn)));
+                Timestamp newest = null;
+                for (CommitRecord x : commits) {
+                    if (!x.commitTs().isAfter(at) && x.writes().stream().anyMatch(w -> w.objectId() != 3)) {
+                        newest = x.commitTs();
+                    }
+                }
+                newest = newest == null ? Timestamp.ZERO : newest;
+                assertEquals(at.isBefore(began) ? null : newest, changes.asOf(at), "at " + at);
+            }
+            store.close();
+        }
+    }
+
+    @Test
+    void changesForgetTheOldestAndGiveUpOnOneOutOfOrder() {
+        Changes c = new Changes(new int[] {1}, Timestamp.ofMicros(1));
+        for (int i = 2; i <= Changes.KEPT + 10; i++) {
+            c.note(Timestamp.ofMicros(i));
+        }
+        assertNull(c.asOf(Timestamp.ofMicros(10)));
+        assertEquals(Timestamp.ofMicros(11), c.asOf(Timestamp.ofMicros(11)));
+        c.note(Timestamp.ofMicros(500));
+        assertNull(c.asOf(Timestamp.MAX), "a change below one noted: nothing can be said any more");
     }
 
     @Test

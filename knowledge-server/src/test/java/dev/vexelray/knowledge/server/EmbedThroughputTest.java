@@ -188,9 +188,10 @@ final class EmbedThroughputTest {
         }
     }
 
+    /** The slowest and the fastest round, and the median: a round is under a tenth of a second, so one stall shows. */
     static String range(List<Double> rates) {
-        return String.format("%,.0f to %,.0f", rates.stream().mapToDouble(r -> r).min().orElseThrow(),
-                rates.stream().mapToDouble(r -> r).max().orElseThrow());
+        double[] r = rates.stream().mapToDouble(x -> x).sorted().toArray();
+        return String.format("%,.0f to %,.0f (median %,.0f)", r[0], r[r.length - 1], r[r.length / 2]);
     }
 
     @Test

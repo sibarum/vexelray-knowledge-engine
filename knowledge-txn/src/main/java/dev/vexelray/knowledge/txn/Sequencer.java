@@ -557,7 +557,7 @@ public final class Sequencer {
         if (r.snapshot() != null) {
             Timestamp winner = null;
             for (ClaimRequest.Want w : r.wants()) {
-                Timestamp newest = newest(w.item(), accepted);
+                Timestamp newest = newest(w.item(), r.snapshot(), accepted);
                 if (newest != null && newest.isAfter(r.snapshot())) {
                     rows.add(describe(w.item()));
                     winner = latest(winner, newest);
@@ -587,15 +587,19 @@ public final class Sequencer {
         };
     }
 
-    /** The newest version of anything {@code item} covers: committed, in flight, or accepted earlier in the batch. */
-    private Timestamp newest(CommitRequest.ReadItem item, Map<CommitRequest.ObjectKey, Timestamp> accepted)
-            throws IOException {
+    /**
+     * The newest version of anything {@code item} covers, if one is after {@code snapshot}: committed, in flight, or
+     * accepted earlier in the batch. One at or below {@code snapshot} may be answered instead of {@code null}.
+     */
+    private Timestamp newest(CommitRequest.ReadItem item, Timestamp snapshot,
+                             Map<CommitRequest.ObjectKey, Timestamp> accepted) throws IOException {
         return switch (item) {
             case CommitRequest.KeyRead(int o, byte[] key) -> {
                 CommitRequest.ObjectKey k = new CommitRequest.ObjectKey(o, key);
-                yield latest(store.newestTimestamp(o, key), latest(inFlightKeys.get(k), accepted.get(k)));
+                yield latest(store.newestTimestampAfter(o, key, snapshot),
+                        latest(inFlightKeys.get(k), accepted.get(k)));
             }
-            case CommitRequest.RangeRead r -> latest(store.newestTimestampIn(r.objectId(), r.from(), r.to()),
+            case CommitRequest.RangeRead r -> latest(store.newestTimestampInAfter(r.objectId(), r.from(), r.to(), snapshot),
                     latest(newestIn(inFlightKeys, r), newestIn(accepted, r)));
         };
     }
@@ -632,7 +636,7 @@ public final class Sequencer {
             }
         }
         for (CommitRequest.ObjectKey k : keys) {
-            Timestamp newest = latest(store.newestTimestamp(k.objectId(), k.key()),
+            Timestamp newest = latest(store.newestTimestampAfter(k.objectId(), k.key(), c.snapshot()),
                     latest(inFlightKeys.get(k), accepted.get(k)));
             if (newest != null && newest.isAfter(c.snapshot())) {
                 rows.add(describer.describe(k.objectId(), k.key()));
@@ -642,7 +646,7 @@ public final class Sequencer {
         // A range guard (the model's guarded): any version in the range after the snapshot, committed, in flight or
         // accepted earlier in the batch.
         for (CommitRequest.RangeRead r : ranges) {
-            Timestamp newest = newest(r, accepted);
+            Timestamp newest = newest(r, c.snapshot(), accepted);
             if (newest != null && newest.isAfter(c.snapshot())) {
                 rows.add(describe(r));
                 winner = latest(winner, newest);

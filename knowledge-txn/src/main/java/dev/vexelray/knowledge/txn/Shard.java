@@ -61,8 +61,8 @@ public final class Shard implements AutoCloseable {
 
     final VersionStore store;
     final Sequencer sequencer;
-    final Catalog catalog = new Catalog();
-    final SecurityCatalog security = new SecurityCatalog();
+    final Catalog catalog;
+    final SecurityCatalog security;
     /** {@link Access} by role, schema and security state: both are cached by version, so identity is enough. */
     private final Map<Object, Access> accesses = new java.util.LinkedHashMap<>(16, 0.75f, true) {
         @Override
@@ -96,6 +96,8 @@ public final class Shard implements AutoCloseable {
                   Wakeup wakeup)
             throws IOException {
         this.store = store;
+        this.catalog = new Catalog(store);
+        this.security = new SecurityCatalog(store);
         this.sequencer = sequencer;
         this.generator = generator;
         this.hlc = hlc;
@@ -103,7 +105,7 @@ public final class Shard implements AutoCloseable {
         this.wakeup = wakeup;
         this.txnIds = new AtomicLong(hlc.current().wallMicros() << 4);
         this.recoveredTo = sequencer.appliedWatermark();
-        this.vectors = new VectorIndexes(this, catalog.at(store, Timestamp.MAX));
+        this.vectors = new VectorIndexes(this, catalog.at(Timestamp.MAX));
         this.coverages = new Coverages(this, settings.embed());
         this.feeds = new FeedLog(store, sequencer::appliedWatermark, settings.clock()::nowMicros, settings.feeds(),
                 recoveredTo);
@@ -821,7 +823,7 @@ public final class Shard implements AutoCloseable {
         awaitApplied(at);               // $sequence is not served: the commit writes it, so it conflicts if it changed
         int id;
         try {
-            id = catalog.nextId(store, at);
+            id = catalog.nextId(at);
         } catch (IOException e) {
             throw new EngineException("reading $sequence", e);
         }
@@ -1297,7 +1299,7 @@ public final class Shard implements AutoCloseable {
         serve(new CommitRequest.RangeRead(SystemObjects.GRAPH, new byte[0], null), at);
         serve(new CommitRequest.RangeRead(SystemObjects.EMBEDDING, new byte[0], null), at);
         try {
-            return catalog.at(store, at);
+            return catalog.at(at);
         } catch (IOException e) {
             throw new EngineException("reading the catalog at " + at, e);
         }
@@ -1309,7 +1311,7 @@ public final class Shard implements AutoCloseable {
             serve(new CommitRequest.RangeRead(object, new byte[0], null), at);
         }
         try {
-            return security.at(store, at);
+            return security.at(at);
         } catch (IOException e) {
             throw new EngineException("reading roles and grants at " + at, e);
         }
@@ -1514,7 +1516,7 @@ public final class Shard implements AutoCloseable {
     /** Names a key for a conflict: a table and a row's ID where it is one. */
     String describe(int objectId, byte[] key) {
         try {
-            Catalog.Schema s = catalog.at(store, Timestamp.MAX);
+            Catalog.Schema s = catalog.at(Timestamp.MAX);
             Catalog.Table t = s.byId().get(objectId);
             if (t != null) {
                 return t.def().name() + " " + Keys.decode(key).getLast();

@@ -19,7 +19,9 @@ import java.util.TreeSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Segments: round trips, seeks from anywhere, damage detected; and the merge iterator. */
 final class SegmentFileTest {
@@ -55,18 +57,86 @@ final class SegmentFileTest {
             for (int run = 0; run < 40; run++) {
                 List<Version> versions = randomSorted(r, 1 + r.nextInt(300));
                 long n = run + 1;
-                assertEquals(versions.size(), SegmentFile.write(io, n, versions.iterator(), 1 + r.nextInt(200)));
+                int format = 1 + r.nextInt(SegmentFile.FORMAT_VERSION);
+                assertEquals(versions.size(), SegmentFile.write(io, n, versions.iterator(), 1 + r.nextInt(200), format));
                 SegmentFile s = SegmentFile.open(io, n);
+                assertEquals(format == 1 ? Timestamp.MAX
+                        : versions.stream().map(Version::ts).max(Timestamp::compareTo).orElseThrow(), s.newest());
                 assertEquals(versions, drain(s.from(BEFORE_ALL)));
                 for (int q = 0; q < 50; q++) {
                     Version from = Version.seek(r.nextInt(5), Model.KEYS.get(r.nextInt(Model.KEYS.size())),
                             new Timestamp(r.nextInt(52), r.nextInt(2)));
                     List<Version> expected = versions.stream().filter(v -> Version.ORDER.compare(v, from) >= 0).toList();
                     assertEquals(expected, drain(s.from(from)), "from " + from);
+                    assertEquals(expected.stream().filter(v -> v.sameKey(from)).findFirst().orElse(null),
+                            s.version(from.objectId(), from.key(), from.ts()), "the version at " + from);
                 }
                 s.close();
             }
         }
+    }
+
+    /** A key's versions may fill many blocks, with others' before and after: each is found, from the block it is in. */
+    @Test
+    void aVersionIsFoundInWhicheverBlockItIs() throws IOException {
+        for (int format = 1; format <= SegmentFile.FORMAT_VERSION; format++) {
+            FaultyFileIO io = new FaultyFileIO();
+            List<Version> versions = new ArrayList<>();
+            for (byte k = 1; k <= 3; k++) {
+                for (int t = 60; t > 0; t -= 2) {
+                    versions.add(new Version(1, new byte[] {k}, Timestamp.ofMicros(t), new byte[] {k, (byte) t}));
+                }
+            }
+            SegmentFile.write(io, 1, versions.iterator(), 90, format);
+            SegmentFile s = SegmentFile.open(io, 1);
+            for (byte k = 0; k <= 4; k++) {
+                for (int t = 0; t <= 62; t++) {
+                    Version v = s.version(1, new byte[] {k}, Timestamp.ofMicros(t));
+                    int at = Math.min(60, t / 2 * 2);
+                    if (k == 0 || k == 4 || at == 0) {
+                        assertNull(v);
+                    } else {
+                        assertEquals(new Version(1, new byte[] {k}, Timestamp.ofMicros(at), new byte[] {k, (byte) at}), v);
+                    }
+                }
+            }
+        }
+    }
+
+    /** A present key reads one block; an absent one hardly ever reads any. */
+    @Test
+    void pointReadsOfAbsentKeysReadAlmostNoBlocks() throws IOException {
+        FaultyFileIO io = new FaultyFileIO();
+        List<Version> versions = new ArrayList<>();
+        int n = 20_000;
+        for (int i = 0; i < n; i++) {
+            versions.add(new Version(1, key(2 * i), Timestamp.ofMicros(5), new byte[20]));
+        }
+        SegmentFile.write(io, 1, versions.iterator(), 4_096);
+        SegmentFile s = SegmentFile.open(io, 1);
+        for (int i = 0; i < n; i++) {
+            assertNull(s.version(1, key(2 * i + 1), Timestamp.MAX));
+        }
+        assertTrue(s.blocksRead() < n / 50, s.blocksRead() + " blocks read for " + n + " absent keys");
+        long before = s.blocksRead();
+        for (int i = 0; i < n; i += 100) {
+            assertEquals(versions.get(i), s.version(1, key(2 * i), Timestamp.MAX));
+        }
+        assertEquals(n / 100, s.blocksRead() - before);
+    }
+
+    private static byte[] key(int i) {
+        return new byte[] {(byte) (i >>> 24), (byte) (i >>> 16), (byte) (i >>> 8), (byte) i};
+    }
+
+    /** The filter is stored: what it computes may not change without a new segment format. */
+    @Test
+    void theFilterIsStable() {
+        long[] hashes = new long[3];
+        for (int i = 0; i < 3; i++) {
+            hashes[i] = BlockFilter.hash(7 + i, key(1_000 * i));
+        }
+        assertEquals("d00c1c028131802c", java.util.HexFormat.of().formatHex(BlockFilter.of(hashes, 3)));
     }
 
     @Test

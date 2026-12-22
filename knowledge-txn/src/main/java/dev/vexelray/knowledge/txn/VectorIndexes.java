@@ -321,7 +321,7 @@ public final class VectorIndexes {
 
     /** Matches the indexes to the catalog: one per vector table whose space has indexes, rebuilt if they change. */
     private void refresh() throws IOException {
-        Catalog.Schema s = shard.catalog.at(shard.store, shard.sequencer.appliedWatermark());
+        Catalog.Schema s = shard.catalog.at(shard.sequencer.appliedWatermark());
         Set<Integer> wanted = new HashSet<>();
         for (Catalog.Table t : s.byId().values()) {
             if (!isVectorTable(t)) {

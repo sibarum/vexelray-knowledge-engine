@@ -16,6 +16,7 @@ import dev.vexelray.knowledge.encoding.Varint;
 import dev.vexelray.knowledge.expr.ExprException;
 import dev.vexelray.knowledge.expr.IrCodec;
 import dev.vexelray.knowledge.expr.IrText;
+import dev.vexelray.knowledge.storage.store.Changes;
 import dev.vexelray.knowledge.storage.store.StoreCorruptedException;
 import dev.vexelray.knowledge.storage.store.VersionStore;
 
@@ -92,6 +93,22 @@ public final class SecurityCatalog {
         }
     }
 
+    private final VersionStore store;
+    /** When roles, memberships, grants or policies changed, as {@link Catalog} keeps for the schema. */
+    private final Changes changes;
+    /** Decoded states by the change that made them, the latest used last. */
+    private final Map<Timestamp, State> byChange = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Timestamp, State> e) {
+            return size() > 16;
+        }
+    };
+
+    SecurityCatalog(VersionStore store) throws IOException {
+        this.store = store;
+        this.changes = store.follow(OBJECTS);
+    }
+
     /** Decoded states by version: the commit timestamp of each visible row of each object, in key order. */
     private final Map<List<List<Timestamp>>, State> cache = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
@@ -101,7 +118,25 @@ public final class SecurityCatalog {
     };
 
     /** The state at {@code at}. The caller has been served each of {@link #OBJECTS} at {@code at}. */
-    public State at(VersionStore store, Timestamp at) throws IOException {
+    public State at(Timestamp at) throws IOException {
+        Timestamp change = changes.asOf(at);
+        if (change == null) {
+            return read(at);
+        }
+        synchronized (byChange) {
+            State known = byChange.get(change);
+            if (known != null) {
+                return known;
+            }
+        }
+        State s = read(change);                     // the same rows as at `at`: see Catalog
+        synchronized (byChange) {
+            byChange.put(change, s);
+        }
+        return s;
+    }
+
+    private State read(Timestamp at) throws IOException {
         List<List<byte[]>> rows = new ArrayList<>();
         List<List<Timestamp>> version = new ArrayList<>();
         for (int object : OBJECTS) {

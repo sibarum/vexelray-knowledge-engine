@@ -20,6 +20,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -91,10 +92,15 @@ public final class VersionStore implements Closeable {
             this.view = view;
         }
 
-        List<VersionSource> sources() {
+        List<VersionSource> memtables() {
             List<VersionSource> s = new ArrayList<>();
             s.add(view.active);
             s.addAll(view.frozen);
+            return s;
+        }
+
+        List<VersionSource> sources() {
+            List<VersionSource> s = memtables();
             for (Segment seg : view.segments) {
                 s.add(seg.file);
             }
@@ -123,6 +129,9 @@ public final class VersionStore implements Closeable {
     private long nextSegment;
     private long nextIndexFile = 1;
     private final List<Segment> obsolete = new ArrayList<>();
+    /** Held to apply a commit, and to begin following. Taken before this store's own lock, never after. */
+    private final Object applying = new Object();
+    private final List<Changes> followed = new CopyOnWriteArrayList<>();
     private volatile boolean failed;
     private volatile Runnable frozenWake = () -> { };
     private volatile Runnable segmentWake = () -> { };
@@ -242,13 +251,41 @@ public final class VersionStore implements Closeable {
     }
 
     private void applyRecovered(CommitRecord commit, LogPosition position) {
-        Memtable active = view.active;
-        for (CommitRecord.Write w : commit.writes()) {
-            active.add(new Version(w.objectId(), w.key(), commit.commitTs(), w.value()));
+        synchronized (applying) {
+            Memtable active = view.active;
+            for (CommitRecord.Write w : commit.writes()) {
+                active.add(new Version(w.objectId(), w.key(), commit.commitTs(), w.value()));
+            }
+            active.appliedThrough(position);
+            for (Changes c : followed) {
+                for (CommitRecord.Write w : commit.writes()) {
+                    if (c.covers(w.objectId())) {
+                        c.note(commit.commitTs());
+                        break;
+                    }
+                }
+            }
+            if (active.bytes() >= config.memtableBytes()) {
+                freeze();
+            }
         }
-        active.appliedThrough(position);
-        if (active.bytes() >= config.memtableBytes()) {
-            freeze();
+    }
+
+    /**
+     * Follows {@code objectIds}: from now on, whoever has the result knows when they changed without reading them
+     * (slice 6 plan §6.11). This reads each of them once, whole. For a few small objects read far more often than they
+     * are written, whose commits are applied in timestamp order: the catalog's.
+     */
+    public Changes follow(int... objectIds) throws IOException {
+        synchronized (applying) {                        // so no commit is half applied, and none is missed between
+            Timestamp newest = Timestamp.ZERO;
+            for (int o : objectIds) {
+                Timestamp t = newestTimestampIn(o, new byte[0], null);
+                newest = t == null ? newest : Timestamp.max(newest, t);
+            }
+            Changes c = new Changes(objectIds, newest);
+            followed.add(c);
+            return c;
         }
     }
 
@@ -286,7 +323,6 @@ public final class VersionStore implements Closeable {
 
     /**
      * The commit timestamp of the newest version of {@code key}, a tombstone included; {@code null} if it has none.
-     * What commit validation asks: was this key written after a snapshot?
      */
     public Timestamp newestTimestamp(int objectId, byte[] key) throws IOException {
         Version v = version(objectId, key, Timestamp.MAX);
@@ -294,21 +330,47 @@ public final class VersionStore implements Closeable {
     }
 
     /**
+     * {@link #newestTimestamp} if it is after {@code since}, else {@code null}. What commit validation asks: was this
+     * key written after a snapshot? A segment holding nothing after {@code since} is not read, so validating against a
+     * recent snapshot reads no files.
+     */
+    public Timestamp newestTimestampAfter(int objectId, byte[] key, Timestamp since) throws IOException {
+        Version v = version(objectId, key, Timestamp.MAX, since);
+        return v == null ? null : v.ts();
+    }
+
+    /**
      * The commit timestamp of the newest version of any key of {@code objectId} in {@code [from, to)}, tombstones
-     * included; {@code null} if there is none. What a range guard asks (slice 2 plan §7.4): was anything in this
-     * range written after a snapshot? GC keeps every version above the horizon, which is at or below every open
-     * snapshot, so a write after a snapshot still being validated is never collected away.
+     * included; {@code null} if there is none.
      *
      * @param to the exclusive end; {@code null} for the end of the object
      */
     public Timestamp newestTimestampIn(int objectId, byte[] from, byte[] to) throws IOException {
+        return newestTimestampInAfter(objectId, from, to, null);
+    }
+
+    /**
+     * {@link #newestTimestampIn} if it is after {@code since}, else {@code null}. What a range guard asks (slice 2 plan
+     * §7.4): was anything in this range written after a snapshot? GC keeps every version above the horizon, which is at
+     * or below every open snapshot, so a write after a snapshot still being validated is never collected away. A
+     * segment holding nothing after {@code since} is not read.
+     *
+     * @param since {@code null} for any
+     */
+    public Timestamp newestTimestampInAfter(int objectId, byte[] from, byte[] to, Timestamp since)
+            throws IOException {
         try (Held held = hold()) {
             List<Iterator<Version>> its = new ArrayList<>();
             Version start = Version.seek(objectId, from, Timestamp.MAX);
-            for (VersionSource s : held.sources()) {
+            for (VersionSource s : held.memtables()) {
                 its.add(s.from(start));
             }
-            Timestamp newest = null;
+            for (Segment s : held.view.segments) {
+                if (since == null || s.file.newest().isAfter(since)) {
+                    its.add(s.file.from(start));
+                }
+            }
+            Timestamp newest = since;
             for (MergeIterator m = new MergeIterator(its); m.hasNext(); ) {
                 Version v = m.next();
                 if (v.objectId() != objectId || (to != null && Arrays.compareUnsigned(v.key(), to) >= 0)) {
@@ -318,7 +380,7 @@ public final class VersionStore implements Closeable {
                     newest = v.ts();
                 }
             }
-            return newest;
+            return newest == since ? null : newest;
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
@@ -326,16 +388,37 @@ public final class VersionStore implements Closeable {
 
     /** The newest version of {@code key} at or below {@code at}, a tombstone included; {@code null} if none. */
     public Version version(int objectId, byte[] key, Timestamp at) throws IOException {
+        return version(objectId, key, at, null);
+    }
+
+    /**
+     * The newest version of {@code key} at or below {@code at} and after {@code since}, if that is given. A segment that
+     * can hold none newer than the best found is not read; versions are not always applied in timestamp order (an index
+     * build writes entries at its snapshot), so its place in the list does not say so, only its newest timestamp.
+     */
+    private Version version(int objectId, byte[] key, Timestamp at, Timestamp since) throws IOException {
         try (Held held = hold()) {
             Version best = null;
-            for (VersionSource s : held.sources()) {
+            Timestamp floor = since;
+            for (VersionSource s : held.memtables()) {
                 Iterator<Version> it = s.from(Version.seek(objectId, key, at));
                 if (it.hasNext()) {
                     Version v = it.next();
                     if (v.objectId() == objectId && Arrays.equals(v.key(), key)
-                            && (best == null || v.ts().isAfter(best.ts()))) {
+                            && (floor == null || v.ts().isAfter(floor))) {
                         best = v;
+                        floor = v.ts();
                     }
+                }
+            }
+            for (Segment s : held.view.segments) {
+                if (floor != null && !s.file.newest().isAfter(floor)) {
+                    continue;
+                }
+                Version v = s.file.version(objectId, key, at);
+                if (v != null && (floor == null || v.ts().isAfter(floor))) {
+                    best = v;
+                    floor = v.ts();
                 }
             }
             return best;
@@ -888,6 +971,11 @@ public final class VersionStore implements Closeable {
     /** Live segments. */
     public int segmentCount() {
         return view.segments.size();
+    }
+
+    /** Data blocks read from the live segments since each was opened. */
+    public long blocksRead() {
+        return view.segments.stream().mapToLong(s -> s.file.blocksRead()).sum();
     }
 
     /** Versions in live segments. */

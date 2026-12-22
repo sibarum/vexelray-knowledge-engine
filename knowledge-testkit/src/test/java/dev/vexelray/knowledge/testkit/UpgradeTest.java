@@ -222,6 +222,10 @@ final class UpgradeTest {
                 Timestamp switched = ((Outcome.Committed) e.ddl(Ddl.setEmbeddingState("doc@v2", EmbeddingState.DEFAULT)))
                         .commitTs();
                 awaitAnswers(answers, 5, all);
+                // On a busy machine the upgrade may outrun the writer: both versions stay until it has written enough.
+                for (long until = System.nanoTime() + 30_000_000_000L; written.get() <= 50; Thread.sleep(1)) {
+                    assertTrue(System.nanoTime() < until && !all.get(0).isDone(), "only " + written + " written");
+                }
                 ok(Ddl.setEmbeddingState("doc@v1", EmbeddingState.RETIRED));
                 ok(Ddl.dropEmbedding("doc@v1"));
                 awaitAnswers(answers, 5, all);

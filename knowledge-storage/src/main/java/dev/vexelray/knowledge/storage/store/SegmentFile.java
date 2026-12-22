@@ -13,10 +13,12 @@ import dev.vexelray.knowledge.api.Timestamp;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.zip.CRC32C;
 
 /**
@@ -27,17 +29,21 @@ import java.util.zip.CRC32C;
  * data blocks   CRC32C frames of type DATA: a count, then versions in order, each
  *                 object (varint), key (varint length, bytes), timestamp (12 bytes),
  *                 value (varint length + 1, 0 for a tombstone; bytes)
- * index         one frame of type INDEX: a count, then per block its first version's object, key and timestamp,
- *                 and the block's offset and length (varints)
+ * index         one frame of type INDEX: the newest timestamp in the segment (12 bytes; zero if it is empty), a
+ *                 count, then per block its first version's object, key and timestamp, the block's offset and
+ *                 length (varints), and its {@link BlockFilter} (varint length, bytes)
  * trailer       40 bytes: magic "VXKS", format (4), segment number (8), index offset (8), index length (4),
  *                 version count (8), CRC32C of the 36 bytes before it (4)
  * </pre>
  *
- * Every byte is under a checksum. The index is read whole when the segment is opened; blocks are read on demand.
+ * Format 1, which still reads, has neither the newest timestamp nor the filters: such a segment is never skipped, and
+ * the first compaction to take it writes format 2.
+ *
+ * <p>Every byte is under a checksum. The index is read whole when the segment is opened; blocks are read on demand.
  */
 final class SegmentFile implements VersionSource {
 
-    static final int FORMAT_VERSION = 1;
+    static final int FORMAT_VERSION = 2;
     static final int DATA = 1;
     static final int INDEX = 2;
     static final int TRAILER_BYTES = 40;
@@ -46,22 +52,26 @@ final class SegmentFile implements VersionSource {
     private static final String SUFFIX = ".vxs";
     private static final int DIGITS = 16;
 
-    /** A block's place, and the first version in it. */
-    private record Block(Version first, long offset, int length) {
+    /** A block's place, the first version in it, and the filter over its keys: {@code null} in format 1. */
+    private record Block(Version first, long offset, int length, byte[] filter) {
     }
 
     private final long number;
     private final ReadFile file;
     private final long size;
     private final long count;
+    private final Timestamp newest;
     private final List<Block> blocks;
     private final List<Version> firsts;
+    private final LongAdder blocksRead = new LongAdder();
 
-    private SegmentFile(long number, ReadFile file, long size, long count, List<Block> blocks) {
+    private SegmentFile(long number, ReadFile file, long size, long count, Timestamp newest,
+                        List<Block> blocks) {
         this.number = number;
         this.file = file;
         this.size = size;
         this.count = count;
+        this.newest = newest;
         this.blocks = blocks;
         this.firsts = blocks.stream().map(Block::first).toList();
     }
@@ -100,6 +110,11 @@ final class SegmentFile implements VersionSource {
         return count;
     }
 
+    /** No version here has a later commit timestamp: {@link Timestamp#MAX} if the segment does not say (format 1). */
+    Timestamp newest() {
+        return newest;
+    }
+
     // ---- writing ----
 
     /**
@@ -109,6 +124,12 @@ final class SegmentFile implements VersionSource {
      * @return how many versions were written
      */
     static long write(FileIO io, long number, Iterator<Version> versions, int blockBytes) throws IOException {
+        return write(io, number, versions, blockBytes, FORMAT_VERSION);
+    }
+
+    /** The same in an earlier format, for tests that such a segment still reads. */
+    static long write(FileIO io, long number, Iterator<Version> versions, int blockBytes, int format)
+            throws IOException {
         List<Block> index = new ArrayList<>();
         ByteWriter block = new ByteWriter(blockBytes + 256);
         ByteWriter frame = new ByteWriter(blockBytes + 256);
@@ -117,6 +138,9 @@ final class SegmentFile implements VersionSource {
         int inBlock = 0;
         Version first = null;
         Version previous = null;
+        Timestamp newest = Timestamp.ZERO;
+        long[] hashes = new long[64];
+        int keys = 0;
         try (AppendFile out = io.create(name(number))) {
             while (versions.hasNext() || inBlock > 0) {
                 Version v = versions.hasNext() ? versions.next() : null;
@@ -127,6 +151,13 @@ final class SegmentFile implements VersionSource {
                     if (inBlock == 0) {
                         first = v;
                     }
+                    if (inBlock == 0 || !v.sameKey(previous)) {
+                        if (keys == hashes.length) {
+                            hashes = Arrays.copyOf(hashes, 2 * keys);
+                        }
+                        hashes[keys++] = BlockFilter.hash(v.objectId(), v.key());
+                    }
+                    newest = Timestamp.max(newest, v.ts());
                     writeVersion(block, v);
                     inBlock++;
                     total++;
@@ -141,13 +172,17 @@ final class SegmentFile implements VersionSource {
                     Frames.write(frame, DATA, payload.toByteArray());
                     byte[] bytes = frame.toByteArray();
                     out.append(bytes);
-                    index.add(new Block(first, offset, bytes.length));
+                    index.add(new Block(first, offset, bytes.length, BlockFilter.of(hashes, keys)));
                     offset += bytes.length;
                     block.reset();
                     inBlock = 0;
+                    keys = 0;
                 }
             }
             ByteWriter idx = new ByteWriter();
+            if (format > 1) {
+                idx.writeBytes(newest.toBytes());
+            }
             Varint.write(idx, index.size());
             for (Block b : index) {
                 Varint.write(idx, b.first.objectId());
@@ -156,6 +191,10 @@ final class SegmentFile implements VersionSource {
                 idx.writeBytes(b.first.ts().toBytes());
                 Varint.write(idx, b.offset);
                 Varint.write(idx, b.length);
+                if (format > 1) {
+                    Varint.write(idx, b.filter.length);
+                    idx.writeBytes(b.filter);
+                }
             }
             frame.reset();
             Frames.write(frame, INDEX, idx.toByteArray());
@@ -164,7 +203,7 @@ final class SegmentFile implements VersionSource {
 
             ByteWriter trailer = new ByteWriter(TRAILER_BYTES);
             trailer.writeBytes(MAGIC);
-            trailer.writeInt(FORMAT_VERSION);
+            trailer.writeInt(format);
             trailer.writeLong(number);
             trailer.writeLong(offset);
             trailer.writeInt(indexBytes.length);
@@ -222,8 +261,8 @@ final class SegmentFile implements VersionSource {
             if ((int) crc.getValue() != expected) {
                 throw new StoreCorruptedException(name + "'s trailer fails its checksum");
             }
-            if (format != FORMAT_VERSION) {
-                throw new StoreCorruptedException(name + " has segment format " + format + "; this build reads "
+            if (format < 1 || format > FORMAT_VERSION) {
+                throw new StoreCorruptedException(name + " has segment format " + format + "; this build reads 1 to "
                         + FORMAT_VERSION);
             }
             if (n != number || indexOffset < 0 || indexLength < 0
@@ -235,6 +274,7 @@ final class SegmentFile implements VersionSource {
             byte[] payload = frame(indexFrame, INDEX, name + "'s index");
             List<Block> blocks = new ArrayList<>();
             ByteReader idx = new ByteReader(payload);
+            Timestamp newest = format == 1 ? Timestamp.MAX : Timestamp.readFrom(idx.readBytes(Timestamp.BYTES), 0);
             int nBlocks = Varint.readLength(idx, payload.length);
             long expectOffset = 0;
             for (int i = 0; i < nBlocks; i++) {
@@ -243,16 +283,20 @@ final class SegmentFile implements VersionSource {
                 Timestamp ts = Timestamp.readFrom(idx.readBytes(Timestamp.BYTES), 0);
                 long offset = Varint.read(idx);
                 int length = Varint.readLength(idx, Integer.MAX_VALUE);
+                byte[] filter = format == 1 ? null : idx.readBytes(Varint.readLength(idx, idx.remaining()));
+                if (filter != null && filter.length == 0) {
+                    throw new StoreCorruptedException(name + "'s index has an empty filter");
+                }
                 if (offset != expectOffset) {
                     throw new StoreCorruptedException(name + "'s index skips bytes at " + expectOffset);
                 }
                 expectOffset += length;
-                blocks.add(new Block(Version.seek(object, key, ts), offset, length));
+                blocks.add(new Block(Version.seek(object, key, ts), offset, length, filter));
             }
             if (idx.hasRemaining() || expectOffset != indexOffset) {
                 throw new StoreCorruptedException(name + "'s index does not cover its blocks");
             }
-            return new SegmentFile(number, file, size, count, List.copyOf(blocks));
+            return new SegmentFile(number, file, size, count, newest, List.copyOf(blocks));
         } catch (MalformedException | IllegalArgumentException e) {
             file.close();
             throw new StoreCorruptedException(name + ": " + e.getMessage());
@@ -270,12 +314,86 @@ final class SegmentFile implements VersionSource {
         return f.payload();
     }
 
-    private List<Version> readBlock(int i) throws IOException {
+    /** How many data blocks have been read: what tests of the filters and of skipping count. */
+    long blocksRead() {
+        return blocksRead.sum();
+    }
+
+    private byte[] readPayload(int i, String what) throws IOException {
         Block b = blocks.get(i);
         byte[] bytes = new byte[b.length];
         file.read(b.offset, bytes, 0, b.length);
-        String what = name(number) + " block " + i;
-        byte[] payload = frame(bytes, DATA, what);
+        blocksRead.increment();
+        return frame(bytes, DATA, what);
+    }
+
+    private String what(int i) {
+        return name(number) + " block " + i;
+    }
+
+    /**
+     * The newest version of {@code key} at or below {@code at} in this segment, a tombstone included; {@code null} if
+     * there is none. Reads only blocks whose filters pass the key.
+     */
+    Version version(int objectId, byte[] key, Timestamp at) throws IOException {
+        Version seek = Version.seek(objectId, key, at);
+        long hash = BlockFilter.hash(objectId, key);
+        int start = blockOf(seek);
+        for (int i = start; i < blocks.size(); i++) {
+            Block b = blocks.get(i);
+            // Past the block a seek falls in, or in a first one that begins after it, the key is here only if the block
+            // begins with it.
+            if (Version.ORDER.compare(b.first, seek) > 0 && !b.first.sameKey(seek)) {
+                return null;
+            }
+            if (b.filter != null && !BlockFilter.mayHold(b.filter, hash)) {
+                continue;
+            }
+            Version v = find(i, seek);
+            if (v != null) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    /** The first version of {@code seek}'s key at or after {@code seek} in block {@code i}, copying no other value. */
+    private Version find(int i, Version seek) throws IOException {
+        String what = what(i);
+        byte[] payload = readPayload(i, what);
+        try {
+            ByteReader in = new ByteReader(payload);
+            for (int n = Varint.readLength(in, payload.length); n > 0; n--) {
+                int object = Varint.readLength(in, Integer.MAX_VALUE);
+                byte[] key = in.readBytes(Varint.readLength(in, in.remaining()));
+                Timestamp ts = Timestamp.readFrom(in.readBytes(Timestamp.BYTES), 0);
+                int v = Varint.readLength(in, in.remaining() + 1);
+                int c = Integer.compare(object, seek.objectId());
+                c = c != 0 ? c : Arrays.compareUnsigned(key, seek.key());
+                if (c > 0) {
+                    return null;
+                }
+                if (c == 0 && ts.compareTo(seek.ts()) <= 0) {
+                    return new Version(object, key, ts, v == 0 ? null : in.readBytes(v - 1));
+                }
+                in.skip(Math.max(0, v - 1));
+            }
+            return null;
+        } catch (MalformedException | IllegalArgumentException e) {
+            throw new StoreCorruptedException(what + ": " + e.getMessage());
+        }
+    }
+
+    /** The last block whose first version is at or before {@code from}, which cannot be in an earlier one; or 0. */
+    private int blockOf(Version from) {
+        int at = Collections.binarySearch(firsts, from, Version.ORDER);
+        return at >= 0 ? at : Math.max(0, -at - 2);
+    }
+
+    private List<Version> readBlock(int i) throws IOException {
+        Block b = blocks.get(i);
+        String what = what(i);
+        byte[] payload = readPayload(i, what);
         try {
             ByteReader in = new ByteReader(payload);
             int n = Varint.readLength(in, payload.length);
@@ -301,9 +419,7 @@ final class SegmentFile implements VersionSource {
 
     @Override
     public Iterator<Version> from(Version from) {
-        // The last block whose first version is at or before `from`; `from` cannot be in an earlier one.
-        int lo = Collections.binarySearch(firsts, from, Version.ORDER);
-        int start = lo >= 0 ? lo : Math.max(0, -lo - 2);
+        int start = blockOf(from);
         return new Iterator<>() {
             int block = start;
             List<Version> current = List.of();

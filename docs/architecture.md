@@ -647,7 +647,8 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
   timestamp order, within each unit when the shard's units have different leads (§11.1.1).
 - **Version store:** log-structured, an in-memory sorted buffer that flushes to immutable sorted segment files,
   merged in the background. Keys are `(table, row key, commit timestamp descending)`, which makes "newest version at
-  or below *S*" one seek. Version GC happens during merges, using the horizon from §6.3 and §7.4.
+  or below *S*" one seek. A segment records its newest timestamp and a Bloom filter for each block, so a read skips
+  those that cannot answer it. Version GC happens during merges, using the horizon from §6.3 and §7.4.
 - **Secondary and graph indexes:** the same structure, keyed by index key plus the row's key, versioned like rows.
 - **Vector indexes:** their own files (HNSW layers, quantised blocks) with a per-index log position, rebuilt or
   caught up from the log after a crash.

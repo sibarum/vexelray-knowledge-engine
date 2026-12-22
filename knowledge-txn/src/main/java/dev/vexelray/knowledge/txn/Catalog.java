@@ -24,6 +24,7 @@ import dev.vexelray.knowledge.encoding.ByteWriter;
 import dev.vexelray.knowledge.encoding.Keys;
 import dev.vexelray.knowledge.encoding.MalformedException;
 import dev.vexelray.knowledge.encoding.Varint;
+import dev.vexelray.knowledge.storage.store.Changes;
 import dev.vexelray.knowledge.storage.store.StoreCorruptedException;
 import dev.vexelray.knowledge.storage.store.VersionStore;
 
@@ -238,6 +239,22 @@ public final class Catalog {
     /** The format of an {@code $embedding} row. */
     private static final int EMBEDDING_FORMAT = 2;
 
+    private final VersionStore store;
+    /** When the schema changed: what finds a decoded schema without reading its rows (slice 6 plan §6.11). */
+    private final Changes changes;
+    /** Decoded schemas by the change that made them, the latest used last. */
+    private final Map<Timestamp, Schema> byChange = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Timestamp, Schema> e) {
+            return size() > 32;
+        }
+    };
+
+    Catalog(VersionStore store) throws IOException {
+        this.store = store;
+        this.changes = store.follow(SystemObjects.TABLE, SystemObjects.GRAPH, SystemObjects.EMBEDDING);
+    }
+
     /**
      * Decoded schemas by their version: the commit timestamp of every visible $table row, in key order, then of every
      * visible $graph row, then of every visible $embedding row.
@@ -250,9 +267,29 @@ public final class Catalog {
     };
 
     /**
-     * The schema at {@code at}. The caller has been served its three objects at {@code at}, or waited for the watermark.
+     * The schema at {@code at}. The caller has been served its three objects at {@code at}, or waited for the
+     * watermark; or passes {@link Timestamp#MAX} for the schema as now applied.
      */
-    public Schema at(VersionStore store, Timestamp at) throws IOException {
+    public Schema at(Timestamp at) throws IOException {
+        Timestamp change = changes.asOf(at);
+        if (change == null) {
+            return read(at);
+        }
+        synchronized (byChange) {
+            Schema known = byChange.get(change);
+            if (known != null) {
+                return known;
+            }
+        }
+        // Read at the change, not at `at`: the same rows, and never those of a commit still being applied.
+        Schema s = read(change);
+        synchronized (byChange) {
+            byChange.put(change, s);
+        }
+        return s;
+    }
+
+    private Schema read(Timestamp at) throws IOException {
         List<byte[]> rows = new ArrayList<>();
         List<Timestamp> version = new ArrayList<>();
         try (VersionStore.Cursor c = store.scan(SystemObjects.TABLE, new byte[0], null, at)) {
@@ -309,7 +346,7 @@ public final class Catalog {
     }
 
     /** The next catalog id, as of {@code at}. The caller has waited for the applied watermark to reach {@code at}. */
-    public int nextId(VersionStore store, Timestamp at) throws IOException {
+    public int nextId(Timestamp at) throws IOException {
         byte[] row = store.get(SystemObjects.SEQUENCE, SEQUENCE_ROW, at);
         if (row == null) {
             return SystemObjects.FIRST_USER;
