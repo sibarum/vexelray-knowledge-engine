@@ -171,11 +171,10 @@ theorem mem_visible {log : List Entry} {e : Entry} (he : e ∈ log) {r : ReadIte
 every key it writes that a read covers, by any read at a snapshot at or above its timestamp that is served in
 any later state. A session that begins at or above its last commit's timestamp never misses that commit. -/
 theorem read_your_writes (hw : cfg.readsWait = true) {e : Entry} (he : e ∈ s.log ++ s.inflight)
-    (as : List Action) {S : Ts} (hS : e.ts ≤ S) (hc : canRead cfg (run cfg s as) S = true)
-    {r : ReadItem} {k : Key} (hk : k ∈ e.writes) (hr : r.covers k = true) :
+    (as : List Action) {S : Ts} (hS : e.ts ≤ S) {r : ReadItem} (hc : canServe cfg (run cfg s as) r S = true)
+    {k : Key} (hk : k ∈ e.writes) (hr : r.covers k = true) :
     (k, e.ts) ∈ visible (run cfg s as).log r S := by
-  simp only [canRead, hw, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq,
-    List.all_eq_true] at hc
+  rw [canServe_iff hw] at hc
   obtain ⟨new, hnew⟩ : ∃ new, (run cfg s as).log ++ (run cfg s as).inflight = s.log ++ s.inflight ++ new := by
     induction as generalizing s with
     | nil => exact ⟨[], by simp [run]⟩
@@ -191,6 +190,6 @@ theorem read_your_writes (hw : cfg.readsWait = true) {e : Entry} (he : e ∈ s.l
     rw [hnew]; exact List.mem_append_left _ he
   rcases List.mem_append.1 hin with hl | hi
   · exact mem_visible hl hS hk hr
-  · exact absurd (hc.2 e hi) (Nat.not_lt.2 hS)
+  · exact absurd (hc.2 e hi k hk hr) (Nat.not_lt.2 hS)
 
 end Knowledge

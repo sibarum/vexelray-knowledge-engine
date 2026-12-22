@@ -250,7 +250,7 @@ public final class Catalog {
     };
 
     /**
-     * The schema at {@code at}. The caller has already waited for the applied watermark to reach {@code at}.
+     * The schema at {@code at}. The caller has been served its three objects at {@code at}, or waited for the watermark.
      */
     public Schema at(VersionStore store, Timestamp at) throws IOException {
         List<byte[]> rows = new ArrayList<>();
@@ -308,7 +308,7 @@ public final class Catalog {
         return s;
     }
 
-    /** The next catalog id, as of {@code at}. */
+    /** The next catalog id, as of {@code at}. The caller has waited for the applied watermark to reach {@code at}. */
     public int nextId(VersionStore store, Timestamp at) throws IOException {
         byte[] row = store.get(SystemObjects.SEQUENCE, SEQUENCE_ROW, at);
         if (row == null) {

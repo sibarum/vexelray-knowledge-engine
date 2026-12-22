@@ -16,7 +16,8 @@ ticks, reads, batch decisions and log forces.
   served reads at its snapshot, so this is snapshot consistency, and it is also repeatable reads.
 * `read_stable`: once a read at `T` has been served, every commit appended later that writes a key the read
   covered (a key, or a key in a scanned range) has a timestamp above `T`.
-  Both need reads to wait for the batches in flight (`readsWait = true`).
+  Both need reads to wait for the batches in flight (`readsWait = true`), each for those that write a key it
+  covers (`canServe`); at or below the applied watermark none waits (`canServe_of_canRead`).
 * `no_lost_update`: of two accepted commits whose write sets overlap, the later one's snapshot is at or
   above the earlier one's timestamp, so their lifetimes never overlap: first committer wins.
 * `log_prefix`, `committed_wins`, `not_overtaken`: committed always wins. The log only grows. A commit that
@@ -335,6 +336,25 @@ theorem lt_of_visible_eq_nil {l : List Entry} {r : ReadItem} {T : Ts} (h : visib
     exact absurd hc (this k hk)
   · next hle => exact Nat.lt_of_not_le hle
 
+/-- What `canServe` says when reads wait. -/
+theorem canServe_iff (hw : cfg.readsWait = true) {r : ReadItem} {T : Ts} :
+    canServe cfg s r T = true ↔
+      T ≤ s.clock ∧ ∀ e ∈ s.inflight, ∀ k ∈ e.writes, r.covers k = true → T < e.ts := by
+  simp only [canServe, hw, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+    Bool.or_eq_true, Bool.not_eq_true', List.any_eq_false]
+  refine and_congr_right fun _ => forall₂_congr fun e _ => ⟨fun h k hk hc => ?_, fun h => ?_⟩
+  · rcases h with h | h
+    · exact h
+    · exact absurd hc (h k hk)
+  · by_cases hT : T < e.ts
+    · exact Or.inl hT
+    · exact Or.inr fun k hk hc => hT (h k hk hc)
+
+/-- At or below the applied watermark, a read of anything may be served. -/
+theorem canServe_of_canRead {T : Ts} (h : canRead cfg s T = true) (r : ReadItem) : canServe cfg s r T = true := by
+  simp only [canRead, canServe, Bool.and_eq_true, Bool.or_eq_true, List.all_eq_true] at h ⊢
+  exact ⟨h.1, h.2.imp id fun h e he => Or.inl (h e he)⟩
+
 /-- Every served read returned what the log now shows at its timestamp, and every batch in flight is above
 it on the keys it covered. -/
 def ReadInv (s : State) : Prop :=
@@ -377,11 +397,10 @@ theorem readInv_exec (hw : cfg.readsWait = true) (h : ReadInv s) (a : Action) :
     simp only [exec, serve]
     split
     · next hc =>
-      simp only [canRead, hw, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq,
-        List.all_eq_true] at hc
+      rw [canServe_iff hw] at hc
       intro sv hsv
       rcases List.mem_cons.1 hsv with rfl | hsv
-      · exact ⟨rfl, fun e he _ _ _ => hc.2 e he⟩
+      · exact ⟨rfl, hc.2⟩
       · exact h sv hsv
     · exact h
   | prepare b => exact readInv_prepare h b

@@ -1,9 +1,9 @@
 import KnowledgeProofs.Safety
 
 /-!
-# Knowledge engine: two readings of the design that fail
+# Knowledge engine: three readings of the design that fail
 
-Both are executions of the model in `KnowledgeProofs/Model.lean`, computed by `decide`.
+All are executions of the model in `KnowledgeProofs/Model.lean`, computed by `decide`.
 
 ## Reads that wait only for the clock
 
@@ -14,9 +14,18 @@ completes, versions appear at or below a read already served.
 
 `clock_wait_not_enough`: commit `w` is stamped `1`, a read of its key at `1` is served and sees nothing, then
 the batch is published and the log has a version at `1` on that key. Read stability and snapshot
-consistency both fail. With `readsWait`, which makes a read wait until it is below every timestamp in
-flight, they hold (`Knowledge.read_stable`, `Knowledge.snapshot_consistent`). The Java needs the same: a
-read at `T` waits until the applied watermark reaches `T`, not only the clock.
+consistency both fail. With `readsWait`, which makes a read wait until it is below the timestamp of every commit
+in flight that writes a key it covers, they hold (`Knowledge.read_stable`, `Knowledge.snapshot_consistent`). The
+Java needs the same: a read at `T` waits for those commits, not only for the clock.
+
+## Reading one item because another was served
+
+A read waits only for the commits in flight that write what it covers. So one served at `T` does not mean the
+applied watermark has reached `T`, and nothing else may be read at `T` on the strength of it.
+
+`served_is_for_its_item`: with `w`, a write of key `0`, in flight at `1`, a read of key `1` at `1` is served. Key `0`
+at `1` shows nothing then, and shows `w`'s version once the batch is published. Each item is served for itself, or
+the reader waits for the watermark (`Knowledge.canServe_of_canRead`).
 
 ## Honouring a trusted timestamp below the clock
 
@@ -64,6 +73,22 @@ later holds at its timestamp. -/
 theorem clock_wait_not_enough :
     ∃ s, Reach noWait s ∧ ∃ sv ∈ s.served, sv.result ≠ visible s.log sv.item sv.ts :=
   ⟨torn, torn_reach, ⟨.key 0, 1, []⟩, torn_facts.2.1, by rw [torn_facts.2.2]; decide⟩
+
+/-! ## Reading one item because another was served -/
+
+/-- The design's protocol: a read waits for the batches in flight that write what it covers. -/
+def waits : Config := { X := 10, W := 600 }
+
+/-- Decide `w`, and serve a read of key `1` at `1`. -/
+def other : State := exec waits (.read (.key 1) 1) (exec waits (.prepare [w]) State.init)
+
+/-- **A read served says nothing of another item.** With a write of key `0` in flight at `1`, a read of key `1` at `1`
+is served, one of key `0` is not, and what key `0` shows at `1` changes when the batch is published. -/
+theorem served_is_for_its_item :
+    Reach waits other ∧ (⟨.key 1, 1, []⟩ : Served) ∈ other.served ∧ canServe waits other (.key 0) 1 = false ∧
+      canRead waits other 1 = false ∧ visible other.log (.key 0) 1 = [] ∧
+      visible (exec waits .publish other).log (.key 0) 1 = [(0, 1)] :=
+  ⟨(Reach.init.step _).step _, by decide, by decide, by decide, by decide, by decide⟩
 
 /-! ## Honouring a trusted timestamp below the clock -/
 

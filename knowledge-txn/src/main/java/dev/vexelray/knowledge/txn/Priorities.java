@@ -176,6 +176,7 @@ final class Priorities {
      * of a hierarchical table, or the whole of a table and its indexes; to hold, each table's definition.
      */
     private List<ClaimRequest.Want> wants(List<Claim> claims, String role, Timestamp at) {
+        shard.awaitApplied(at);
         Catalog.Schema schema = shard.schema(at);
         Access access = role.equals(dev.vexelray.knowledge.api.security.Role.OWNER) ? null : shard.access(role, at);
         List<ClaimRequest.Want> out = new ArrayList<>();
@@ -286,7 +287,7 @@ final class Priorities {
         return found;
     }
 
-    /** What is stored at {@code at}, which the shard has served the catalog at already. */
+    /** What is stored at {@code at}, which the caller has waited for the applied watermark to reach. */
     private byte[] value(int objectId, byte[] key, Timestamp at) {
         try {
             return shard.store.get(objectId, key, at);
@@ -300,6 +301,7 @@ final class Priorities {
      * the budget. On the caller's thread, so a large claim does not hold up the sequencer.
      */
     private long count(List<Claim> claims, String role, Timestamp at) {
+        shard.awaitApplied(at);
         Catalog.Schema schema = shard.schema(at);
         Set<String> whole = new java.util.HashSet<>();
         for (Claim c : claims) {

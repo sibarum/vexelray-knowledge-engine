@@ -372,9 +372,35 @@ while (running) {
 - **Shown by** `ClaimTest` and `PriorityHistoryTest` on daemons and through a client, the second also as a granted role
   without `ADMIN`, and `PriorityLinkTest`: the link cut while one begins, writes, is idle and commits. Two of
   `ClaimTest`'s 19 hold back the index builder, so they run in process only.
-- **Open: `StreamThroughputTest` fails about every other run,** on W2's code as well. Its bounds (C-16: 4,600 commits/s
-  in the VM, 5,200 over TCP) are half the slowest round of 2026-12-17, and its slowest rounds now fall to between 3,000
-  and 7,000. Whether the machine or a change since then is the cause has not been looked into.
+- **`StreamThroughputTest` failed about every other run** at this commit, and on W2's code as well. Found and fixed in
+  §6.9.
+
+### 6.9 What a read waits for (`proofs/`, `knowledge-txn`)
+
+**Built 2026-12-22,** between W3 and W4, asked for by the author once the stream's slowness was traced to it.
+
+- **The cause.** For each micro-commit the server looks up its table, and since M6 its role, as of now. A read as of
+  now waited for every commit in flight, so each lookup during a log force waited for that force (about 0.9 ms), and the
+  commits meant to share the next one waited behind it. A force carried about 6 commits of a possible 1,000. This was so
+  since slice 5: the code C-16 was measured on fails its own bounds in some runs too.
+- **The rule now.** A read waits only for the commits in flight that write a key it covers.
+- **Proved first.** `canServe` in the model. `snapshot_consistent`, `reads_repeatable` and `read_stable` hold as they
+  were stated, and `read_your_writes` now for the narrower wait. `canRead` stays as the applied watermark, which feeds
+  and coverage promise. `served_is_for_its_item` is the trap it opens: a read served says nothing of another item.
+- **Where the engine leaned on the old rule.** Every read of the store was checked. Three read what they had not been
+  served, and relied on an earlier read of the catalog having waited for everything:
+  - A vector search through a graph. It now asks for the vector table's range. Without that it answered during a force
+    without the new vector (`HnswTest.aSearchWaitsForAForceThatBringsVectorsAndOtherReadsDoNot` fails without it).
+  - What a claim covers (`Priorities`), and the next catalog id (`Shard.nextId`). Each waits for the applied watermark,
+    as before.
+- **Shown by.** `DifferentialTest`: 2,000 histories agree with the model, and with the old rule put back in the Java they
+  do not (the fourth differs). `SequencerTest.aReadWaitsOnlyForTheCommitsThatWriteWhatItCovers`.
+- **Measured.** `StreamThroughputTest`, every round of four runs, one of them in the full build: 35,439 to 49,284
+  commits/s in the VM and 15,213 to 18,077 over TCP. Two runs just before the change: 4,151 to 6,287, and 5,058 to
+  6,827. A stream in process gave 8,831 to 13,279 before, and 64,022 to 75,560 since. Sixteen threads in process are not faster.
+- **C-16's bounds are unchanged,** and now far below what is measured. New ones are the author's.
+- **Left:** a session of a role looks its role up several times for each micro-commit, where once would do. That is
+  probably why a stream over TCP, whose session has a role, gains less than one in the VM, whose session is the owner.
 
 ---
 

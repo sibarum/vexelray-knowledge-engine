@@ -100,7 +100,7 @@ public final class SecurityCatalog {
         }
     };
 
-    /** The state at {@code at}. The caller has already waited for the applied watermark to reach {@code at}. */
+    /** The state at {@code at}. The caller has been served each of {@link #OBJECTS} at {@code at}. */
     public State at(VersionStore store, Timestamp at) throws IOException {
         List<List<byte[]>> rows = new ArrayList<>();
         List<List<Timestamp>> version = new ArrayList<>();

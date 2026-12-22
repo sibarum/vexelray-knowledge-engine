@@ -16,6 +16,7 @@ import static dev.vexelray.knowledge.txn.Bench.committed;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -162,6 +163,38 @@ final class SequencerTest {
             b.sequencer.publish();
             reader.get(10, TimeUnit.SECONDS);
             assertEquals(Map.of(0L, 1L), seen.get(), "and sees the version once it is applied");
+        }
+    }
+
+    /**
+     * {@code served_is_for_its_item}: a read waits only for the commits in flight that write what it covers. One of
+     * another key, or a range beside it, is served during the force; one that covers it is not, and neither is a wait
+     * for the watermark.
+     */
+    @Test
+    void aReadWaitsOnlyForTheCommitsThatWriteWhatItCovers() throws Exception {
+        try (Bench b = bench()) {
+            assertEquals(committed(1), b.sequencer.prepare(List.of(commit(0, 0, 0, 0, false, false, 5)))
+                    .getFirst().outcome());
+            Timestamp at = NatClock.ts(1);
+            assertFalse(b.sequencer.canRead(at), "the batch is in flight");
+            assertTrue(b.sequencer.tryServe(new CommitRequest.KeyRead(Bench.OBJECT, Bench.key(4)), at));
+            assertTrue(b.sequencer.tryServe(new CommitRequest.RangeRead(Bench.OBJECT, Bench.key(1), Bench.key(5)), at),
+                    "up to the key, not including it");
+            assertTrue(b.sequencer.tryServe(new CommitRequest.RangeRead(Bench.OBJECT, Bench.key(6), null), at));
+            assertTrue(b.sequencer.tryServe(new CommitRequest.RangeRead(Bench.OBJECT + 1, new byte[0], null), at),
+                    "another object");
+            assertFalse(b.sequencer.tryServe(new CommitRequest.KeyRead(Bench.OBJECT, Bench.key(5)), at));
+            assertFalse(b.sequencer.tryServe(new CommitRequest.RangeRead(Bench.OBJECT, Bench.key(5), Bench.key(6)), at));
+            assertFalse(b.sequencer.tryServe(new CommitRequest.RangeRead(Bench.OBJECT, new byte[0], null), at));
+            assertTrue(b.sequencer.tryServe(new CommitRequest.KeyRead(Bench.OBJECT, Bench.key(5)), NatClock.ts(0)),
+                    "below its timestamp");
+            assertThrows(java.util.concurrent.TimeoutException.class,
+                    () -> b.sequencer.awaitApplied(at, 1, TimeUnit.MILLISECONDS));
+            b.sequencer.publish();
+            b.sequencer.awaitApplied(at, 1, TimeUnit.MILLISECONDS);
+            assertTrue(b.sequencer.tryServe(new CommitRequest.KeyRead(Bench.OBJECT, Bench.key(5)), at));
+            assertEquals(Map.of(5L, 1L), b.visible(0, 9, 1));
         }
     }
 

@@ -30,11 +30,14 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -46,6 +49,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class HnswTest {
 
     final FaultyFileIO io = new FaultyFileIO();
+    final HeldForce held = new HeldForce(io);
     final ManualDriver driver = new ManualDriver();
     ShardEngine e;
     final List<Ref<Chunk>> c = new ArrayList<>();
@@ -106,7 +110,7 @@ final class HnswTest {
     Ref<Doc> doc;
 
     void setUp() throws java.io.IOException {
-        e = ShardEngine.open(io, EngineTest.SETTINGS, driver);
+        e = ShardEngine.open(held, EngineTest.SETTINGS, driver);
         assertTrue(run(() -> e.register(KbSchema.INSTANCE), ALL).committed());
         c.add(null);
         assertTrue(commit(t -> {
@@ -168,6 +172,45 @@ final class HnswTest {
             QueryResult r = t.query(IrText.parseRel(ir));
             assertEquals(List.of(4, 7, 6), chunks(r));
             assertTrue(r.audit().vectors().getFirst().endsWith("tail 1"), r.audit().vectors().toString());
+        }
+    }
+
+    /**
+     * While a commit's force is under way, a read waits only if that commit writes what it reads (the model's {@code
+     * canServe}): the catalog and an unrelated table are read at once. A search by the graph reads no key it could be
+     * served by, so it must ask for the vectors itself: it waits, and then finds the new one in the tail.
+     */
+    @Test
+    void aSearchWaitsForAForceThatBringsVectorsAndOtherReadsDoNot() throws Exception {
+        setUp();
+        HeldForce.Hold hold = held.next();
+        Ref<Chunk>[] c7 = new Ref[1];
+        CompletableFuture<Outcome> commit = CompletableFuture.supplyAsync(() -> commit(t -> {
+            c7[0] = t.newRef(Chunk_.TYPE);
+            t.put(new Chunk(c7[0], doc, "chunk", 7));
+            t.embed(DocV1_.SPACE, c7[0], Vec.float32(3, 0.1f, 0, 0), null);
+        }, NOT_VECTORS));
+        try {
+            assertTrue(hold.reached().await(30, TimeUnit.SECONDS), "the commit is in its force");
+            CompletableFuture<Boolean> others = CompletableFuture.supplyAsync(() -> {
+                try (Txn t = e.begin(TxnOptions.snapshot())) {
+                    return e.table("chunk").isPresent() && t.get("doc", doc.id()).isPresent();
+                }
+            });
+            assertTrue(others.get(30, TimeUnit.SECONDS), "read during the force");
+            Txn t = e.begin(TxnOptions.snapshot());
+            CompletableFuture<QueryResult> search = CompletableFuture.supplyAsync(
+                    () -> t.query(IrText.parseRel(nearest("doc@v1", "cosine", 3))));
+            assertThrows(TimeoutException.class, () -> search.get(300, TimeUnit.MILLISECONDS), "the search waits");
+            hold.release().countDown();
+            assertTrue(commit.get(30, TimeUnit.SECONDS).committed());
+            c.add(c7[0]);
+            QueryResult r = search.get(30, TimeUnit.SECONDS);
+            assertEquals(List.of(1, 2, 7), chunks(r));
+            assertEquals(List.of("doc@v1 cosine hnsw cosine ef 128: 6 scored, tail 1"), r.audit().vectors());
+            t.close();
+        } finally {
+            hold.release().countDown();
         }
     }
 

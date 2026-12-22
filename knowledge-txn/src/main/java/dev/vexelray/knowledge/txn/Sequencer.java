@@ -59,9 +59,12 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@code claim}s. A commit accepted under claims releases them at once; one that is refused keeps them until its
  * transaction's {@link #release}. While its owner holds a claim a commit has no deadline, whatever flags it carries.
  *
- * <p><b>Reads.</b> A read at {@code T} is served only when {@code T} is at or below the clock and below every
- * timestamp in flight ({@link #canRead}): the applied watermark has reached it. Waiting for the clock alone is not
- * enough (the Lean counterexample {@code clock_wait_not_enough}). Stamping and the readers' checks share one lock,
+ * <p><b>Reads.</b> A read at {@code T} is served only when {@code T} is at or below the clock, and below the timestamp
+ * of every commit in flight that writes a key it covers (the model's {@code canServe}). Waiting for the clock alone is
+ * not enough (the Lean counterexample {@code clock_wait_not_enough}). Commits that write nothing it covers cannot
+ * change what it sees, so it does not wait for their force; and so a read served says nothing of another item
+ * ({@code served_is_for_its_item}): each is served for itself, or its reader waits for the applied watermark
+ * ({@link #awaitApplied}). Stamping and the readers' checks share one lock,
  * so no read can slip between a commit being stamped and its being registered in flight.
  */
 public final class Sequencer {
@@ -818,8 +821,8 @@ public final class Sequencer {
     // ---- reading ----
 
     /**
-     * Whether a read at {@code at} may be served now (the model's {@code canRead}): it is at or below the clock and
-     * below every timestamp in flight.
+     * Whether a read of anything at {@code at} may be served now (the model's {@code canRead}): it is at or below the
+     * clock and below every timestamp in flight, so the applied watermark has reached it.
      */
     public boolean canRead(Timestamp at) {
         lock.lock();
@@ -839,7 +842,7 @@ public final class Sequencer {
     public boolean tryServe(CommitRequest.ReadItem item, Timestamp at) {
         lock.lock();
         try {
-            if (!readable(at)) {
+            if (!readable(item, at)) {
                 return false;
             }
             record(item, at);
@@ -857,19 +860,37 @@ public final class Sequencer {
      */
     public void serve(CommitRequest.ReadItem item, Timestamp at, long timeout, TimeUnit unit)
             throws InterruptedException, TimeoutException {
+        await(item, at, timeout, unit);
+    }
+
+    /**
+     * Waits until the applied watermark reaches {@code at}, so that a read of anything at {@code at} may be served: for a
+     * reader of the store that does not name what it reads. It records nothing, so it is only for a reader whose commit
+     * would be refused if what it read changed, by a guard or by writing it.
+     *
+     * @throws TimeoutException if the watermark does not reach {@code at} in time
+     */
+    public void awaitApplied(Timestamp at, long timeout, TimeUnit unit) throws InterruptedException, TimeoutException {
+        await(null, at, timeout, unit);
+    }
+
+    private void await(CommitRequest.ReadItem item, Timestamp at, long timeout, TimeUnit unit)
+            throws InterruptedException, TimeoutException {
         long nanos = unit.toNanos(timeout);
         lock.lock();
         try {
             if (at.isAfter(clock.current())) {
                 clock.raise(at);
             }
-            while (!readable(at)) {
+            while (!(item == null ? readable(at) : readable(item, at))) {
                 if (nanos <= 0) {
-                    throw new TimeoutException("the applied watermark has not reached " + at);
+                    throw new TimeoutException("the commits at or below " + at + " have not all been applied");
                 }
                 nanos = published.awaitNanos(nanos);
             }
-            record(item, at);
+            if (item != null) {
+                record(item, at);
+            }
         } finally {
             lock.unlock();
         }
@@ -882,6 +903,27 @@ public final class Sequencer {
         for (InFlight f : inFlight) {
             if (!at.isBefore(f.ts)) {
                 return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether no commit in flight at or below {@code at} writes what {@code item} covers. The idempotency keys' own rows
+     * are left out: they are never read at a snapshot.
+     */
+    private boolean readable(CommitRequest.ReadItem item, Timestamp at) {
+        if (at.isAfter(clock.current())) {
+            return false;
+        }
+        for (InFlight f : inFlight) {
+            if (at.isBefore(f.ts)) {
+                continue;
+            }
+            for (CommitRecord.Write w : f.request.writes()) {
+                if (item.covers(w.objectId(), w.key())) {
+                    return false;
+                }
             }
         }
         return true;

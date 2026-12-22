@@ -739,6 +739,7 @@ public final class Shard implements AutoCloseable {
     }
 
     private int nextId(Timestamp at) {
+        awaitApplied(at);               // $sequence is not served: the commit writes it, so it conflicts if it changed
         int id;
         try {
             id = catalog.nextId(store, at);
@@ -1149,10 +1150,26 @@ public final class Shard implements AutoCloseable {
         return txnIds.incrementAndGet();
     }
 
-    /** Waits until a read at {@code at} may be served, then records it in the timestamp cache. */
+    /**
+     * Waits until a read of {@code item} at {@code at} may be served, then records it in the timestamp cache. It says
+     * nothing of any other item: commits that write those may still be in flight.
+     */
     void serve(CommitRequest.ReadItem item, Timestamp at) {
+        await(item, at);
+    }
+
+    /** Waits until everything at or below {@code at} is applied, for a read of what is not served by name. */
+    void awaitApplied(Timestamp at) {
+        await(null, at);
+    }
+
+    private void await(CommitRequest.ReadItem item, Timestamp at) {
         try {
-            sequencer.serve(item, at, settings.waitMillis(), TimeUnit.MILLISECONDS);
+            if (item == null) {
+                sequencer.awaitApplied(at, settings.waitMillis(), TimeUnit.MILLISECONDS);
+            } else {
+                sequencer.serve(item, at, settings.waitMillis(), TimeUnit.MILLISECONDS);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new EngineException("interrupted waiting to read at " + at, e);
@@ -1161,7 +1178,7 @@ public final class Shard implements AutoCloseable {
         }
     }
 
-    /** The schema at {@code at}, waiting for the watermark. */
+    /** The schema at {@code at}, waiting for any commit in flight that changes it, and for no other. */
     Catalog.Schema schema(Timestamp at) {
         serve(new CommitRequest.RangeRead(SystemObjects.TABLE, new byte[0], null), at);
         serve(new CommitRequest.RangeRead(SystemObjects.GRAPH, new byte[0], null), at);
@@ -1173,7 +1190,7 @@ public final class Shard implements AutoCloseable {
         }
     }
 
-    /** Roles, memberships, grants and policies at {@code at}, waiting for the watermark (M6 plan §6.1). */
+    /** Roles, memberships, grants and policies at {@code at}, waiting as {@link #schema} does (M6 plan §6.1). */
     SecurityCatalog.State security(Timestamp at) {
         for (int object : SecurityCatalog.OBJECTS) {
             serve(new CommitRequest.RangeRead(object, new byte[0], null), at);

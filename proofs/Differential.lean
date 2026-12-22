@@ -37,7 +37,7 @@ Output, one line per action that has one:
     granted, or refused     the answer to a claim
     served k:ts ...         the newest version per key the read saw, by key; or `waiting` if it was not served
     fed f id@ts,... wm=<W>  the feed's entries, the replay then the live part (`feed_seam`), and the highest
-                            timestamp a read could be served at now (`canRead`), or T if none is higher
+                            timestamp a read of anything could be served at now (`canRead`), or T if none is higher
     end clock=<n> log=id@ts,...
 -/
 
@@ -76,7 +76,7 @@ def parseCommit (l : String) : Option Commit :=
 def parseWant (w : String) : ReadItem × ClaimKind :=
   (parseGuard (w.drop 1).toString, if w.startsWith "w" then .write else .hold)
 
-/-- The highest timestamp a read could be served at in `s`, by the model's own `canRead`; 0 if none. -/
+/-- The highest timestamp a read of anything could be served at in `s`, by the model's own `canRead`; 0 if none. -/
 def watermark (cfg : Config) (s : State) : ℕ :=
   ((List.range (s.clock + 1)).reverse.find? (canRead cfg s ·)).getD 0
 
@@ -123,7 +123,7 @@ partial def run (cfg : Config) (s : State) (fs : List Tap) (out : Array String) 
 where
   read (cfg : Config) (s : State) (fs : List Tap) (out : Array String) (rest : List String) (r : ReadItem)
       (t : ℕ) : Array String :=
-    if canRead cfg s t then
+    if canServe cfg s r t then
       let seen := " ".intercalate ((newest (visible s.log r t)).map fun (k, ts) => s!"{k}:{ts}")
       run cfg (serve cfg s r t) fs (out.push (if seen.isEmpty then "served" else s!"served {seen}")) rest
     else

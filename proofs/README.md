@@ -28,7 +28,9 @@ in timestamp order. This needs every commit timestamp above the clock, as slice-
 covered, with timestamp at most its own, as the log holds them now, in every later state
 (`snapshot_consistent`, `reads_repeatable`). A transaction's reads are such reads at its snapshot. Every
 commit appended after a read at `T` that writes a key the read covered has a timestamp above `T`
-(`read_stable`). Both need a read to wait until no batch awaiting its force has a timestamp at or below it.
+(`read_stable`). Both need a read to wait until no commit awaiting its force that writes a key the read covers has a
+timestamp at or below it (`canServe`). The other commits in flight cannot change what it sees, so it does not wait for
+them. At or below the applied watermark (`canRead`) a read of anything may be served (`canServe_of_canRead`).
 
 **No lost updates.** Of two accepted commits that write a common key, the later one's snapshot is at or
 above the earlier one's timestamp, so it is never the case that each began before the other committed
@@ -58,14 +60,17 @@ A fix has to claim the keys: for example, after a few conflicts the client retri
 transaction that places write intents on its write set first, like a priority transaction but bounded by
 `X`.
 
-**Two readings of the design fail** (`KnowledgeProofs/Counterexamples.lean`). Both are executions of the model,
+**Three readings of the design fail** (`KnowledgeProofs/Counterexamples.lean`). All are executions of the model,
 checked by `decide`.
 
 - *Reads that wait only for the clock.* Slice-1 §4 makes a read above the clock wait for the clock. But once
   a batch is stamped and waiting for its force, the clock is already at its timestamps, so a read at one of
   them is served, sees nothing of the batch, and then the batch appears beneath it
-  (`clock_wait_not_enough`). A read at `T` must wait until everything stamped at or below `T` is applied:
-  an applied watermark, not the clock.
+  (`clock_wait_not_enough`). A read at `T` must wait until everything stamped at or below `T` that writes what it
+  covers is applied, not only for the clock.
+- *Reading one item because another was served.* A read waits only for the commits that write what it covers, so one
+  served at `T` says nothing of another item at `T`: its commit may still be in flight, and appear beneath
+  (`served_is_for_its_item`). Each item is served for itself, or the reader waits for the applied watermark.
 - *Honouring a trusted timestamp below the clock.* Architecture.md §6.2 lets a trusted client stamp its
   commit anywhere in `[now − X, now + max_offset]`, pushed only above the reads already served. Slice-1
   §7.5 puts every commit above the clock. Under §6.2's reading the log leaves timestamp order
@@ -363,7 +368,7 @@ version is by then covered beyond `T`. So waiting for coverage has to come befor
 | `KnowledgeProofs/Safety.lean` | log order is timestamp order; read stability and snapshot consistency; no lost updates; committed always wins; guards hold |
 | `KnowledgeProofs/Batch.lean` | a batch's outcome is independent of arrival order; resending a decided commit changes nothing |
 | `KnowledgeProofs/Liveness.lean` | a retrying client can lose every round; an uncontended commit goes through |
-| `KnowledgeProofs/Counterexamples.lean` | reads that wait only for the clock; trusted timestamps honoured below the clock |
+| `KnowledgeProofs/Counterexamples.lean` | reads that wait only for the clock; reading one item because another was served; trusted timestamps honoured below the clock |
 | `KnowledgeProofs/Copies.lean` | an owner and its copies with a leading closed timestamp: copies' reads are exact and agree; commit wait makes an acknowledged commit visible at every copy's present; a lead of `maxOffset` makes present-time reads local; acknowledging without `maxOffset` misses |
 | `KnowledgeProofs/Expiry.lean` | a copy's freshness check under drift: it gives `Copies.lean`'s offset bound; owner and copy agree on expiry; a cut-off copy stops; commit wait in real time; what the lead must cover |
 | `KnowledgeProofs/Handoff.lean` | moving a unit between owners: log order and reads survive any number of handoffs, no commit is decided twice; the handoff timestamp must not fall, and idempotency keys must move |

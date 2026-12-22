@@ -39,6 +39,10 @@ it, and `KnowledgeProofs/Counterexamples.lean` runs it on the cases where a read
   reads may be served. `Config.readsWait` says whether a read waits for the batches in flight; the design
   only says a read at a snapshot above the clock waits for the clock (slice-1 §4).
   `KnowledgeProofs/Counterexamples.lean` shows that this is not enough.
+* A read waits only for the batches in flight that write a key it covers (`canServe`): the others cannot change
+  what it sees. So a read of one item says nothing of another at the same timestamp: each is served for itself.
+  `canRead` is the stronger condition, that a read of anything could be served: it is the applied watermark, which
+  feeds and coverage promise.
 * `Config.honourPast` is architecture.md §6.2's reading of trusted timestamps: a trusted client's stamp is
   honoured even below the clock, pushed only above the timestamp cache. Slice-1 §7.5 instead puts every
   commit timestamp above the clock. The proofs of log order assume the slice-1 reading, and
@@ -315,14 +319,19 @@ def step (cfg : Config) (s : State) (b : List Commit) : State × List (Commit ×
   let p := prepare cfg s b
   (publish p.1, p.2)
 
-/-- Whether a read at `T` may be served now: not above the clock, and, if reads wait, below every
-timestamp in flight. -/
+/-- Whether a read of anything at `T` may be served now, so `T` is at or below the applied watermark: not above the
+clock, and, if reads wait, below every timestamp in flight. -/
 def canRead (cfg : Config) (s : State) (T : Ts) : Bool :=
   decide (T ≤ s.clock) && (!cfg.readsWait || s.inflight.all (fun e => decide (T < e.ts)))
 
+/-- Whether a read of `r` at `T` may be served now: not above the clock, and, if reads wait, below the timestamp of
+every commit in flight that writes a key it covers. -/
+def canServe (cfg : Config) (s : State) (r : ReadItem) (T : Ts) : Bool :=
+  decide (T ≤ s.clock) && (!cfg.readsWait || s.inflight.all (fun e => decide (T < e.ts) || !e.writes.any r.covers))
+
 /-- Serve a read of `r` at `T`, recording it in the timestamp cache, or leave it waiting. -/
 def serve (cfg : Config) (s : State) (r : ReadItem) (T : Ts) : State :=
-  if canRead cfg s T then { s with served := ⟨r, T, visible s.log r T⟩ :: s.served } else s
+  if canServe cfg s r T then { s with served := ⟨r, T, visible s.log r T⟩ :: s.served } else s
 
 /-! ## Claims -/
 

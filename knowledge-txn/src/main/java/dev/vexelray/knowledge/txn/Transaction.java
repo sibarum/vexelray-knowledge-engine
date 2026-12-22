@@ -47,7 +47,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * A transaction (slice 1 plan §7.5). Reads wait for the applied watermark to reach their snapshot, are recorded in the
+ * A transaction (slice 1 plan §7.5). Reads wait for the commits in flight that write what they read, are recorded in the
  * timestamp cache and the read set, and see the transaction's own writes. Writes are buffered, last write to a row
  * wins, and handed to the sequencer at commit with the catalog rows of the tables written as guards, so a concurrent
  * schema change to one refuses the commit. {@code NOT NULL} and types are checked at write time.
@@ -1211,6 +1211,8 @@ final class Transaction implements Txn {
                         return of != null && passes(entity, id, of, Action.SELECT, at);
                     });
                 }
+                // The index takes each commit as it is applied, so a search waits for those in flight that write vectors.
+                shard.serve(new CommitRequest.RangeRead(vectors.id(), new byte[0], null), at);
                 VectorIndexes.Hits hits = shard.vectors.search(vectors, metric, query, beam, at, seen, own);
                 alive();
                 return hits;

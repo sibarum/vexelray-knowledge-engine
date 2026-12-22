@@ -449,10 +449,13 @@ overwrites in place. A reader at snapshot *S* sees, for each row, the newest ver
 - A client timestamp is a **lower bound, never a rewrite of history.** If a commit's timestamp is at or below a read
   the server has already served on the same rows, the commit timestamp is pushed above that read (a *timestamp cache*
   per shard). Readers never see the past change under them.
-- **A read at T waits for the applied watermark, not the clock.** A batch can be stamped and still waiting for its
-  log force, so a read served at T once the clock passes T could miss it and then see it appear beneath. A read at T
-  is served only when everything stamped at or below T has been applied. This holds on a single node, not only for
-  remote indexes (§11.3).
+- **A read at T waits for the commits in flight that write what it reads, not only for the clock.** A batch can be
+  stamped and still waiting for its log force, so a read served at T once the clock passes T could miss it and then
+  see it appear beneath. A read at T is served only when every commit stamped at or below T that writes a key it
+  covers has been applied. Commits that write nothing it covers cannot change what it sees, so it does not wait for
+  their force (`canServe`, §16.1). A read served says nothing of another item at T (`served_is_for_its_item`), so
+  whatever reads without naming keys waits for the **applied watermark**: everything stamped at or below T applied.
+  This holds on a single node, not only for remote indexes (§11.3), which wait for their watermark.
 - **Leading commit stamps (§11.1.1) are not HLC observations.** They are more than `max_offset` ahead of the
   physical clock on purpose, so the rule above would refuse them (proved, §16.1). They are marked as future stamps,
   like CockroachDB's synthetic timestamps: they neither advance a node's HLC nor are checked against `max_offset`.

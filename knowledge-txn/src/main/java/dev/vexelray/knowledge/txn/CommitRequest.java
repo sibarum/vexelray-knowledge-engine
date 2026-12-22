@@ -66,16 +66,24 @@ public record CommitRequest(long txnId, byte[] idempotencyKey, Timestamp snapsho
 
     /** What a read covered: one key, or every key of an object in {@code [from, to)}. */
     public sealed interface ReadItem {
+
+        /** Whether the read covers {@code key} of object {@code object}. */
+        boolean covers(int object, byte[] key);
     }
 
     /** A read of one key. */
     public record KeyRead(int objectId, byte[] key) implements ReadItem {
+
+        @Override
+        public boolean covers(int object, byte[] key) {
+            return object == objectId && Arrays.equals(key, this.key);
+        }
     }
 
     /** A scan of {@code [from, to)}; {@code to == null} for the end of the object. */
     public record RangeRead(int objectId, byte[] from, byte[] to) implements ReadItem {
 
-        /** Whether {@code key} of object {@code object} is in the range. */
+        @Override
         public boolean covers(int object, byte[] key) {
             return object == objectId && Arrays.compareUnsigned(key, from) >= 0
                     && (to == null || Arrays.compareUnsigned(key, to) < 0);
