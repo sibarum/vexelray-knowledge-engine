@@ -24,7 +24,7 @@ throughout, and switched on afterwards.
 
 ## Next: distribution
 
-M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Its decisions wait for the author.
+M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Some of its decisions are ruled; the rest wait for the author.
 
 | # | Milestone | What |
 |---|---|---|

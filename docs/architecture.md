@@ -1236,7 +1236,7 @@ with its own plan in `docs/plans/`:
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21, built by 2026-12-22 (§5.5, §6.4, §7.3 and §12.2, *As built in slice 6*). It closes the MVP. No bound is set on embedding (its P-16) |
 
 **Slice 7** is M8, replication: [slice-7-replication.md](plans/slice-7-replication.md), drafted 2026-12-22, its
-decisions not yet ruled.
+decisions ruled in part.
 
 **The MVP is built (2026-12-22).** Of what §6 and §7 design for one node, it closes without these, none of which has a
 slice:

@@ -1,6 +1,7 @@
 # Slice 7: replication
 
-Status: **draft, 2026-12-22.** The decisions in §4 are recommendations, for the author to rule on; nothing is built.
+Status: **draft, 2026-12-22,** revised that day to the author's rulings on N-3, N-4 and N-7 and their asks on N-10 and
+proxies. The other decisions in §4 are recommendations still; nothing is built.
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -21,13 +22,21 @@ replicas survive, and followers can answer reads.
    reads them all. Slice 1 left the cleanup for later. A new leader would read them all before its first commit, so
    failover would get slower for as long as the database lives.
 4. **A replica that loses its disk must not come back as itself (N-7).** It has forgotten its votes and what it
-   acknowledged, so a commit held by two of three could be lost with one failure. It has to join as a new replica, so
-   changing the set of replicas is part of this slice, not a later one.
+   acknowledged, so a commit held by two of three could be lost with one failure. It has to be
+   given a copy of a good replica first.
 5. **Leading closed timestamps need placement units (N-11).** The roadmap puts them in M8. A lead is set per unit, for
    reference data that is rarely written, and units arrive in M9. With one unit per shard, every commit would wait.
 6. **The runtime cannot yet address several connect ends (§5, G1).** What a runtime sends goes up every connect end that
    carries the topic, and the number of ends is fixed when it is compiled. A leader has to send each follower its own
    part of the log.
+
+**Asked by the author, and found not to hold today:** a proxy or an unreliable network in front of the server.
+
+7. **A link that dies silently is never noticed (§5, G4).** elektro-Q's TCP transport sends nothing on an idle link. A
+   proxy closes idle links after its own limit, often a minute or a few. If a machine or a router vanishes without
+   closing, neither side learns of it, and a client's calls each wait out their 60 s.
+8. **Any dropped link ends everything open on it (N-10).** Behind a proxy that happens for reasons that have nothing to
+   do with the database. A priority transaction an hour in is lost to a dropped connection.
 
 ---
 
@@ -38,8 +47,7 @@ All of these are green, checked by tests, not by eye:
 1. **The bar.** `mvn verify` on `develop` passes, including the architecture guards with this slice's rules (§9), each
    shown red on a planted violation.
 2. **Proved first.** The theorems of §6.1 are proved, with no `sorry` and only the standard axioms, and every earlier
-   one still holds. The Java replication core and the model agree on random schedules of messages, losses, crashes and
-   elections.
+   one still holds.
 3. **Nothing acknowledged is lost.** In a simulated cluster of three and of five, under random partitions, delays,
    reordering, crashes, torn writes and clocks up to `max_offset` apart, every acknowledged commit is in every later
    leader's store, once. The history checkers find no anomaly across any number of leaders.
@@ -50,14 +58,23 @@ All of these are green, checked by tests, not by eye:
    lease ends, and steps down. No read it served is contradicted later.
 6. **Followers read exactly.** A read-only transaction on a follower sees exactly the leader's rows at its snapshot, on
    random histories. A client reads its own writes there.
-7. **Replicas join and leave.** One replica grows to three under steady writes, one is replaced after its disk is wiped,
-   and the three shrink back to one. Each step holds item 3. A newcomer behind the kept log catches up from a copy of
-   the segments.
+7. **A disk is replaced, offline.** A single node's store is formed into three replicas; one's disk is wiped, and it
+   refuses to start, saying why; the cluster is stopped, formed again and started. No acknowledged commit is lost, and
+   the tool refuses to form from a replica that lacks some. A replica that was only down for long catches up by itself,
+   from a copy of the segments.
 8. **One replica costs what it did.** With no copies, a lone commit and a 10,000 micro-commit stream take at most 1.1
    times as long as before the slice, by the medians of alternating rounds. Nothing runs while the shard is idle.
 9. **A store of today's format opens,** keeps its rows, and can then grow replicas.
 10. **Native.** `mvn -Pnative verify` passes with empty reachability config: the native server binary as three
     processes, the native client binary against them, and a kill of the leader.
+11. **Behind a proxy.** Items 4 and 6 pass with every client going through one TCP proxy address, which knows only
+    whether each port accepts connections. Once with a small proxy of the tests' own, which also drops, stalls and cuts
+    idle links; and once, by hand, with HAProxy and with nginx, their configurations kept in the docs.
+12. **A dropped link costs a pause.** Links are cut at random points under interactive and priority transactions,
+    queries and streams. All carry on, nothing is applied twice, and a client gone for longer than 30 s leaves nothing
+    behind. A silently dead link is noticed within 30 s.
+13. **The log explains itself.** For each case in §6.8, a test causes it and finds the line, with its cause and the
+    setting it names. A failover's line adds up to the time the clients saw.
 
 ---
 
@@ -65,17 +82,20 @@ All of these are green, checked by tests, not by eye:
 
 **In:**
 
-- **`knowledge-raft`:** elections, log replication, changes of membership, as a library with no thread, clock, file or
-  link of its own.
+- **`knowledge-raft`:** elections and log replication, as a library with no thread, clock, file or link of its own.
+- **Resilience:** sessions that outlive a dropped link, `Engine.run`, and noticing dead links.
+- **Running behind a TCP proxy.**
+- **Logging** of what replication does and what it waits for.
+- **The offline tool** that forms a cluster.
 - **The log and manifest formats** that carry terms and indexes, and the reading of today's.
 - **Leading and following** in a shard: what runs only on the leader, taking over, and stepping down.
 - **The leader's lease,** as a timestamp the log holds.
-- **Catching up** a new or distant replica, by copying segments.
+- **Catching up** a replica that was down for long, by copying segments.
 - **Followers' reads** at a closed timestamp.
 - **The client** finding the leader, and following it when it changes.
 - **Links between replicas,** and how replicas know each other.
 - **Deleting expired idempotency keys.**
-- **The proofs,** and a simulated cluster in the testkit.
+- **The proof of §6.1,** and a simulated cluster in the testkit.
 
 **Out, and where it goes:**
 
@@ -87,7 +107,9 @@ All of these are green, checked by tests, not by eye:
 | Durability chosen per database or per unit (§8) | M9. A replicated shard acknowledges on a majority, always (N-6) |
 | Encrypting links | elektro-Q (§5, G3; architecture.md §17 Q28) |
 | The runtime's roles, manifest and go-live (its `clusters.md`) | Not needed: replicas are given addresses |
-| Claims that survive a failover | Not planned (N-10) |
+| Open transactions and claims that survive the death of their leader | Not planned (N-10) |
+| Adding or removing a replica while the database runs | Later, if downtime for it proves a burden (N-7) |
+| Proxies that speak HTTP rather than TCP | Not planned. The protocol is not HTTP |
 | An end to transactions left open (§17 Q33) | The author's to rule. It matters a little more here, since a follower's readers hold back its cleanup too |
 
 ---
@@ -102,7 +124,8 @@ The earlier slices' rules hold unchanged. In addition:
 - **Safety never rests on clocks.** Clocks out of bounds may cost time, or let a read miss a commit another client has
   just been told of. They never lose a commit, fork the log or change what a snapshot shows.
 - **The replication core is a function of its inputs.** Messages, timer ticks and finished writes go in; messages and
-  writes to do come out. The same inputs give the same outputs, which is what lets the model check it.
+  writes to do come out. The same inputs give the same outputs, which is what lets a simulated failure be repeated.
+- **Nothing slow is silent.** Whatever makes a client wait for longer than it should is logged with its cause.
 - **One replica is a majority of one.** A single node runs the same code with nobody to wait for. There is no second
   commit path.
 
@@ -110,47 +133,51 @@ The earlier slices' rules hold unchanged. In addition:
 
 ## 4. Decisions for this slice
 
-**For the author to rule on.** The right-hand column is what I recommend. Those ruled that change architecture.md
-are carried into it in W0.
+**Ruled:** N-3, N-4 and N-7 (the author, 2026-12-22). N-10, N-13 and N-19 are new or rewritten to what the author asked
+for. The right-hand column of every row not marked *Ruled* is what I recommend. Those that change architecture.md are
+carried into it in W0.
 
 | | Question | Recommended |
 |---|---|---|
-| **N-1** | What the slice holds. | **All of §2 in one slice,** with followers' reads last (W8), so they can be cut without touching the rest. *Alternative:* two slices, the second for membership and followers' reads. But finding 4 makes a cluster without membership changes one that cannot safely replace a disk. |
-| **N-2** | The protocol, and who writes it. §15 says Raft. | **Raft, written here** (`knowledge-raft`), so that it follows the engine's rules and can be checked against the model. With two usual additions: a replica asks whether it could win before it raises the term, and a leader that hears from no majority steps down. *Rejected:* an existing Java implementation, which brings threads, reflection and its own log. |
-| **N-3** | How much is proved. A published machine-checked proof of Raft (Verdi, in Coq) took about 50,000 lines; all our proofs together are 6,000. | **The protocol's safety, on a model with whole messages and atomic steps:** the network is a set of messages that may be delivered in any order, any number of times, or never. Not proved: that a leader is ever elected, and the Java itself, which is compared with the model instead. **If W0 has not proved leader completeness, stop and ask,** with exhaustive checking of small clusters as the fallback to rule on. |
-| **N-4** | How a new leader stays above everything the old one served (finding 1). | **A lease that is a timestamp, in the log.** The leader commits a record saying "I serve and stamp nothing above *E*", with *E* 3 s ahead (`knowledge.replica.lease`), and renews it as it is used. A new leader finds the last *E* in its log, stamps everything above it, and starts once its own clock is past *E* + `max_offset`. This is the proved handoff rule (§11.1.4) with *H* = *E*. Snapshots are then exact whatever the clocks do. *Rejected:* a lease measured in elapsed time, which a paused process or a drifting clock can break. |
+| **N-1** | What the slice holds. | **All of §2 in one slice,** with followers' reads last (W9), so they can be cut without touching the rest. |
+| **N-2** | The protocol, and who writes it. §15 says Raft. | **Raft as published, written here** (`knowledge-raft`), so that it follows the engine's rules. With two usual additions: a replica asks whether it could win before it raises the term, and a leader that hears from no majority steps down. *Rejected:* an existing Java implementation, which brings threads, reflection and its own log. |
+| **N-3** | How much is proved. | **Ruled (2026-12-22): Raft is not proved again.** Its safety is established, and our use of it is ordinary. What is ours alone is proved: a commit protocol whose leader changes, with N-4's lease (§6.1). That is small, and builds on `Handoff.lean`. The Java core is checked by the simulated cluster, not against a model. |
+| **N-4** | How a new leader stays above everything the old one served (finding 1). | **Ruled (2026-12-22): a lease that is a timestamp, in the log, of 3 s,** with logging that says where the time went and what to change (N-19). The leader commits a record saying "I serve and stamp nothing above *E*", with *E* 3 s ahead (`knowledge.replica.lease`), and renews it as it is used. A new leader finds the last *E* in its log, stamps everything above it, and starts once its own clock is past *E* + `max_offset`. This is the proved handoff rule (§11.1.4) with *H* = *E*. Snapshots are then exact whatever the clocks do. |
 | **N-5** | How a log drops records that were never committed (finding 2). | **It appends, and the later record wins.** Each record carries its term and its index. A record at index *i* replaces everything written before it at *i* and above. Sealed segments still never change. Recovery applies what is known committed and holds the rest until the leader says. This is log format 2 and manifest format 3; today's formats are still read. *Rejected:* truncating, which would have to reopen sealed segments. |
 | **N-6** | When a commit is acknowledged. §8 has levels. | **When a majority has forced it to disk.** One level. The leader sends a batch before its own force, so the two run side by side. An asynchronous commit still means not waiting for the answer. *Rejected for now:* acknowledging on the leader's force alone, which loses acknowledged commits in a failover. |
-| **N-7** | How a cluster starts, grows and replaces a machine (finding 4). | **Every shard starts as one replica and grows.** An admin adds or removes one at a time; the set is in the log. A newcomer receives the log without a vote until it has caught up. Replica numbers are never used twice, and an empty directory never votes under an old number. So today's single node is already a cluster, and nothing special starts one. *Alternative:* a fixed set given in settings, simpler, but it cannot replace a lost disk safely. |
+| **N-7** | How a cluster is formed, and how a machine is replaced (finding 4). | **Ruled (2026-12-22): offline,** as a tool run while the database is stopped. The set of replicas is fixed while it runs. A replica whose directory is empty, or belongs to another forming, refuses to start and says what to do. One of three lost for good leaves the other two serving, so the downtime can be chosen. The tool is §6.5. |
 | **N-8** | How a replica far behind catches up. | **From a copy of the leader's segments,** which are immutable files, then from the log. A leader keeps log for a slow follower up to a limit (`knowledge.replica.keep`, 1 GiB); past that the follower copies. Each replica builds its own vector indexes. |
 | **N-9** | What taking over costs (finding 3). | **Followers keep the leader's memory warm:** the idempotency keys, the catalog, the vector indexes and the coverage tracker are followed as records are applied, on every replica. **Expired keys are deleted,** in bounded batches like the audit's, once they are older than their window. The target is item 4's 5 s from kill to first commit, most of it the lease. |
-| **N-10** | What a failover does to open work. | **It ends with the leader.** Open transactions, priority transactions and their claims, cursors and leases on embedding work are in the old leader's memory. Clients see `link lost`, as when a server restarts today. A commit whose answer was lost is settled by its key, and a stream's are sent again, as today. *Rejected:* claims in the log. The transaction holding them could not continue without its session, which is lost too. |
+| **N-10** | What survives a dropped link, a restart and a failover. **The author, 2026-12-22:** open work and resilience are important. The draft ended all open work with its link, as today. | **Three layers.** **(a) As today:** a commit whose answer was lost is settled by its key, and a stream's are sent again, now against whichever replica leads. **(b) New: a dropped link no longer ends a session.** The leader keeps it for 30 s (`knowledge.session.resume`). A client back in that time carries on with its open transactions, priority ones included, its cursors and its queries. **(c) New: `Engine.run(options, work)`** runs a transaction and runs it again after a conflict, a restart or a failover, until a time limit. It never repeats one that may have committed. **What still ends:** a transaction open when its *leader* dies. Its writes so far are only in that process's memory. *Rejected:* replicating open transactions, which would send every write twice for something `run` does again. |
 | **N-11** | Which closed timestamps are built (finding 5). | **Trailing only.** The leader sends its clock with every message, promising that no commit at or below it is still to come. That costs writes nothing. Leading ones move to M9, with the units that would have them. |
 | **N-12** | Who may read from a follower, and how. | **Only a transaction that asks.** `TxnOptions.stale(within)` is read-only, at the newest snapshot the follower can serve, and fails over to the leader if that is older than `within`. It never misses the client's own writes, since it carries the client's floor. Everything else goes to the leader. *Rejected:* followers by default, since a reader would miss what another client was just told. |
-| **N-13** | What a follower does with a client that wants the leader. | **It says where the leader is, and the client goes there.** The client is given every address. *Rejected:* passing requests on, an extra hop which M9's gateway will do better. |
-| **N-14** | How replicas know each other. | **By a key shared among them,** in a file each is given (`knowledge.replica.key.file`), proved by challenge as M6's tokens are. On the end `peers`, apart from the end `clients`; a replica's message heard on the clients' end is refused. Beyond loopback, `knowledge.listen.plaintext=true` is needed as for clients: links between replicas carry the whole database, `$credential` included, and nothing encrypts them yet (G3). |
-| **N-15** | Who opens the link between two replicas. | **The one with the higher number connects to the lower.** One link a pair, used both ways. A newcomer is given the others' addresses, and the others need no new setting and no restart. |
+| **N-13** | How a client, or a proxy in front, finds the leader. | **The port `clients` is open only on the leader.** A follower refuses the connection. So a TCP proxy with its ordinary "can I connect" check sends everyone to the leader, knowing nothing of us, and a client given every address moves to the next. A second port, `readers`, is open on every replica that can serve stale reads. §6.7 says what a proxy must do. *Rejected:* the draft's redirect, since a client behind a proxy cannot reach the address it would be told; and passing requests on, an extra hop. |
+| **N-14** | How replicas know each other. | **By a key shared among them,** in a file each is given (`knowledge.replica.key.file`), proved by challenge as M6's tokens are. On an end of their own, `peers`; a replica's message heard on any other end is refused. Beyond loopback, `knowledge.listen.plaintext=true` is needed as for clients: links between replicas carry the whole database, `$credential` included, and nothing encrypts them yet (G3). A tunnel between machines does, and then each replica listens on loopback only. |
+| **N-15** | Who opens the link between two replicas. | **The one with the higher number connects to the lower.** One link a pair, used both ways. Replicas talk to each other directly, never through the proxy. |
 | **N-16** | Whether the shard's daemons stop sharing one `Shard`. §11.0 says M8 splits them by messages. | **No.** Replication is between runtimes and does not need it. The replica gets one more daemon beside the steps. §11.0 is corrected. |
 | **N-17** | Writes and reads while a batch waits for its majority. | **The sequencer goes on.** It decides the next batch while earlier ones are out, up to 8 (`knowledge.replica.batches`), which the protocol already allows: a commit is checked against those in flight. Without this a step would hold its thread for a network round trip, and for good when the majority is gone. |
-| **N-18** | Bounds. | **Item 4's 5 s, item 8's 1.1.** Commit latency and stream throughput with three replicas are measured in W9 and then bounded by the author. Three replicas on one machine share its disk, so those numbers say little about three machines, and the plan says so beside them. |
+| **N-18** | Bounds. | **Item 4's 5 s, item 8's 1.1.** Commit latency and stream throughput with three replicas are measured in W10 and then bounded by the author. Three replicas on one machine share its disk, so those numbers say little about three machines, and the plan says so beside them. |
+| **N-19** | What is logged when replication is slow or changes hands (asked for with N-4). | **Every change and every wait worth noticing, with its cause, its cost and the setting that bears on it** (§6.8). Libraries report events as values; the daemon logs them, through the same `Log` the runtime uses. Repeats are counted, not repeated. *Replicas* shows the same facts on demand. |
 
-**Three that matter most:**
+**Two to look at:**
 
-- **N-4** sets the length of a failover. A shorter lease takes over sooner, but an idle leader being read renews it more
-  often, and each renewal is a commit.
-- **N-7** is the largest piece that could be left out, and the one I would not leave out.
-- **N-3** is the largest risk to the slice's length.
+- **N-10** (b) changes what slices 5 and 6 decided: a lost link no longer ends a transaction at once. A client that is
+  gone for good holds its claims for 30 s longer.
+- **N-13** gives a server two client ports, one for the leader and one for stale reads. That is what makes an ordinary
+  proxy enough.
 
 ---
 
 ## 5. What the outside does not have yet
 
-Found while drafting. G1 and G2 are for `vexelray-runtime`, G3 for elektro-Q.
+Found while drafting. All but G3 are for `vexelray-runtime`; G3 is for elektro-Q.
 
 | | What | Needed by | Until then |
 |---|---|---|---|
 | **G1** | **Connect ends counted at launch, and addressed.** `@Connect` is one end at one address, and what a runtime sends goes up every end that carries the topic. A replica connects to each lower-numbered one and sends each its own messages. Proposed, as `@Spawn(count)` was (its Q22): `@Connect(count = n)`, `connect.peers.count`, `connect.peers.<i>.address`, and a sender that names the end. | W5 | The simulated cluster (W2 to W4) uses no links. Nothing before W5 waits for it |
-| **G2** | **A connect end with several addresses,** tried in turn, and told by a daemon to move on. A client has to find the leader. | W7 | A client given one address still works against that replica while it leads |
+| **G2** | **A connect end with several addresses,** tried in turn, with its longest backoff a setting. It is 5 s today, which could by itself use up item 4's 5 s. | W7 | A client behind a proxy needs one address only |
+| **G4** | **Liveness on a link.** Both ends send a small message when idle (every 10 s), and give up a link that has said nothing for 30 s. elektro-Q's UDP layer does this already; TCP does not. It also keeps proxies from closing idle links. | W6 | Dead links are noticed only by a call's own deadline |
+| **G5** | **An accept end that a daemon opens and closes.** Today an accept end listens from the runtime's start to its close. `clients` must listen only while the replica leads. A proxy's probe, which connects and leaves without a word, must not be reported as a fault. | W7 | Nothing before W7 waits for it |
 | **G3** | **Encryption on TCP** (§17 Q28). | A cluster over a network that is not trusted | N-14's setting. The slice is done without it, but a cluster across machines should not be recommended until it is there |
 
 The runtime's R6b, *"a three-node cluster on loopback passes the engine's first replication test"*, is this slice's
@@ -165,19 +192,8 @@ a replica's messages. The handler checks which end its peer came by (§9).
 
 ### 6.1 The proofs (`proofs/`)
 
-**`Raft.lean`.** Replicas with a term, a vote, a log and a commit index, over a set of messages. Steps: time out, vote,
-become leader, append, accept, commit, crash and restart with only what was forced, and change the set by one.
-
-| Theorem | It says |
-|---|---|
-| `one_leader` | A term has at most one leader |
-| `logs_match` | Two logs with a record of the same index and term are the same up to it |
-| `leader_complete` | A record once committed is in the log of every later leader |
-| `applied_agree` | What any two replicas have applied, one is a prefix of the other |
-| `change_safe` | All of these hold across any number of single changes of the set |
-
-**`Failover.lean`.** The commit protocol run by a succession of leaders over that log. It takes `leader_complete` as
-what a new leader's log holds, and N-4's lease as *H* in `Handoff.lean`:
+**`Failover.lean`,** and nothing else (N-3). The commit protocol run by a succession of leaders over one log. It takes
+from Raft, unproved here, that a committed record is in every later leader's log. N-4's lease is *H* in `Handoff.lean`:
 
 | Theorem | It says |
 |---|---|
@@ -186,17 +202,14 @@ what a new leader's log holds, and N-4's lease as *H* in `Handoff.lean`:
 | `commit_once` | A commit resent to a new leader is not applied twice |
 | `acked_seen_after` | With clocks within `max_offset`, a read at a leader that begins after an acknowledgement sees that commit, whichever leaders the two came from. A stale read (N-12) promises less |
 
-**Counterexamples to keep,** each a theorem that the rule is needed:
+**Two counterexamples to keep,** each a theorem that the rule is needed:
 
 - `no_lease_breaks_read`: without the lease, a new leader commits beneath a read the old one served.
-- `wiped_vote_loses`: a replica that votes after losing its disk loses a committed record.
-- `old_term_not_enough`: a leader that counts copies of an earlier leader's record as a majority can lose it. It must
-  first commit one of its own.
 - `early_decide_twice`: a new leader that decides before it has applied everything it inherited commits a resent commit
   twice.
 
-The last two give the same rule for the engine: a new leader's first record is its own lease, and its sequencer opens
-once that is committed and applied.
+So a new leader's first record is its own lease, and its sequencer opens once that is committed and applied. That is
+also Raft's own rule, that a leader commits a record of its term before it counts earlier ones as committed.
 
 ### 6.2 The replication core (`knowledge-raft`)
 
@@ -211,12 +224,12 @@ once that is committed and applied.
 
 ### 6.3 The log and the store (`knowledge-storage`)
 
-- **Log format 2.** Each record begins with its index and term. Beside `COMMIT` there are two new types: `LEASE` (*E*,
-  and the leader) and `MEMBERS` (the set of replicas).
+- **Log format 2.** Each record begins with its index and term. Beside `COMMIT` there is one new type, `LEASE`: *E*, and
+  the leader.
 - **`LogRecovery`** reads in file order and lets a later record at index *i* drop those at *i* and above (N-5). It
   answers what is known committed, and the rest apart.
-- **Manifest format 3** adds what the dropped log would have said: the index and term covered, the last lease, the
-  members, and this replica's number.
+- **Manifest format 3** adds what the dropped log would have said: the index and term covered, and the last lease. It
+  also holds what the tool wrote: the forming's identity, the set of replicas, and this one's number.
 - **The vote** (term, and for whom) is a small file, replaced whole and synced as the manifest is.
 - **`VersionStore`** gains `append` without applying, as now, plus `applyUpTo(index)`. A flush covers applied records
   only, which they are by construction.
@@ -243,36 +256,102 @@ once that is committed and applied.
   or a stamp above *E* waits for the renewal. An idle shard that nobody reads renews nothing, and the first read after
   that waits for one commit.
 
-### 6.5 Following and catching up (`knowledge-shard-runtime`)
+### 6.5 Following, catching up, and forming (`knowledge-shard-runtime`, `knowledge-server`)
 
 - **A `Replicator` daemon** hosts the core: it hears peers and ticks, does what the core asks, and answers. On a
   follower it writes the log; on the leader the sequencer's daemon does. The writer passes from one to the other as the
   role changes, never shared.
 - **Copying the store** (N-8). The leader holds a set of segments as a reader does, sends the files in pieces, and
-  then their manifest. The newcomer checks every checksum, puts them in place, and asks for the log from there.
-  Compaction may finish meanwhile; the held files stay until sent.
-- **Administration:** `Security`'s neighbour, `Replicas`, for `ADMIN`: list them with role, position and lag; add,
-  remove, transfer. Recorded in `$audit`.
+  then their manifest. The follower checks every checksum, puts them in place, and asks for the log from there. It
+  keeps its number and its vote, since its disk was never lost. Compaction may finish meanwhile; the held files stay
+  until sent.
+- **Administration:** `Security`'s neighbour, `Replicas`, for `ADMIN`: list them with role, position and lag, and
+  hand over the lead for a planned restart. Recorded in `$audit`.
+- **The tool** (N-7), in the server's binary, on a stopped store:
+  - **`--replicas=show`** prints a line for a directory: its forming, number, and how far its log goes.
+  - **`--replicas=form`** makes the directory it is run on the start of a new cluster: a new identity, and the new set
+    of replicas. It is given the `show` lines of the old one's replicas. It refuses unless they are a majority of the
+    old set and none is further along than this one, since an acknowledged commit might then be missing. `--accept-loss`
+    overrides that, for when the majority is gone for good, and says what may be missing.
+  - **The directory is then copied** to every machine of the set, by any means, and **`--replicas=adopt`** gives each
+    copy its number.
+  - Growing a single node to three, replacing a disk and shrinking are all this one procedure.
+  - Replicas of different formings refuse each other, so an old machine switched on again cannot join by mistake.
 - **`ShardStatus`** says the role and the term, so the `Supervisor` prints a failover.
 
-### 6.6 Sessions on a follower
+### 6.6 Sessions
 
-- **A follower accepts clients.** It answers logins from the replicated credentials, stale reads, and otherwise
-  `NotLeader` with the leader's address. A role dropped or a token revoked takes effect there once the record arrives,
-  normally within a heartbeat.
+**Outliving a link** (N-10 b), on the leader:
+
+- **A session has a name only its client knows,** given at login. A client that reconnects logs in again and names it,
+  and is given it back if the role is the same.
+- **Requests are numbered, and the last replies are kept** until the client says it has them. After a reconnection the
+  client sends again whatever went unanswered. The server runs what it had not seen, and repeats the reply to what it
+  had. So a write is never done twice within its transaction.
+- **After 30 s without its client** (`knowledge.session.resume`) the session ends as it does today. A client that closes
+  ends it at once.
+- **It counts against its role's limits** meanwhile, and `priorities()` shows a priority transaction whose client is
+  away. An admin can still end it.
+- **On another replica, or after a restart, the session is not known.** Its open transactions then fail with a reason
+  that says so, and `Engine.run` begins again.
+
+**On a follower:**
+
+- **It accepts clients at `readers` only.** It answers logins from the replicated credentials, and stale reads. Anything
+  else is refused, naming the port that serves it. A role dropped or a token revoked takes effect there once the record
+  arrives, normally within a heartbeat.
 - **Its audit records** cannot be written locally. They are sent to the leader, which writes them. While there is no
   leader they are held up to a bound, past which the follower refuses logins rather than let one go unrecorded.
 - **A stale read** takes its snapshot at the follower's closed timestamp, or waits for the client's floor if that is
   higher. It is served from the store with no timestamp cache, since nothing can be written beneath it.
 
-### 6.7 The client (`knowledge-client`)
+### 6.7 The client, and a proxy in front (`knowledge-client`)
 
-- **`KnowledgeClient.connect("tcp:a:7400,tcp:b:7400,tcp:c:7400", credentials)`.** It tries them in turn, and follows
-  `NotLeader`. A lost leader is a lost link: C-6's settling and resending carry over unchanged, against the new leader.
-- **A second link** to a follower opens the first time a stale transaction is asked for.
-- **How long it keeps trying** is each call's deadline, as now.
+- **Addresses.** `KnowledgeClient.connect("tcp:a:7400,tcp:b:7400,tcp:c:7400", credentials)` tries them in turn until one
+  accepts, which is the leader. Behind a proxy it is one address.
+- **A second link,** to `readers`, opens the first time a stale transaction is asked for. Its addresses are a setting.
+- **`Engine.run(options, work)`** begins a transaction, gives it to `work`, and commits. After a conflict, a lost
+  session or a deadline it waits a little, longer each time, and starts again from the beginning. If a commit's answer
+  was lost, it settles the key first, and goes again only if the commit was not applied. If that cannot be known, it
+  throws and says so. `work` must therefore do nothing outside the engine that it cannot do twice.
+- **How long it keeps trying** is each call's deadline, or `run`'s time limit.
 
-### 6.8 The simulated cluster (`knowledge-testkit`)
+**What a proxy must do:**
+
+| | |
+|---|---|
+| **Pass TCP through** | HAProxy with `mode tcp`, nginx with `stream`, a cloud's network load balancer. One that expects HTTP will not work |
+| **Send clients to the replica whose port accepts** | The ordinary TCP check, or trying the next when one refuses. How soon it notices adds to a failover, so check about every second |
+| **Allow idle links longer than 10 s** | G4 sends something every 10 s |
+| **Use a second address for `readers`** | Any replica will do, so it may spread them |
+| **Stay out of the links between replicas** | They address each other directly (N-15) |
+
+Two cautions, for the docs. A proxy on the server's own machine lets the server listen on loopback, so its check for
+plain TCP passes even if the proxy accepts clients from anywhere: **the way from the client to the proxy is still not
+encrypted.** And a proxy that ends TLS needs something at the client's end that begins it, until G3.
+
+### 6.8 What is logged (`knowledge-shard-runtime`)
+
+The core and the shard report events as values. The `Replicator` logs them, one line each, with the numbers first and
+then, where there is something to be done, a sentence that says what. The engine logs nothing of its own today beyond
+the `Supervisor`'s lines.
+
+| When | The line says | And suggests |
+|---|---|---|
+| **A failover** | Who leads now, in which term, why the last stopped, and where the time went: noticing, electing, waiting out the lease, applying, opening | The largest part's setting: `election`, `lease`, or what made applying slow |
+| **A lease wait** | A read or commit waited for a renewal, for how long | Often: a slow disk or follower, or a lease too short for them |
+| **A slow majority** | Batches wait over 100 ms (`knowledge.replica.slow`); which replica is slow, and whether it is its disk or the network | That machine's disk or link |
+| **A follower falling behind** | How far, in records and time, and whether it is gaining | Before it passes `keep`, that a copy of the segments is coming |
+| **Too many elections** | Three in a minute, with who asked and why | If the leader was only paused, a longer `election`; the pause is measured and given |
+| **Clocks apart** | A replica's offset passes half of `max_offset` | Time synchronisation on that machine |
+| **No majority** | Writes have stopped, which replicas are missing and since when | What to start, or the tool |
+| **A replica that may not start** | Its directory is empty, or of another forming | The tool's commands, in full |
+| **Sessions coming back often** | How many links a minute dropped and resumed, and how long they had been idle | If always after the same time, a proxy's idle limit |
+
+A line that would repeat is held and counted, at most one of a kind every 10 s. On the client, a call that has waited 5
+s for a leader logs that it is waiting and what it has tried.
+
+### 6.9 The simulated cluster (`knowledge-testkit`)
 
 - **`Cluster`** runs any number of replicas on one thread, from one seed: their steps, their files (`FaultyFileIO`),
   their clocks (each with its own offset and rate) and the links between them, which drop, delay, repeat, reorder and
@@ -289,30 +368,34 @@ once that is committed and applied.
 | Module | What it gains |
 |---|---|
 | `knowledge-raft` (new) | The core and its message records. No threads, files or links |
+| `knowledge-api` | `Engine.run`; the stale option; `Replicas` |
 | `knowledge-storage` | Log format 2, manifest format 3, the vote file, copying segments out and in |
 | `knowledge-txn` | `lead` and `follow`; the two halves of `publish`; the lease; the keys' cleanup; stale snapshots |
 | `knowledge-shard` | The engine over a shard that may be following; `Replicas` |
-| `knowledge-shard-runtime` | `Replicator`; `Sessions` on a follower; settings |
-| `knowledge-shard-replica` | The accept end `peers`, and the counted connect ends |
-| `knowledge-wire` | Messages between replicas; `NotLeader`; administration; the stale option |
-| `knowledge-client` | Several addresses; following the leader; the second link |
-| `knowledge-testkit` | `Cluster` |
-| `proofs` | `Raft.lean`, `Failover.lean`, and both in `Differential.lean` |
+| `knowledge-shard-runtime` | `Replicator`; the log's lines; sessions that outlive a link; `Sessions` on a follower; settings |
+| `knowledge-shard-replica` | The accept ends `peers` and `readers`, and the counted connect ends |
+| `knowledge-server` | The offline tool |
+| `knowledge-wire` | Messages between replicas; resuming a session; administration; the stale option |
+| `knowledge-client` | Several addresses; resuming; `run`; the second link |
+| `knowledge-testkit` | `Cluster`, and the tests' proxy |
+| `proofs` | `Failover.lean` |
 
 ---
 
 ## 8. Test plan
 
-- **The model:** `RaftDifferentialTest` runs random schedules through the Java core and the model. Like
-  `DifferentialTest` it needs the Lean toolchain and is skipped by `mvn verify`. It is run by hand at every step
-  that touches the core or the sequencer, and the step says so.
+- **`DifferentialTest`,** as it is, by hand at every step that touches the sequencer, since `mvn verify` skips it. The
+  step says it was run.
 - **`RaftTest`:** the published hard cases, each by name.
 - **`ClusterTest`** (item 3): random seeds under every fault, on three and five replicas, with the planted faults.
 - **`LogReplacedTest`:** records replaced across segment boundaries, a crash at every write, and reading today's format
   from stored files.
 - **`FailoverTest`** (items 4 and 5): real processes, killed, paused and cut off.
 - **`FollowerReadTest`** (item 6), against the leader's rows at the same snapshot.
-- **`MembersTest`** (item 7).
+- **`FormTest`** (item 7), and each refusal of the tool.
+- **`ResumeTest`** (item 12): links cut at every point of a request, in process, over links and through the proxy.
+- **`RunTest`:** `Engine.run` under conflicts, kills and lost answers; its counter ends at the number of successes.
+- **`ProxyTest`** (item 11), and **`LoggedTest`** (item 13).
 - **The slice 1 to 6 suites once more,** each engine a client of three replicas whose leader is moved during the run.
 - **Latency:** `CommitLatencyTest` and `StreamThroughputTest`, before and after with one replica (item 8), and with
   three (N-18).
@@ -338,37 +421,45 @@ Each step ends with `mvn verify` green and a commit on `develop`.
 
 | Step | What | Shown by |
 |---|---|---|
-| **W0** | The rulings on §4 carried into architecture.md. `Raft.lean`, `Failover.lean`, the counterexamples | `lake build`, no `sorry`, standard axioms only |
+| **W0** | The rulings on §4 carried into architecture.md. `Failover.lean`, its counterexamples | `lake build`, no `sorry`, standard axioms only |
 | **W1** | Log format 2, manifest format 3, the vote file; reading today's; cleanup of expired keys | `LogReplacedTest`; the crash suite; item 9's first half |
-| **W2** | `knowledge-raft`, with elections, replication and the simulated network | `RaftTest`, `RaftDifferentialTest` |
+| **W2** | `knowledge-raft`, with elections, replication and the simulated network | `RaftTest`; the simulation's checks on the core alone |
 | **W3** | The shard in two parts; `publish` in two halves; the lease; one replica through the new path | Every existing suite; item 8 |
 | **W4** | Replicated shards in the simulated cluster: taking over, stepping down, copying segments | `ClusterTest`; item 3 |
-| **W5** | `Replicator`, links between replicas and their key, on daemons (needs G1) | Three runtimes in one JVM pass the suites |
-| **W6** | Adding, removing and transferring; administration and the audit | `MembersTest`; item 7 |
-| **W7** | The client follows the leader (needs G2); real processes | `FailoverTest`; items 4 and 5 |
-| **W8** | Followers' reads and sessions | `FollowerReadTest`; item 6 |
-| **W9** | Native; the numbers (N-18) | Items 8 and 10 |
-| **W10** | architecture.md, features.md and building.md say what was built (§6.2, §8, §9, §11.0, §11.1.1, §14, §15, §16.1) | The docs say what was built |
+| **W5** | `Replicator`, links between replicas and their key, on daemons (needs G1); the offline tool; the log's lines | Three runtimes in one JVM pass the suites; `FormTest`, `LoggedTest`; items 7 and 13 |
+| **W6** | Sessions that outlive a link; `Engine.run` (needs G4) | `ResumeTest`, `RunTest`; item 12 |
+| **W7** | The port only the leader opens (needs G5), the client's addresses (G2), handing over; real processes | `FailoverTest`; items 4 and 5 |
+| **W8** | The proxy: the tests' own, then HAProxy and nginx | `ProxyTest`; item 11 for writes |
+| **W9** | Followers' reads and sessions; `readers` through the proxy | `FollowerReadTest`; item 6 and the rest of 11 |
+| **W10** | Native; the numbers (N-18) | Items 8 and 10 |
+| **W11** | architecture.md, features.md and building.md say what was built (§6.2, §7.3, §8, §9, §11.0, §11.1.1, §14, §15, §16.1), with how to run behind a proxy and how to replace a disk | The docs say what was built |
 
-W1 and W2 need nothing from each other. G1 and G2 are changes to `vexelray-runtime`, and can be made any time before W5
-and W7.
+W1, W2 and W6 need nothing from each other. **W6 is useful with a single node,** behind a proxy or not, so it can be
+done first if that is wanted sooner. The changes to `vexelray-runtime` can be made any time before the steps that need
+them.
 
 ---
 
 ## 11. Risks
 
-- **The proof of Raft may not fit** (N-3). It is first so that this is known before anything depends on it.
+- **Our Raft is checked by simulation, not proved** (N-3). The simulation is only as good as the faults it makes, so the
+  planted faults of §6.9 are what show it can see. The published hard cases are tests by name.
+- **Resuming a session touches every request.** Each needs a number and a kept reply. A streamed answer, such as a
+  page of rows, may be large to keep; only the last of each cursor is.
 - **`publish` in two halves touches every commit.** W3 changes the single node's path with no replica yet, so that a
   fault or a slowdown there is found alone. Slice 6 found its slowdown only once data was flushed, so item 8 is
   measured with flushed data too.
 - **A forced record that is damaged later looks like a torn write.** Recovery drops the end of the last segment from the
-  first bad record (slice 1). On a replica that means forgetting what it acknowledged, which is finding 4 in small. The
-  model assumes a disk keeps what it forced. Telling the two apart needs the forced position kept somewhere else, and is
+  first bad record (slice 1). On a replica that means forgetting what it acknowledged, which is finding 4 in small. Raft
+  assumes a disk keeps what it forced. Telling the two apart needs the forced position kept somewhere else, and is
   left open.
 - **Three replicas do three times the work:** every one flushes, merges and builds vector indexes.
 - **A long pause looks like a death.** A stopped process may lead no longer when it wakes. The lease makes that
   safe, but on a loaded machine elections could come too often. The 1 to 2 s is a guess, to be tuned in W7.
-- **Two replicas are worse than one:** a majority of two is both, so either failing stops writes. `add` should say so.
+- **Two replicas are worse than one:** a majority of two is both, so either failing stops writes. The tool says so when
+  asked to form two.
+- **Between a lost disk and the next planned stop there is no spare.** Of three, two are left, and losing one more stops
+  writes. The log says so at every start and once an hour.
 - **Mixed versions.** Replacing a build one replica at a time needs replicas of two builds to understand each other. The
   messages declare their compatibility as the wire does, but nothing here tests a rolling upgrade across a format
   change.
