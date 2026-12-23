@@ -48,8 +48,7 @@ public final class LogWriter implements Closeable {
         w.term = recovered.lastTerm();
         LogRecovery.Tail tail = recovered.tail();
         long next = switch (tail.state()) {
-            case NONE -> 1;
-            case SEALED -> tail.segment() + 1;
+            case NONE, SEALED -> tail.segment() + 1;
             case HEADERLESS -> {
                 io.delete(LogFormat.segmentName(tail.segment()));
                 io.syncDirectory();

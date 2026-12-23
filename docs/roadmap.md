@@ -25,7 +25,7 @@ throughout, and switched on afterwards.
 ## Next: distribution
 
 M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Its decisions are ruled, and its proof,
-file formats and replication core are done, and a shard's one replica commits through that core. Nothing replicates yet.
+file formats and replication core are done, and shards replicate and fail over in simulation (W4). No server does yet.
 
 | # | Milestone | What |
 |---|---|---|

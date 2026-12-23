@@ -401,6 +401,35 @@ final class GuardsTest {
                 new ConstantPool(List.of(), Set.of(), Set.of(CLAIMS + ".claimed", CLAIMS + ".isEmpty"))));
     }
 
+    static final String STORE = ENGINE + "storage/store/VersionStore";
+
+    /** What applies a record, by the class in {@code file}, unless it is the replica or its sequencer. */
+    static List<String> applies(String file, ConstantPool pool) {
+        for (String may : List.of("txn/Replica", "txn/Sequencer")) {
+            if (file.equals(ENGINE + may + ".class") || file.startsWith(ENGINE + may + "$")) {
+                return List.of();
+            }
+        }
+        return pool.members().stream().filter(m -> m.startsWith(STORE + ".apply") && !m.endsWith(".appliedIndex"))
+                .sorted().toList();
+    }
+
+    /** Slice 7's guard 2: a record is applied once the core says that it is committed, and by nobody else. */
+    @Test
+    void slice7Guard2OnlyTheReplicaAndItsSequencerApplyRecords() {
+        List<String> found = new ArrayList<>();
+        ConstantPool.module(Sequencer.class).forEach((file, pool) -> applies(file, pool)
+                .forEach(m -> found.add(file + " uses " + m)));
+        assertEquals(List.of(), found);
+    }
+
+    @Test
+    void slice7Guard2SeesAnotherClassApplyingThem() {
+        ConstantPool sequencer = ConstantPool.of(Sequencer.class);
+        assertEquals(List.of(STORE + ".apply"), applies(ENGINE + "txn/Shard.class", sequencer));
+        assertEquals(List.of(STORE + ".apply"), applies(ENGINE + "txn/ReplicaHelper.class", sequencer));
+    }
+
     static List<String> compat(ConstantPool pool) {
         List<String> found = new ArrayList<>();
         if (pool.utf8().contains(INTRABUF) && !(pool.utf8().contains("compat")

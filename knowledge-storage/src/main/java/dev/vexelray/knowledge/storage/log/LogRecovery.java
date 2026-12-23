@@ -48,7 +48,8 @@ public final class LogRecovery {
      * Where the log ends.
      *
      * @param state   what the last segment looks like
-     * @param segment its number; 0 when {@link TailState#NONE}
+     * @param segment its number; when {@link TailState#NONE}, the one before the first to be made: 0, but for a log
+     *                that begins anew
      * @param end     the offset just past its last valid record (or seal)
      * @param size    the file's size; more than {@code end} when there is a torn tail
      * @param records the records in it
@@ -96,6 +97,16 @@ public final class LogRecovery {
      * @throws LogCorruptedException if the log is damaged beyond a torn tail, or segment {@code from} is missing
      */
     public static Recovered recover(FileIO io, LogConfig config, long from) throws IOException {
+        return recover(io, config, from, 0);
+    }
+
+    /**
+     * The same, for a log that may begin anew at segment {@code from}, after a copy of a store was put in place (slice 7
+     * plan N-8): a crash may have come before that segment was made.
+     *
+     * @param begins the index the first record of segment {@code from} takes, if the log begins anew there; else 0
+     */
+    public static Recovered recover(FileIO io, LogConfig config, long from, long begins) throws IOException {
         List<Long> segments = new ArrayList<>();
         List<Long> obsolete = new ArrayList<>();
         for (String name : io.list()) {
@@ -105,6 +116,10 @@ public final class LogRecovery {
             } else if (n > 0) {
                 segments.add(n);
             }
+        }
+        if (from > 0 && begins > 0 && segments.isEmpty()) {
+            return new Recovered(List.of(), 0, new Tail(TailState.NONE, from - 1, 0, 0, 0), List.copyOf(obsolete),
+                    begins);
         }
         if (from > 0 && (segments.isEmpty() || segments.getFirst() != from)) {
             throw new LogCorruptedException("segment " + from + ", the first the manifest needs (its last flushed "
@@ -152,7 +167,9 @@ public final class LogRecovery {
             records.addAll(own);
             next = first == 0 ? 0 : first + own.size();
         }
-        if (next == 0) {
+        if (next == 0 && begins > 0) {
+            next = begins;                      // its first segment has no header yet
+        } else if (next == 0) {
             number(records, 1);
             next = 1 + records.size();
         }
@@ -188,6 +205,39 @@ public final class LogRecovery {
         }
         long first = LogFormat.readHeader(h.payload(), segment).firstIndex();
         return first == 0 ? Long.MAX_VALUE : first;
+    }
+
+    /**
+     * The term of the first record of the sealed segment {@code segment}, in format 2, read without the rest of it; -1
+     * if it has no record.
+     *
+     * @throws LogCorruptedException if that record is damaged
+     */
+    public static long firstTerm(FileIO io, LogConfig config, long segment) throws IOException {
+        int most = config.maxRecordBytes() + LogFormat.MAX_PLACE_BYTES;
+        try (ReadFile f = io.openRead(LogFormat.segmentName(segment))) {
+            long rest = f.size() - LogFormat.HEADER_FRAME_BYTES;
+            for (int size = 4 << 10; ; size = Frames.size(most)) {
+                byte[] bytes = new byte[(int) Math.min(rest, size)];
+                f.read(LogFormat.HEADER_FRAME_BYTES, bytes, 0, bytes.length);
+                Frames.Read read = Frames.read(bytes, 0, bytes.length, most);
+                if (read instanceof Frames.Frame r) {
+                    if (r.type() == LogFormat.SEAL) {
+                        return -1;
+                    }
+                    try {
+                        ByteReader in = new ByteReader(r.payload());
+                        Varint.read(in);
+                        return Varint.read(in);
+                    } catch (MalformedException e) {
+                        throw new LogCorruptedException("segment " + segment + "'s first record: " + e.getMessage());
+                    }
+                }
+                if (!(read instanceof Frames.Truncated) || bytes.length == rest || size > 4 << 10) {
+                    throw new LogCorruptedException("segment " + segment + "'s first record: " + describe(read));
+                }
+            }
+        }
     }
 
     /**

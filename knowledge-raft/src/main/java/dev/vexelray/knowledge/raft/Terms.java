@@ -44,6 +44,15 @@ public final class Terms {
         return this;
     }
 
+    /** Adds the records after the last up to {@code index}, all of the last one's term. */
+    public Terms addUpTo(long index) {
+        if (index < last) {
+            throw new IllegalArgumentException("up to " + index + " after " + last);
+        }
+        last = index;
+        return this;
+    }
+
     /** The index before the first record kept. */
     public long base() {
         return base;

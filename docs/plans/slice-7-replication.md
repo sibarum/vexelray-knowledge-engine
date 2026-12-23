@@ -1,7 +1,7 @@
 # Slice 7: replication
 
 Status: **ruled 2026-12-22.** The author ruled on N-3, N-4 and N-7, asked for N-10, N-13 and N-19, and accepted the rest
-as recommended. W0 to W3 are done (§13).
+as recommended. W0 to W4 are done (§13).
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -419,7 +419,8 @@ Long runs take a size by a system property and default to about a minute.
 ## 9. Architecture guards (`knowledge-architecture`)
 
 1. `knowledge-raft` names no `FileIO`, `PhysicalClock`, link or thread.
-2. Only the `Raft` core's output applies a record: nothing but the replica's own step calls `VersionStore.apply`.
+2. Only the `Raft` core's output applies a record: nothing but the replica's own step, and the sequencer it hands its
+   lead to, calls `VersionStore.apply`.
 3. Every handler of a message between replicas checks the end its peer came by.
 4. Every `Wire.UP` record is in `Requests.PRIVILEGE`, as now, and says whether a follower may answer it.
 
@@ -584,3 +585,56 @@ are in architecture.md.
 - **Left to W4:** what several replicas need. Sending and hearing messages, waiting `max_offset` past another replica's
   lease, holding back records not known to be committed, copies, and what the audit has queued when the lead is lost.
   **Left to W5:** logging the waits a lease causes.
+
+**W4 (2026-12-23).** Whole shards as replicas of each other, in simulation. No deployable runs more than one yet.
+
+- **`Shard.openReplica`** opens one of several: it follows until elected. `replicate(heard)` is its replicator's step,
+  and `replicateAt()` says when the next is due. `Peers` is the way to the others, and `PeerMessage` what they say.
+  W5's daemon and links fill those in.
+- **Held back:** a replica that opens applies only what its segments cover. The rest of its log waits until the core says
+  it is committed, or is replaced.
+- **Taking over:** the first record a new leader proposes is a lease that reaches no further than those before it. Once
+  that is committed and applied, so is all it inherited. It then waits until its clock is `max_offset` past the
+  highest lease in the log, and past the newest commit. Only then does the shard lead.
+- **A lead is a `Lead`,** one for each term, which is what the sequencer writes through. When the term is over it takes no
+  more records. A batch it refuses never left the replica, so it is not in doubt; one sent before is.
+- **Copies are pulled:** the leader offers its segments, and the follower asks for one piece at a time, so a lost message
+  costs one piece. Each file's checksums are checked before it counts. One replacement of the manifest puts them all in
+  place, and the shard is then closed and opened again.
+- **How much log is kept** for a follower that is down: `knowledge.replica.keep`, 1 GiB. This and the election's times
+  are in `ReplicaSettings`; W5 gives them their names in the settings.
+- **A restart keeps what the kept log is for.** Recovery reads the log only from the last flush on, so the terms before
+  that come from the first record of each older segment. Without this, a leader that restarted would have sent a whole
+  copy to any follower further behind than its last flush.
+- **What a replica follows from its commits** (feeds, coverage of embeddings, vector indexes) goes no further than the
+  lease, or the newest commit applied. The next leader may commit just above the lease, though the old one's clock had
+  passed that.
+- **Shown by:**
+  - `ClusterTest`: 150 clusters of three and five in every build, about 3 s. Disks fail at any write, links lose, delay,
+    repeat and part, whole replicas pause, and a replicator hangs while its replica goes on serving. 8,000 were run
+    once: 507,000 commits acknowledged, 30,000 times a replica led, 84,000 crashes and 5,600 copies, no fault found. Its
+    clients use snapshot isolation, the strongest there is so far;
+  - `ReplicaThreadsTest`: three replicas in real time, a thread for each step, the leader cut off six times;
+  - `HeldBackTest`: records held back and replaced, copies with a crash at every write and with damaged bytes, and the
+    terms found again over 300 random logs;
+  - guard 2 (§9), red on a planted class;
+  - `DifferentialTest`, which `mvn verify` skips, was run by hand and agrees with the model.
+- **The simulation found one fault in the build:** a segment's trailer names the segment by its number, and each replica
+  numbers its own, so no copy could be put in place. The receiver now checks the trailer and writes its own number.
+- **Planted faults.** Three are seen in every build: a lease ignored, a wait for it without `max_offset`, and a leader
+  deciding early. The others were planted by hand, one at a time:
+  - applying what is not committed, and a force left out, were seen at once;
+  - a commit in doubt called refused, the wait without `max_offset`, and followers of commits going past the lease were
+    not, until `ClusterTest` was made sharper;
+  - a vote not saved is seen only after many clusters (66 and 335 in two runs); `RaftClusterTest` is the test for that;
+  - a copy that loses the lease is caught by `HeldBackTest`;
+  - **one is not caught:** a copy put in place without asking again whether it is still wanted. That can matter only
+    within one step, and the check stays.
+- **Speed is as in W3.** Twelve alternating rounds against the build before the slice, by their medians: a lone commit
+  1.84 → 1.80 ms in memory and 1.45 → 1.41 ms flushed, streams within 2 %. A lone commit takes about 1.1 or 1.9 ms from
+  one run to the next in either build, so fewer rounds can mislead.
+- **`EmbedWorkTest`** had asserted at once what a tracker does a moment after a commit. It now waits for it.
+- **Not yet shown:** changefeeds and vector indexes on a follower are kept up by the same path as on a leader, but no test
+  with faults reads them there. That belongs with followers' reads (W9).
+- **Left to W5:** the daemon, the links, and the log's lines. What the audit has queued when the lead is lost stays
+  queued until this replica leads again.

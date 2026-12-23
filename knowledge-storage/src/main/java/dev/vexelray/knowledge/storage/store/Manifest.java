@@ -59,6 +59,11 @@ record Manifest(long generation, Covered covered, List<Long> segments, List<Inde
         return new Manifest(generation, covered, segments, indexFiles, replicas);
     }
 
+    /** The next manifest, of another replica's store put in place of this one's. It has no index files yet. */
+    Manifest copied(Covered covered, List<Long> segments) {
+        return new Manifest(generation + 1, covered, segments, List.of(), replicas);
+    }
+
     /** The next manifest, of a store that is one of {@code replicas}. */
     Manifest withReplicas(Replicas replicas) {
         return new Manifest(generation + 1, covered, segments, indexFiles, replicas);

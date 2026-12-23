@@ -270,7 +270,7 @@ public final class Sequencer {
     private static final Batch NOTHING = new Batch(List.of(), Map.of());
 
     private final VersionStore store;
-    private final Replica replica;
+    private final Lead replica;
     private final ReplicaSettings leading;
     private final SequencerClock clock;
     private final SequencerConfig config;
@@ -336,7 +336,7 @@ public final class Sequencer {
     /** Held to step, and to stop. */
     private final Object stepping = new Object();
 
-    private Sequencer(VersionStore store, Replica replica, ReplicaSettings leading, Timestamp lease,
+    private Sequencer(VersionStore store, Lead replica, ReplicaSettings leading, Timestamp lease,
                       SequencerClock clock, SequencerConfig config, Timestamp lowWater, Describer describer) {
         this.store = store;
         this.replica = replica;
@@ -355,10 +355,10 @@ public final class Sequencer {
      */
     static Sequencer open(VersionStore store, SequencerClock clock, SequencerConfig config, Timestamp lowWater,
                           Describer describer) throws IOException {
-        return unleased(store, new Replica(store), clock, config, lowWater, describer);
+        return unleased(store, Shard.alone(store), clock, config, lowWater, describer);
     }
 
-    static Sequencer unleased(VersionStore store, Replica replica, SequencerClock clock, SequencerConfig config,
+    static Sequencer unleased(VersionStore store, Lead replica, SequencerClock clock, SequencerConfig config,
                               Timestamp lowWater, Describer describer) throws IOException {
         return open(store, replica, ReplicaSettings.DEFAULT, Timestamp.MAX, clock, config, lowWater, describer);
     }
@@ -370,14 +370,14 @@ public final class Sequencer {
      * @param lowWater every key's timestamp-cache value to start with: at or above every read the shard may have served
      *                 before, by this replica or another. Its clock is above that
      */
-    static Sequencer open(VersionStore store, Replica replica, ReplicaSettings leading, SequencerClock clock,
+    static Sequencer open(VersionStore store, Lead replica, ReplicaSettings leading, SequencerClock clock,
                           SequencerConfig config, Timestamp lowWater, Describer describer) throws IOException {
         Sequencer s = open(store, replica, leading, Timestamp.ZERO, clock, config, lowWater, describer);
         s.renewing = true;
         return s;
     }
 
-    private static Sequencer open(VersionStore store, Replica replica, ReplicaSettings leading, Timestamp lease,
+    private static Sequencer open(VersionStore store, Lead replica, ReplicaSettings leading, Timestamp lease,
                                   SequencerClock clock, SequencerConfig config, Timestamp lowWater,
                                   Describer describer) throws IOException {
         Sequencer s = new Sequencer(store, replica, leading, lease, clock, config, lowWater, describer);
@@ -577,6 +577,13 @@ public final class Sequencer {
                 send(batch, decide(batch.stream().map(Submitted::work).toList()));
                 settle();
                 return true;
+            } catch (NotLeader e) {
+                // The lead ended before this batch was appended. What was sent before it may yet be committed.
+                end(e, e, doubted(e.getMessage()));
+                for (Submitted s : batch) {
+                    s.answer().completeExceptionally(e);
+                }
+                return true;
             } catch (IOException | RuntimeException e) {
                 IOException failed = new IOException("the sequencer has failed; reopen the shard", e);
                 end(failed, e, e);
@@ -596,9 +603,13 @@ public final class Sequencer {
         synchronized (stepping) {
             if (over == null) {
                 NotLeader stopped = new NotLeader(why, false);
-                end(stopped, stopped, new NotLeader(why + "; whether this was committed is not known yet", true));
+                end(stopped, stopped, doubted(why));
             }
         }
+    }
+
+    private static NotLeader doubted(String why) {
+        return new NotLeader(why + "; whether this was committed is not known yet", true);
     }
 
     /** Refuses all work from now on with {@code why}, the queued with {@code queued}, the out with {@code sent}. */
@@ -926,6 +937,14 @@ public final class Sequencer {
     }
 
     /**
+     * The same without asking for a renewal: for the shard's own steps, which are to keep nothing busy. A later leader
+     * may commit above it, though the applied watermark is higher.
+     */
+    Timestamp settledTo() {
+        return Timestamp.min(appliedWatermark(), lease);
+    }
+
+    /**
      * Under the lock: whether the lease reaches {@code at}. If less than half of one is left beyond that, it asks for a
      * renewal, so that a shard being read rarely waits for one, and one that is not renews none.
      */
@@ -1043,11 +1062,11 @@ public final class Sequencer {
                 lock.unlock();
             }
         }
-        List<Replica.Record> all = new ArrayList<>(records.size() + 1);
+        List<Lead.Record> all = new ArrayList<>(records.size() + 1);
         if (granted != null) {
-            all.add(new Replica.Lease(granted));
+            all.add(new Lead.Lease(granted));
         }
-        records.forEach(r -> all.add(new Replica.Commit(r)));
+        records.forEach(r -> all.add(new Lead.Commit(r)));
         List<LogPosition> at;
         try {
             at = all.isEmpty() ? List.of() : replica.append(all);

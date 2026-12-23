@@ -5,6 +5,7 @@ import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.storage.io.FaultyFileIO;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
+import dev.vexelray.knowledge.storage.log.LogPosition;
 import dev.vexelray.knowledge.storage.store.VersionStore;
 import org.junit.jupiter.api.Test;
 
@@ -31,16 +32,36 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class BatchesOutTest {
 
     /** Commits only up to where it is let. */
-    static final class Held extends Replica {
+    static final class Held implements Lead {
+        final Lead lead;
         long upTo;
+        String over;
 
         Held(VersionStore store) throws IOException {
-            super(store);
+            lead = Shard.alone(store);
         }
 
         @Override
-        long committed() {
-            return Math.min(upTo, super.committed());
+        public int self() {
+            return lead.self();
+        }
+
+        @Override
+        public List<LogPosition> append(List<Record> records) throws IOException {
+            if (over != null) {
+                throw new NotLeader(over, false);
+            }
+            return lead.append(records);
+        }
+
+        @Override
+        public long last() {
+            return lead.last();
+        }
+
+        @Override
+        public long committed() {
+            return Math.min(upTo, lead.committed());
         }
     }
 
@@ -222,6 +243,18 @@ final class BatchesOutTest {
             assertFalse(n.sequencer.canRead(before), "it leads no more, so it reads nothing");
             assertThrows(NotLeader.class, () -> n.sequencer.awaitApplied(before, 1, TimeUnit.HOURS));
             assertEquals(before, n.sequencer.appliedWatermark(), "still below what is in doubt");
+        }
+    }
+
+    @Test
+    void aLeadLostBeforeABatchIsSentRefusesItWithoutDoubt() throws IOException {
+        try (Node n = Node.open()) {
+            CompletableFuture<Outcome> out = n.send(write(1, 1, 0, 10));
+            n.held.over = "replica 2 leads";
+            CompletableFuture<Outcome> next = n.send(write(2, 2, 0, 20));
+            assertFalse(refused(next).inDoubt(), "it never left this replica");
+            assertTrue(refused(out).inDoubt());
+            assertFalse(refused(n.sequencer.submit(write(3, 3, 0, 30))).inDoubt());
         }
     }
 

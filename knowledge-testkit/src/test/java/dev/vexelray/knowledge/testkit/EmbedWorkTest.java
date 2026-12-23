@@ -371,7 +371,7 @@ final class EmbedWorkTest {
         assertThrows(AccessDenied.class, () -> bot.take(N1, 1), "EMBED alone does not read the text");
         change(new SecurityChange.AddGrant(Grant.on("bot", Action.SELECT, "note", "text")));
         assertTrue(send(bot, null, Write.embed(work(bot, N1, 1).getFirst(), N1, V, null), CommitOptions.none()).committed());
-        assertEquals(0, covered(Timestamp.ZERO.next()).pending());
+        awaitPending(0);                        // its tracker follows the commit a moment later
         assertTrue(bot.coverage(N1).position().compareTo(Timestamp.ZERO) > 0);
         assertTrue(EntityTest.commit(bot, t -> t.unembed("note", a, N1)).committed());
         assertEquals(null, vector(a));

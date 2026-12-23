@@ -233,6 +233,34 @@ final class SegmentFile implements VersionSource {
 
     // ---- reading ----
 
+    /**
+     * The trailer {@code t} of another store's segment, for the same bytes as segment {@code number} of this one: each
+     * store numbers its own.
+     *
+     * @throws StoreCorruptedException if it is not a whole trailer
+     */
+    static byte[] renumbered(byte[] t, long number) throws StoreCorruptedException {
+        CRC32C crc = new CRC32C();
+        crc.update(t, 0, TRAILER_BYTES - 4);
+        ByteReader in = new ByteReader(t);
+        byte[] magic = in.readBytes(MAGIC.length);
+        int format = in.readInt();
+        in.readLong();
+        byte[] rest = in.readBytes(TRAILER_BYTES - 4 - MAGIC.length - 4 - 8);
+        if (!java.util.Arrays.equals(magic, MAGIC) || in.readInt() != (int) crc.getValue()) {
+            throw new StoreCorruptedException("the trailer of a copied segment is damaged");
+        }
+        ByteWriter out = new ByteWriter(TRAILER_BYTES);
+        out.writeBytes(MAGIC);
+        out.writeInt(format);
+        out.writeLong(number);
+        out.writeBytes(rest);
+        crc.reset();
+        crc.update(out.toByteArray(), 0, TRAILER_BYTES - 4);
+        out.writeInt((int) crc.getValue());
+        return out.toByteArray();
+    }
+
     /** Opens segment {@code number}, checking its trailer and index. */
     static SegmentFile open(FileIO io, long number) throws IOException {
         String name = name(number);

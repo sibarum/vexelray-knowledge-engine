@@ -83,8 +83,7 @@ public final class FeedLog {
         this.nowMicros = nowMicros;
         this.settings = settings;
         this.openedAt = store.logSegment();
-        List<LogRecord> recovered = store.recovered().records();
-        this.lastFed = recovered.isEmpty() ? new LogPosition(openedAt, 0) : recovered.getLast().position();
+        this.lastFed = lastReplayed(store);
         List<Long> kept = store.logSegments();
         this.pinAt = kept.isEmpty() ? openedAt : kept.getFirst();
         if (pinAt <= 1) {
@@ -103,6 +102,17 @@ public final class FeedLog {
             floor = first != null ? first.previous() : recoveredTo;
         }
         store.logPin(this::pin);
+    }
+
+    /**
+     * Where the last record that recovery applied is: every one handed on later is after it. If it applied none, a
+     * position before all that it held back, or all to come.
+     */
+    static LogPosition lastReplayed(VersionStore store) {
+        List<LogRecord> applied = store.replayed();
+        List<LogRecord> found = store.recovered().records();
+        return !applied.isEmpty() ? applied.getLast().position()
+                : new LogPosition(found.isEmpty() ? store.logSegment() : found.getFirst().position().segment(), 0);
     }
 
     /** What to call when a live tap has something new: a consumer that is not waiting in {@link Tap#await}. */

@@ -159,14 +159,12 @@ public final class VectorIndexes {
         }
         // The commits the log still holds: those after an index file's checkpoint are its catch-up. Loading or
         // building an index drops what it already holds.
-        LogPosition last = null;
-        for (LogRecord r : shard.store.recovered().records()) {
+        for (LogRecord r : shard.store.replayed()) {
             if (r.type() == LogFormat.COMMIT) {
                 feed(r.commit(), r.position());
-                last = r.position();
             }
         }
-        lastFed = last != null ? last : new LogPosition(shard.store.logSegment(), 0);
+        lastFed = FeedLog.lastReplayed(shard.store);
         shard.store.logPin(this::pinnedSegment);
     }
 

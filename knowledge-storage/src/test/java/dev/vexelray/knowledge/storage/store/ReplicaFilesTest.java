@@ -135,9 +135,9 @@ final class ReplicaFilesTest {
         Manifest three = Manifest.read(io).withReplicas(new Replicas(forming, List.of(1, 2, 5), 2));
         three.write(io);
         assertEquals(three, Manifest.read(io));
-        StoreCorruptedException e = assertThrows(StoreCorruptedException.class,
-                () -> VersionStore.open(io, VersionStoreTest.SMALL));
-        assertTrue(e.getMessage().contains("replica 2 of [1, 2, 5]"), e.getMessage());
+        try (VersionStore of3 = VersionStore.open(io, VersionStoreTest.SMALL)) {
+            assertEquals(three.replicas(), of3.replicas());
+        }
         assertThrows(IllegalArgumentException.class, () -> three.write(io, 2), "format 2 cannot say it");
         assertThrows(IllegalArgumentException.class, () -> new Replicas(forming, List.of(1, 2), 3));
         assertThrows(IllegalArgumentException.class, () -> new Replicas(forming, List.of(2, 2), 2));

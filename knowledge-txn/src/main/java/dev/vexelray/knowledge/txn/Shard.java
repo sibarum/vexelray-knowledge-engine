@@ -35,6 +35,11 @@ import dev.vexelray.knowledge.index.IndexPlugins;
 import dev.vexelray.knowledge.index.SecondaryIndex;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
+import dev.vexelray.knowledge.storage.log.LogFormat;
+import dev.vexelray.knowledge.storage.log.LogPosition;
+import dev.vexelray.knowledge.storage.log.LogRecord;
+import dev.vexelray.knowledge.storage.store.Replicas;
+import dev.vexelray.knowledge.storage.store.StoreCorruptedException;
 import dev.vexelray.knowledge.storage.store.VersionStore;
 import dev.vexelray.knowledge.time.ClockOffsetException;
 import dev.vexelray.knowledge.time.Hlc;
@@ -52,6 +57,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /**
  * One shard's transactional core (slice 1 plan §7.4, §7.5): the version store, the sequencer, the catalog and the ID
@@ -60,8 +66,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>It is in two parts (slice 7 plan §6.4). What is here every replica has: the store, the catalog, and what is kept
  * from the commits applied. What decides and writes only the {@link Leader} has, which comes with {@link #lead} and
- * goes with {@link #follow}. Without one, whatever needs it is refused as {@link NotLeader}. Until W4 a shard has one
- * replica, which leads from when it opens.
+ * goes with {@link #follow}. Without one, whatever needs it is refused as {@link NotLeader}. The {@link Replica} says
+ * when: a shard with one leads from when it opens, one of several ({@link #openReplica}) when it is elected.
  */
 public final class Shard implements AutoCloseable {
 
@@ -69,8 +75,13 @@ public final class Shard implements AutoCloseable {
     final Replica replica;
     /** What only a leader has; {@code null} while this replica does not lead. */
     private volatile Leader leader;
-    /** While it does not lead, up to where it knows that every commit is applied. */
-    private volatile Timestamp followed;
+    /**
+     * The newest commit applied, or what the shard recovered to: the log's later commits, by this leader or another, are
+     * all above it. The engine's own rows do not count.
+     */
+    private volatile Timestamp newest;
+    /** The highest stamp of any row applied, the engine's own among them: a leader's clock must be past it. */
+    private volatile Timestamp highest;
     final Catalog catalog;
     final SecurityCatalog security;
     /** {@link Access} by role, schema and security state: both are cached by version, so identity is enough. */
@@ -98,10 +109,9 @@ public final class Shard implements AutoCloseable {
     /** Open snapshots and how many transactions hold each: what holds back the GC horizon. */
     private final ConcurrentSkipListMap<Timestamp, Integer> snapshots = new ConcurrentSkipListMap<>();
 
-    private Shard(VersionStore store, Replica replica, Hlc hlc, ShardSettings settings, Wakeup wakeup)
+    private Shard(VersionStore store, Hlc hlc, ShardSettings settings, Wakeup wakeup, Maker maker)
             throws IOException {
         this.store = store;
-        this.replica = replica;
         this.catalog = new Catalog(store);
         this.security = new SecurityCatalog(store);
         this.hlc = hlc;
@@ -109,13 +119,92 @@ public final class Shard implements AutoCloseable {
         this.wakeup = wakeup;
         this.txnIds = new AtomicLong(hlc.current().wallMicros() << 4);
         this.recoveredTo = hlc.current();
-        this.followed = recoveredTo;
+        this.newest = recoveredTo;
+        this.highest = recoveredTo;
         this.vectors = new VectorIndexes(this, catalog.at(Timestamp.MAX));
         this.coverages = new Coverages(this, settings.embed());
         this.feeds = new FeedLog(store, this::closed, settings.clock()::nowMicros, settings.feeds(), recoveredTo);
         store.wakeups(() -> wakeup.wake(Step.FLUSHER), () -> wakeup.wake(Step.COMPACTOR));
         this.audit = new SecurityAudit(store, hlc, settings.securityAudit());
         audit.wake(() -> wakeup.wake(Step.SEQUENCER));
+        this.replica = maker.make(store, new ReplicaHost());
+    }
+
+    /** Makes the replica of a shard. */
+    interface Maker {
+        Replica make(VersionStore store, Replica.Host host) throws IOException;
+    }
+
+    /** What the replica tells this shard. */
+    private final class ReplicaHost implements Replica.Host {
+
+        @Override
+        public void lead(Lead lead, Timestamp served) throws IOException {
+            Shard.this.lead(lead, served);
+            for (String step : Step.NAMES) {
+                wakeup.wake(step);
+            }
+        }
+
+        @Override
+        public void follow(String why) {
+            Shard.this.follow(why);
+        }
+
+        @Override
+        public void applied(List<LogRecord> records) {
+            List<CommitRecord> commits = new ArrayList<>(records.size());
+            List<LogPosition> positions = new ArrayList<>(records.size());
+            for (LogRecord r : records) {
+                if (r.type() == LogFormat.COMMIT) {
+                    commits.add(r.commit());
+                    positions.add(r.position());
+                }
+            }
+            Shard.this.applied(commits, positions);
+            published();
+        }
+
+        @Override
+        public void committed() {
+            wakeup.wake(Step.SEQUENCER);
+        }
+
+        @Override
+        public Timestamp newest() {
+            return highest;
+        }
+    }
+
+    /** The lead of a store's only replica, for a sequencer without a shard. */
+    static Lead alone(VersionStore store) throws IOException {
+        Lead[] got = {null};
+        Replica r = new Replica(store, ShardSettings.defaults(), Peers.NONE, new Replica.Host() {
+            @Override
+            public void lead(Lead lead, Timestamp served) {
+                got[0] = lead;
+            }
+
+            @Override
+            public void follow(String why) {
+                throw new IllegalStateException("the only replica stopped leading: " + why);
+            }
+
+            @Override
+            public void applied(List<LogRecord> records) {
+            }
+
+            @Override
+            public void committed() {
+            }
+
+            @Override
+            public Timestamp newest() {
+                return Timestamp.ZERO;
+            }
+        }, Timestamp.ZERO, () -> 0, 0);
+        r.step(List.of());
+        return got[0];
     }
 
     // ---- leading and following (slice 7 plan §6.4) ----
@@ -128,11 +217,11 @@ public final class Shard implements AutoCloseable {
      *
      * @param served at or above every read served before
      */
-    void lead(Timestamp served) throws IOException {
+    void lead(Lead lead, Timestamp served) throws IOException {
         if (leader != null) {
             throw new IllegalStateException("it leads already");
         }
-        Sequencer sequencer = Sequencer.open(store, replica, settings.replica(), SequencerClock.of(hlc),
+        Sequencer sequencer = Sequencer.open(store, lead, settings.replica(), SequencerClock.of(hlc),
                 settings.sequencer(), served, this::describe);
         IdGenerator generator = IdGenerator.open(store, settings.clock(), settings.generatorId(),
                 settings.waitMillis());
@@ -154,10 +243,32 @@ public final class Shard implements AutoCloseable {
         Leader l = leader;
         if (l != null) {
             l.stop(why);
-            followed = l.sequencer.appliedWatermark();
+            newest = Timestamp.max(newest, l.sequencer.settledTo());
             leader = null;
             audit.again();
         }
+    }
+
+    /**
+     * One step of its replica (slice 7 plan §6.5): takes what the others sent, and what the time asks for. For a shard
+     * opened by {@link #openReplica}, by one thread, whenever something is heard and at {@link #replicateAt}.
+     *
+     * @return whether the shard goes on. If not, a copy of the leader's store has taken this one's place: close it and
+     *         open it again
+     */
+    public boolean replicate(List<PeerMessage> heard) throws IOException {
+        replica.step(heard);
+        return !replica.copied();
+    }
+
+    /** When {@link #replicate} is due though nothing is heard, by the clock given to {@link #openReplica}. */
+    public long replicateAt() {
+        return replica.wakeAt();
+    }
+
+    /** Whether this replica leads the shard, and takes reads and commits. */
+    public boolean leads() {
+        return leader != null;
     }
 
     /** What this replica has as the leader. */
@@ -169,16 +280,19 @@ public final class Shard implements AutoCloseable {
         return l;
     }
 
-    /** The applied watermark: every commit at or below it that this replica knows of is applied. */
+    /**
+     * The applied watermark, for what is kept from the commits applied: all at or below it are, and none is still to
+     * come, from this leader or a later one. Without anybody reading, it stops at the lease.
+     */
     Timestamp watermark() {
         Leader l = leader;
-        return l == null ? followed : l.sequencer.appliedWatermark();
+        return l == null ? newest : Timestamp.max(newest, l.sequencer.settledTo());
     }
 
     /** Where nothing at or below is still to be committed: what may be promised to a client. */
     private Timestamp closed() {
         Leader l = leader;
-        return l == null ? followed : l.sequencer.closed();
+        return l == null ? newest : l.sequencer.closed();
     }
 
     /**
@@ -203,6 +317,11 @@ public final class Shard implements AutoCloseable {
     public static Shard open(FileIO io, ShardSettings settings, Wakeup wakeup) throws IOException {
         VersionStore store = VersionStore.open(io, settings.store());
         try {
+            Replicas of = store.replicas();
+            if (of != null && of.members().size() > 1) {
+                throw new StoreCorruptedException("this store is replica " + of.self() + " of " + of.members()
+                        + ": it is not to be opened as the only one");
+            }
             Timestamp served = served(store, settings);
             try {
                 settings.clock().waitUntil(served.wallMicros() + 1);
@@ -210,26 +329,62 @@ public final class Shard implements AutoCloseable {
                 Thread.currentThread().interrupt();
                 throw new IOException("interrupted waiting out the last lease on restart", e);
             }
-            Timestamp floor = served;
-            for (CommitRecord c : store.recovered().commits()) {
-                floor = Timestamp.max(floor, c.commitTs());
+            Shard shard = open(store, settings, wakeup, served, (s, host) ->
+                    new Replica(s, settings, Peers.NONE, host, served, () -> 0, 0));
+            shard.replica.step(List.of());      // leads, and wakes each step for what recovery left
+            return shard;
+        } catch (IOException | RuntimeException e) {
+            store.close();
+            throw e;
+        }
+    }
+
+    /**
+     * Opens one of a shard's several replicas (slice 7 plan §6.5), whose store was formed as one. It follows until it is
+     * elected: {@link #replicate} is what makes anything happen. Its {@link #steps()} are called as any shard's.
+     *
+     * @param peers  the way to the others
+     * @param millis time for elections, in milliseconds of a clock that does not go back
+     * @param seed   for the random part of election times: another for each replica
+     */
+    public static Shard openReplica(FileIO io, ShardSettings settings, Wakeup wakeup, Peers peers, LongSupplier millis,
+                                    long seed) throws IOException {
+        return openReplica(io, settings, wakeup, (store, host) ->
+                new Replica(store, settings, peers, host, Timestamp.ZERO, millis, seed));
+    }
+
+    static Shard openReplica(FileIO io, ShardSettings settings, Wakeup wakeup, Maker maker) throws IOException {
+        VersionStore store = VersionStore.open(io, settings.store());
+        try {
+            if (store.replicas() == null || store.replicas().members().size() == 1) {
+                throw new StoreCorruptedException("this store is not one of several replicas");
             }
-            Timestamp flushed = store.newestInSegments();
-            if (flushed.equals(Timestamp.MAX)) {        // not known; the row that must never be written beneath is
-                flushed = store.newestTimestampIn(SystemObjects.GENERATOR, new byte[0], null);
-            }
-            floor = flushed == null ? floor : Timestamp.max(floor, flushed);
-            Hlc hlc = new Hlc(settings.clock(), settings.maxOffsetMicros(), floor);
-            Shard shard = new Shard(store, new Replica(store), hlc, settings, wakeup);
-            shard.lead(served);
+            Shard shard = open(store, settings, wakeup, Timestamp.ZERO, maker);
             for (String step : Step.NAMES) {
-                wakeup.wake(step);          // what recovery left: frozen memtables, segments, builds, the vector feed
+                wakeup.wake(step);
             }
             return shard;
         } catch (IOException | RuntimeException e) {
             store.close();
             throw e;
         }
+    }
+
+    /** The shard over {@code store}, whose clock starts above {@code served} and every commit applied. */
+    private static Shard open(VersionStore store, ShardSettings settings, Wakeup wakeup, Timestamp served, Maker maker)
+            throws IOException {
+        Timestamp floor = served;
+        for (LogRecord r : store.replayed()) {
+            if (r.type() == LogFormat.COMMIT) {
+                floor = Timestamp.max(floor, r.commit().commitTs());
+            }
+        }
+        Timestamp flushed = store.newestInSegments();
+        if (flushed.equals(Timestamp.MAX)) {            // not known; the row that must never be written beneath is
+            flushed = store.newestTimestampIn(SystemObjects.GENERATOR, new byte[0], null);
+        }
+        floor = flushed == null ? floor : Timestamp.max(floor, flushed);
+        return new Shard(store, new Hlc(settings.clock(), settings.maxOffsetMicros(), floor), settings, wakeup, maker);
     }
 
     /**
@@ -270,10 +425,21 @@ public final class Shard implements AutoCloseable {
     }
 
     /** A published batch, applied: onto the vector and coverage steps' lists; a catalog write may register a build. */
-    private void applied(List<CommitRecord> records, List<dev.vexelray.knowledge.storage.log.LogPosition> positions) {
+    private void applied(List<CommitRecord> records, List<LogPosition> positions) {
         vectors.applied(records, positions);
         coverages.applied(records);
         feeds.applied(records, positions);
+        Timestamp to = newest;
+        Timestamp all = highest;
+        for (CommitRecord r : records) {
+            all = Timestamp.max(all, r.commitTs());
+            // The engine's own rows are stamped for themselves, and say nothing of the transactions' commits.
+            if (r.txnId() != FeedLog.OWN) {
+                to = Timestamp.max(to, r.commitTs());
+            }
+        }
+        highest = all;
+        newest = to;                            // once the trackers have the records: they read this as "nothing more"
         Leader l = leader;
         if (l == null) {
             return;
@@ -1641,6 +1807,7 @@ public final class Shard implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        replica.close();
         store.close();
     }
 }

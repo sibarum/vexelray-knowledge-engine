@@ -135,8 +135,25 @@ public final class VersionStore implements Closeable {
     private final List<Segment> obsolete = new ArrayList<>();
     /** Held to apply a commit, and to begin following. Taken before this store's own lock, never after. */
     private final Object applying = new Object();
+    /** A record in the log and not yet applied. */
+    private record Waiting(Covered at, int type, byte[] payload) {
+    }
+
     /** Guarded by {@code applying}: what was appended and not yet applied, in log order. */
-    private final ArrayDeque<Covered> appended = new ArrayDeque<>();
+    private final ArrayDeque<Waiting> appended = new ArrayDeque<>();
+    /** Guarded by {@code applying}: the index of the last record applied, or in the segments; 0 if none. */
+    private long appliedIndex;
+    /** What recovery read and knew to be committed. */
+    private List<LogRecord> replayed = List.of();
+    /** Where the log a replica may send from begins: the record before its first. */
+    private List<Place> terms = List.of(new Place(0, 0));
+    /** What a replica keeps the log from, for the others. */
+    private volatile long keptFrom = Long.MAX_VALUE;
+    /** Guarded by this: a copy has taken this store's place on disk, and it is over. */
+    private volatile boolean replaced;
+    /** The last sealed log segment read for {@link #readLog(long, long, int)}, and its records. */
+    private long readSegment;
+    private List<LogRecord> readRecords = List.of();
     /** Guarded by {@code applying}: the highest lease the log has held, among the records applied. */
     private Timestamp lease = Timestamp.ZERO;
     /** The index each log segment begins at, once asked for ({@link LogRecovery#firstIndex}): a header never changes. */
@@ -167,10 +184,7 @@ public final class VersionStore implements Closeable {
         io.delete(Manifest.TEMP);
         io.delete(Vote.TEMP);
         Manifest manifest = Manifest.read(io);
-        if (manifest.replicas() != null && manifest.replicas().members().size() > 1) {
-            throw new StoreCorruptedException("this store is replica " + manifest.replicas().self() + " of "
-                    + manifest.replicas().members() + "; this build runs a shard of one replica only");
-        }
+
         Set<Long> live = new HashSet<>(manifest.segments());
         Set<Long> liveIndexes = new HashSet<>();
         for (IndexFile f : manifest.indexFiles()) {
@@ -208,7 +222,14 @@ public final class VersionStore implements Closeable {
                 }
             }
             io.syncDirectory();
-            LogRecovery.Recovered rec = LogRecovery.recover(io, config.log(), manifest.logFrom());
+            boolean anew = manifest.covered() != null && manifest.covered().beginsAnew();
+            LogRecovery.Recovered rec = LogRecovery.recover(io, config.log(), manifest.logFrom(),
+                    anew ? manifest.covered().index() + 1 : 0);
+            if (anew) {
+                for (long s : rec.obsolete()) {
+                    io.delete(LogFormat.segmentName(s));      // the log before the copy, which does not go on in this one
+                }
+            }
             manifest = placed(manifest, rec);
             Covered covered = manifest.covered();
             // The segments below are not read, but not deleted here either: a changefeed may keep them for its window
@@ -217,12 +238,35 @@ public final class VersionStore implements Closeable {
             LogWriter log = LogWriter.open(io, config.log(), rec);
             VersionStore store = new VersionStore(io, config, log, rec, manifest, segments, highest + 1);
             store.nextIndexFile = highestIndex + 1;
-            store.lease = covered == null ? Timestamp.ZERO : covered.lease();
-            // One replica is a majority of one: all it finds in its log is committed.
-            for (LogRecord r : rec.records()) {
-                if (covered == null || r.index() > covered.index()) {
-                    store.applyRecovered(r);
+            if (covered != null) {
+                store.lease = covered.lease();
+                store.appliedIndex = covered.index();
+                if (log.term() < covered.term()) {
+                    log.term(covered.term());
                 }
+            }
+            // One replica is a majority of one: all it finds in its log is committed. One of several knows it only of
+            // what it had applied and flushed, and holds the rest until the core says.
+            boolean alone = !store.replicated();
+            List<LogRecord> replayed = new ArrayList<>();
+            for (LogRecord r : rec.records()) {
+                boolean flushed = r.index() <= store.appliedIndex;
+                if (flushed || alone) {
+                    replayed.add(r);
+                }
+                if (!flushed) {
+                    store.appended.add(new Waiting(new Covered(r.position(), r.index(), r.term(), Timestamp.ZERO),
+                            r.type(), r.payload()));
+                }
+            }
+            if (alone) {
+                store.applyUpTo(rec.nextIndex() - 1);
+            } else {
+                store.keptFrom = 0;
+            }
+            store.replayed = List.copyOf(replayed);
+            if (!alone) {
+                store.terms = store.findTerms();
             }
             return store;
         } catch (IOException | RuntimeException e) {
@@ -263,6 +307,447 @@ public final class VersionStore implements Closeable {
         return recovered;
     }
 
+    /**
+     * What recovery read and knew to be committed, including commits already in segments. One of several replicas may
+     * have found more in its log, which it applies once told ({@link #applyUpTo}).
+     */
+    public List<LogRecord> replayed() {
+        return replayed;
+    }
+
+    // ---- replicas (slice 7 plan §6.3) ----
+
+    /** A record's place in the shard's log. */
+    public record Place(long index, long term) {
+    }
+
+    /**
+     * Makes the closed store in {@code io} one of {@code replicas}, in place of whatever it was. Whether its log has all
+     * that was acknowledged is for the caller to know (slice 7 plan N-7).
+     */
+    public static void form(FileIO io, Replicas replicas) throws IOException {
+        Manifest.read(io).withReplicas(replicas).write(io);
+    }
+
+    /** The replicas this store is one of; {@code null} if it was never formed. */
+    public synchronized Replicas replicas() {
+        return manifest.replicas();
+    }
+
+    private boolean replicated() {
+        return manifest.replicas() != null && manifest.replicas().members().size() > 1;
+    }
+
+    /**
+     * The terms of the log as it was opened, for one of several replicas: first the record after which the log can be
+     * sent to another, then each record that begins a term. Of the log before what recovery read, this reads the first
+     * record of each segment, and all of those in which the term changes: terms only rise.
+     */
+    public List<Place> terms() {
+        return terms;
+    }
+
+    private List<Place> findTerms() throws IOException {
+        Covered covered = manifest.covered();
+        List<LogRecord> records = recovered.records();
+        List<Place> found = new ArrayList<>();              // backwards
+        for (int i = records.size() - 1; i > 0; i--) {
+            if (records.get(i).term() != records.get(i - 1).term()) {
+                found.add(new Place(records.get(i).index(), records.get(i).term()));
+            }
+        }
+        if (covered != null && (records.isEmpty() || records.getFirst().index() > covered.index())) {
+            Place base = new Place(covered.index(), covered.term());        // after a copy, there is none before
+            if (!records.isEmpty() && records.getFirst().term() != base.term()) {
+                found.add(new Place(records.getFirst().index(), records.getFirst().term()));
+            }
+            found.add(base);
+            return List.copyOf(found.reversed());
+        }
+        if (records.isEmpty()) {
+            return List.of(new Place(0, 0));
+        }
+        Place first = new Place(records.getFirst().index(), records.getFirst().term());
+        List<Long> before = logSegments();
+        before.removeIf(s -> s >= records.getFirst().position().segment());
+        for (long s : before.reversed()) {
+            long index = firstIndex(s);
+            if (index == Long.MAX_VALUE) {
+                break;                                      // format 1 says neither index nor term
+            }
+            if (index >= first.index()) {
+                continue;                                   // every record of it was replaced
+            }
+            long term = LogRecovery.firstTerm(io, config.log(), s);
+            if (term != first.term()) {
+                List<LogRecord> own = readLog(s);           // without what later segments replaced
+                if (own.getLast().term() != first.term()) {
+                    found.add(first);
+                }
+                for (int i = own.size() - 1; i > 0; i--) {
+                    if (own.get(i).term() != own.get(i - 1).term()) {
+                        found.add(new Place(own.get(i).index(), own.get(i).term()));
+                    }
+                }
+            }
+            first = new Place(index, term);
+        }
+        found.add(first);
+        if (first.index() == 1) {
+            found.add(new Place(0, 0));
+        }
+        return List.copyOf(found.reversed());
+    }
+
+    /** The last record's term, or that of the last one covered; 0 if there is none. */
+    public long lastTerm() {
+        return log.term();
+    }
+
+    /** The last record in the log, applied or not. */
+    public long lastIndex() {
+        return log.nextIndex() - 1;
+    }
+
+    /** The last record applied, or in the segments; 0 if none. */
+    public long appliedIndex() {
+        synchronized (applying) {
+            return appliedIndex;
+        }
+    }
+
+    /** The highest lease in the log, whether its record is applied or not. */
+    public Timestamp highestLease() {
+        synchronized (applying) {
+            Timestamp highest = lease;
+            for (Waiting w : appended) {
+                if (w.type == LogFormat.LEASE) {
+                    highest = Timestamp.max(highest, LeaseRecord.decode(w.payload).until());
+                }
+            }
+            return highest;
+        }
+    }
+
+    /**
+     * Drops every record from {@code index} on, none of which may have been applied: the next appended takes its place,
+     * in {@code term}. Durable by itself.
+     */
+    public void replaceFrom(long index, long term) throws IOException {
+        alive();
+        try {
+            synchronized (applying) {
+                if (index <= appliedIndex) {
+                    throw new IllegalStateException("replacing the log from index " + index + ", which is applied up to "
+                            + appliedIndex);
+                }
+                while (!appended.isEmpty() && appended.getLast().at.index() >= index) {
+                    appended.removeLast();
+                }
+            }
+            readSegment = 0;
+            readRecords = List.of();
+            log.replaceFrom(index, term);
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
+    /**
+     * Applies the records up to {@code index}, which are committed and on disk. For whoever did not keep them; the
+     * sequencer applies its own ({@link #apply(CommitRecord, LogPosition)}).
+     *
+     * @return those applied, in order
+     */
+    public List<LogRecord> applyUpTo(long index) throws IOException {
+        alive();
+        List<LogRecord> done = new ArrayList<>();
+        synchronized (applying) {
+            while (!appended.isEmpty() && appended.peek().at.index() <= index) {
+                Waiting w = appended.remove();
+                LogRecord r = new LogRecord(w.at.position(), w.at.index(), w.at.term(), w.type, w.payload);
+                if (w.type == LogFormat.LEASE) {
+                    apply(r.lease(), r.position(), r.index(), r.term());
+                } else {
+                    apply(r.commit(), r.position(), r.index(), r.term());
+                }
+                done.add(r);
+            }
+        }
+        return done;
+    }
+
+    /**
+     * The records from {@code from} to {@code to}, read from disk, stopping early once they come to {@code bytes} or at
+     * the end of a log segment. The caller has kept them ({@link #keepLogFrom}) and forced them. One caller at a time.
+     *
+     * @return none if the log on disk does not have {@code from}
+     */
+    public List<LogRecord> readLog(long from, long to, int bytes) throws IOException {
+        long s = segmentOf(from);
+        if (s == 0) {
+            return List.of();
+        }
+        List<LogRecord> records = s == readSegment ? readRecords : readLog(s);
+        if (s < log.segment() && s != readSegment) {
+            readSegment = s;
+            readRecords = records;
+        }
+        List<LogRecord> out = new ArrayList<>();
+        long size = 0;
+        int i = records.isEmpty() ? 0 : (int) (from - records.getFirst().index());
+        for (; i >= 0 && i < records.size() && records.get(i).index() <= to && (out.isEmpty() || size < bytes); i++) {
+            out.add(records.get(i));
+            size += records.get(i).payload().length;
+        }
+        return out;
+    }
+
+    /** The log segment that has record {@code index}: the last that begins at or before it. 0 if none says so. */
+    public long segmentOf(long index) throws IOException {
+        List<Long> present = logSegments();
+        for (int i = present.size() - 1; i >= 0; i--) {
+            if (firstIndex(present.get(i)) <= index) {
+                return present.get(i);
+            }
+        }
+        return 0;
+    }
+
+    /** The first index of log segment {@code segment}; {@link Long#MAX_VALUE} if it does not say. */
+    public long firstIndexOf(long segment) throws IOException {
+        return firstIndex(segment);
+    }
+
+    /** The oldest log segment from which on the log takes no more than {@code bytes}, or the one being written. */
+    public long logWithin(long bytes) throws IOException {
+        List<Long> present = logSegments();
+        long total = 0;
+        long first = log.segment();
+        for (int i = present.size() - 1; i >= 0; i--) {
+            total += io.size(LogFormat.segmentName(present.get(i)));
+            if (total > bytes) {
+                break;
+            }
+            first = present.get(i);
+        }
+        return first;
+    }
+
+    /** Keeps the log from {@code segment} on for the other replicas, beside whatever else needs it. Never falls. */
+    public void keepLogFrom(long segment) {
+        keptFrom = Math.max(keptFrom, segment);
+    }
+
+    /** The first log segment needed here, by a flush, an index file or a pin, whatever the other replicas need. */
+    public long logNeeded() {
+        long from;
+        synchronized (this) {
+            from = manifest.logFrom();
+        }
+        for (java.util.function.LongSupplier pin : logPins) {
+            from = Math.min(from, pin.getAsLong());
+        }
+        return from;
+    }
+
+    // ---- copies (slice 7 plan N-8) ----
+
+    /**
+     * This store's segments as they are now, held so that they can be sent to another replica: everything applied up to
+     * {@link #index}. Compaction may go on; the files stay until this is closed.
+     */
+    public final class CopyOut implements Closeable {
+        private final Held held;
+        private final Covered covered;
+
+        private CopyOut(Held held, Covered covered) {
+            this.held = held;
+            this.covered = covered;
+        }
+
+        public long index() {
+            return covered.index();
+        }
+
+        public long term() {
+            return covered.term();
+        }
+
+        public Timestamp lease() {
+            return covered.lease();
+        }
+
+        /** Each file's size, newest data first. */
+        public List<Long> sizes() {
+            return held.view.segments.stream().map(s -> s.file.size()).toList();
+        }
+
+        /** The bytes of file {@code file} from {@code offset} on, at most {@code max}; none at its end. */
+        public byte[] read(int file, long offset, int max) throws IOException {
+            SegmentFile f = held.view.segments.get(file).file;
+            byte[] bytes = new byte[(int) Math.max(0, Math.min(max, f.size() - offset))];
+            if (bytes.length > 0) {
+                try (dev.vexelray.knowledge.storage.io.ReadFile in = io.openRead(SegmentFile.name(f.number()))) {
+                    in.read(offset, bytes, 0, bytes.length);
+                }
+            }
+            return bytes;
+        }
+
+        @Override
+        public void close() {
+            held.close();
+        }
+    }
+
+    /** A copy to send; {@code null} while nothing has been flushed. */
+    public synchronized CopyOut copyOut() {
+        return manifest.covered() == null ? null : new CopyOut(hold(), manifest.covered());
+    }
+
+    /**
+     * Another replica's segments on their way to take this store's place. Its files are written beside the live ones and
+     * named by nothing, so a crash leaves them for the next open to delete; {@link #finish} replaces the manifest, which
+     * is the whole of the switch.
+     */
+    public final class CopyIn implements Closeable {
+        private final long index;
+        private final long term;
+        private final Timestamp lease;
+        private final List<Long> sizes;
+        private final List<Long> numbers = new ArrayList<>();
+        private dev.vexelray.knowledge.storage.io.AppendFile open;
+        private int file;
+        private long offset;
+        /** The file's trailer, which names the segment by the sender's number: written last, with this store's. */
+        private final byte[] trailer = new byte[SegmentFile.TRAILER_BYTES];
+
+        private CopyIn(long index, long term, Timestamp lease, List<Long> sizes) throws IOException {
+            for (long size : sizes) {
+                if (size < SegmentFile.TRAILER_BYTES) {
+                    throw new IllegalArgumentException("a copy with a file of " + size + " bytes");
+                }
+            }
+            this.index = index;
+            this.term = term;
+            this.lease = lease;
+            this.sizes = List.copyOf(sizes);
+            begin();
+        }
+
+        /** Opens the next file that has any bytes. */
+        private void begin() throws IOException {
+            if (file < sizes.size()) {
+                long n;
+                synchronized (VersionStore.this) {
+                    n = nextSegment++;
+                }
+                numbers.add(n);
+                open = io.create(SegmentFile.name(n));
+                offset = 0;
+            }
+        }
+
+        /** Whether every file is here whole. */
+        public boolean complete() {
+            return file == sizes.size();
+        }
+
+        /** The file the next bytes are of. */
+        public int file() {
+            return file;
+        }
+
+        /** Where in it they begin. */
+        public long offset() {
+            return offset;
+        }
+
+        /**
+         * Takes the bytes at {@link #file} and {@link #offset}.
+         *
+         * @throws StoreCorruptedException if they end a file whose trailer is damaged; the copy is to be given up
+         */
+        public void write(byte[] bytes) throws IOException {
+            if (complete() || bytes.length == 0 || bytes.length > sizes.get(file) - offset) {
+                throw new IllegalArgumentException(bytes.length + " bytes of a copy at " + offset + " of file " + file
+                        + " of " + sizes);
+            }
+            long body = sizes.get(file) - SegmentFile.TRAILER_BYTES;
+            int before = (int) Math.max(0, Math.min(bytes.length, body - offset));
+            if (before > 0) {
+                open.append(before == bytes.length ? bytes : java.util.Arrays.copyOf(bytes, before));
+            }
+            if (before < bytes.length) {
+                System.arraycopy(bytes, before, trailer, (int) (offset + before - body), bytes.length - before);
+            }
+            offset += bytes.length;
+            if (offset == sizes.get(file)) {
+                open.append(SegmentFile.renumbered(trailer, numbers.getLast()));
+                open.force();
+                open.close();
+                open = null;
+                file++;
+                begin();
+            }
+        }
+
+        /**
+         * Checks every file, and puts them in place of this store's segments and whole log, in one replacement of the
+         * manifest. This store is then over: it is to be closed, and opened again.
+         *
+         * @throws StoreCorruptedException if a file is damaged; nothing has changed then
+         */
+        public void finish() throws IOException {
+            if (!complete()) {
+                throw new IllegalStateException("a copy without all of its files");
+            }
+            alive();
+            for (long n : numbers) {
+                SegmentFile f = SegmentFile.open(io, n);
+                try {
+                    for (Iterator<Version> it = f.from(BEFORE_ALL); it.hasNext(); ) {
+                        it.next();                       // every block's checksum
+                    }
+                } catch (UncheckedIOException e) {
+                    throw e.getCause();
+                } finally {
+                    f.close();
+                }
+            }
+            io.syncDirectory();
+            synchronized (VersionStore.this) {
+                alive();
+                replaced = true;
+                failed = true;
+                manifest.copied(Covered.anew(log.segment() + 1, index, term, lease), numbers).write(io);
+            }
+        }
+
+        /** Gives the copy up, unless it is finished. */
+        @Override
+        public void close() throws IOException {
+            if (open != null) {
+                open.close();
+            }
+            if (!replaced) {
+                for (long n : numbers) {
+                    io.delete(SegmentFile.name(n));
+                }
+            }
+        }
+    }
+
+    /**
+     * Begins to take a copy of another replica's store, as its {@link CopyOut} describes it.
+     */
+    public CopyIn copyIn(long index, long term, Timestamp lease, List<Long> sizes) throws IOException {
+        alive();
+        return new CopyIn(index, term, lease, sizes);
+    }
+
     // ---- writing: the sequencer's ----
 
     /**
@@ -289,7 +774,7 @@ public final class VersionStore implements Closeable {
             log.term(term);
             LogPosition at = log.append(type, payload);
             synchronized (applying) {
-                appended.add(new Covered(at, index, term, Timestamp.ZERO));
+                appended.add(new Waiting(new Covered(at, index, term, Timestamp.ZERO), type, payload));
             }
             return at;
         } catch (IOException | RuntimeException e) {
@@ -329,27 +814,18 @@ public final class VersionStore implements Closeable {
 
     /** Guarded by {@code applying}: takes the next record to apply, which must be the one at {@code position}. */
     private Covered next(LogPosition position) {
-        Covered next = appended.peek();
-        if (next == null || !next.position().equals(position)) {
+        Waiting next = appended.peek();
+        if (next == null || !next.at.position().equals(position)) {
             throw new IllegalStateException("applying the record at " + position + ", where the next is "
-                    + (next == null ? "none" : next.position()));
+                    + (next == null ? "none" : next.at.position()));
         }
-        return appended.remove();
+        return appended.remove().at;
     }
 
     private void apply(LeaseRecord granted, LogPosition position, long index, long term) {
         lease = Timestamp.max(lease, granted.until());
         view.active.appliedThrough(new Covered(position, index, term, lease));
-    }
-
-    private void applyRecovered(LogRecord r) {
-        synchronized (applying) {
-            if (r.type() == LogFormat.LEASE) {
-                apply(r.lease(), r.position(), r.index(), r.term());
-            } else {
-                apply(r.commit(), r.position(), r.index(), r.term());
-            }
-        }
+        appliedIndex = index;
     }
 
     /** The latest vote this replica gave; {@link Vote#NONE} if it never did. */
@@ -394,6 +870,7 @@ public final class VersionStore implements Closeable {
                 active.add(new Version(w.objectId(), w.key(), commit.commitTs(), w.value()));
             }
             active.appliedThrough(new Covered(position, index, term, lease));
+            appliedIndex = index;
             for (Changes c : followed) {
                 for (CommitRecord.Write w : commit.writes()) {
                     if (c.covers(w.objectId())) {
@@ -668,6 +1145,9 @@ public final class VersionStore implements Closeable {
      * @return whether there was one to flush
      */
     public boolean flushStep() throws IOException {
+        if (replaced) {
+            return false;
+        }
         alive();
         try {
             deleteUnused();
@@ -689,6 +1169,9 @@ public final class VersionStore implements Closeable {
             }
             Covered covered;
             synchronized (this) {
+                if (replaced) {
+                    return false;
+                }
                 View v = view;
                 List<Segment> segments = new ArrayList<>();
                 if (segment != null) {
@@ -721,6 +1204,9 @@ public final class VersionStore implements Closeable {
      * @return whether a run was merged
      */
     public boolean compactStep(Timestamp horizon) throws IOException {
+        if (replaced) {
+            return false;
+        }
         alive();
         int[] run;
         synchronized (this) {
@@ -766,6 +1252,9 @@ public final class VersionStore implements Closeable {
                 io.delete(SegmentFile.name(n));
             }
             synchronized (this) {
+                if (replaced) {
+                    return false;
+                }
                 View v = view;
                 List<Segment> segments = new ArrayList<>(v.segments);
                 int at = segments.indexOf(run.getFirst());       // flushes only add at the front
@@ -917,16 +1406,9 @@ public final class VersionStore implements Closeable {
         return segments.stream().map(s -> s.file.number()).toList();
     }
 
-    /** The first log segment still needed: by a flush, an index file, or the owner of a log pin. */
+    /** The first log segment still needed: here, or by another replica. */
     private long logFrom() {
-        long from;
-        synchronized (this) {
-            from = manifest.logFrom();
-        }
-        for (java.util.function.LongSupplier pin : logPins) {
-            from = Math.min(from, pin.getAsLong());
-        }
-        return from;
+        return Math.min(logNeeded(), keptFrom);
     }
 
     private final List<java.util.function.LongSupplier> logPins = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -1082,6 +1564,7 @@ public final class VersionStore implements Closeable {
         try {
             IndexFile old;
             synchronized (this) {
+                alive();
                 old = manifest.indexFile(key);
                 Manifest next = manifest.withIndexFile(key, number == 0 ? null : new IndexFile(key, number, hold));
                 next.write(io);

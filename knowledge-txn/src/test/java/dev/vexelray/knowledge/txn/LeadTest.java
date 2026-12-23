@@ -275,7 +275,7 @@ final class LeadTest {
             assertFalse(s.watermark().isBefore(watermark));
 
             clock.advance(2 * LEASE);
-            s.lead(s.store.lease());
+            s.lead(s.replica.again(), s.store.lease());
             Id second = insert(s, "second");
             assertTrue(second.compareTo(first) > 0);
             List<String> found = run(s, () -> {
@@ -314,7 +314,7 @@ final class LeadTest {
                     .inDoubt(), "the build goes on");
             assertEquals(0, s.openTransactions());
             clock.advance(2 * LEASE);
-            s.lead(s.store.lease());
+            s.lead(s.replica.again(), s.store.lease());
             for (int i = 0; i < 100; i++) {
                 stepAll(s);
             }
