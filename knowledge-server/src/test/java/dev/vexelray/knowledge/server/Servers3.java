@@ -78,6 +78,11 @@ final class Servers3 implements AutoCloseable {
         return "tcp:127.0.0.1:" + clients[n];
     }
 
+    /** A proxy in front of all three. */
+    Proxy proxy(long everyMillis) throws IOException {
+        return new Proxy(everyMillis, clients[1], clients[2], clients[3]);
+    }
+
     /** Every replica's address, as a client is given them. */
     String all() {
         return String.join(",", Replicas3.MEMBERS.stream().map(this::address).toList());

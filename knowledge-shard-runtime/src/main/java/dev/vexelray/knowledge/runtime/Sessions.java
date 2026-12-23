@@ -681,6 +681,7 @@ public final class Sessions {
         s.login = login;
         logins.put(from, login);
         links.back(now / 1_000_000, (s.droppedAt - s.heardAt) / 1_000_000, (now - s.droppedAt) / 1_000_000);
+        s.heardAt = now;                    // by this link, whose idle time begins here
         welcomes.send(from, new Welcome(id, login.role(), serverFinal, s.named.array(), true));
         s.replies.at(from);                 // after the welcome, so nothing is answered before it
         wakes.send(Feeds.FEEDS);

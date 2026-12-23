@@ -58,7 +58,7 @@ final class FailoverTest {
      * Writers of items, each by a commit or a micro-commit with a key of its own. They keep what they were told of each,
      * and settle by its key what they were not told of.
      */
-    private static final class Writing {
+    static final class Writing {
         final Engine e;
         final Set<String> acknowledged = ConcurrentHashMap.newKeySet();
         final Set<String> refused = ConcurrentHashMap.newKeySet();
@@ -194,28 +194,33 @@ final class FailoverTest {
     /** A cluster with its tables, a client that knows every address, and what writes through it. */
     private void with(String what, Work work) throws Exception {
         try (Servers3 servers = new Servers3(dir)) {
-            try (ClientEngine e = connect(servers.all())) {
-                assertTrue(e.ddl(Ddl.createTable(Replicas3.ITEM)).committed());
-                assertTrue(e.ddl(Ddl.createTable(PROBE)).committed());
-                Id counter = RunTest.counter(e);
-                RunTest.Counting counting = new RunTest.Counting(e, counter, 2);
-                Writing writing = new Writing(e, 2);
-                try {
-                    work.run(servers, e, counter);
-                } finally {
-                    counting.stop.set(true);
-                    writing.stop.set(true);
-                }
-                counting.stop(e, counter, what);
-                writing.stop(e, what);
-            } catch (Throwable x) {
-                System.out.println(servers.logs());
-                throw x;
-            }
+            with(servers, servers.all(), what, work);
         }
     }
 
-    private interface Work {
+    /** {@code servers} with their tables, a client given {@code address}, and what writes through it. */
+    static void with(Servers3 servers, String address, String what, Work work) throws Exception {
+        try (ClientEngine e = connect(address)) {
+            assertTrue(e.ddl(Ddl.createTable(Replicas3.ITEM)).committed());
+            assertTrue(e.ddl(Ddl.createTable(PROBE)).committed());
+            Id counter = RunTest.counter(e);
+            RunTest.Counting counting = new RunTest.Counting(e, counter, 2);
+            Writing writing = new Writing(e, 2);
+            try {
+                work.run(servers, e, counter);
+            } finally {
+                counting.stop.set(true);
+                writing.stop.set(true);
+            }
+            counting.stop(e, counter, what);
+            writing.stop(e, what);
+        } catch (Throwable x) {
+            System.out.println(servers.logs());
+            throw x;
+        }
+    }
+
+    interface Work {
         void run(Servers3 servers, ClientEngine e, Id counter) throws Exception;
     }
 
@@ -324,7 +329,7 @@ final class FailoverTest {
         }
     }
 
-    private static long millis(long from, long to) {
+    static long millis(long from, long to) {
         return (to - from) / 1_000_000;
     }
 
@@ -435,7 +440,7 @@ final class FailoverTest {
         });
     }
 
-    private static void probe(Engine e) {
+    static void probe(Engine e) {
         e.run(RunOptions.snapshot(), t -> t.insert("probe", Row.of("probe")));
     }
 }

@@ -964,9 +964,10 @@ public final class ClientLink {
                 line = waiting.size() + (waiting.size() == 1 ? " call waits" : " calls wait") + " for a server, the first"
                         + " for " + oldest + " ms: " + (connected
                         ? "one has accepted the connection, and has not answered the login"
-                        : "none has accepted a connection for " + (now - awaySince) / 1_000_000 + " ms at "
-                        + addresses.replace(",", " or ") + ", tried in turn. Of several replicas only the one that leads"
-                        + " accepts: the servers' logs say which does, or why none can")
+                        : "none has answered for " + (now - awaySince) / 1_000_000 + " ms at "
+                        + addresses.replace(",", " or ") + (addresses.contains(",") ? ", tried in turn" : "")
+                        + ". Of several replicas only the one that leads accepts, and a proxy in front of them finds only"
+                        + " that one: the servers' logs say which leads, or why none can")
                         + ". Each call fails " + ClientEngine.WITHIN_MILLIS / 1_000 + " s after it was made";
                 said = true;
             }

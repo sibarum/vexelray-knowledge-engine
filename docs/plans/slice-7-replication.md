@@ -1,7 +1,7 @@
 # Slice 7: replication
 
 Status: **ruled 2026-12-22.** The author ruled on N-3, N-4 and N-7, asked for N-10, N-13 and N-19, and accepted the rest
-as recommended. W0 to W7 are done (§13).
+as recommended. W0 to W8 are done (§13), but for trying nginx by hand (item 11).
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -784,3 +784,33 @@ are in architecture.md.
   time. It now has its sessions end with their link.
 - **Planted faults,** each turning a test red: the lease not waited out, the port open always, `not leader` taken for a
   failed login, a silent replica handed to, and leading again while still handing over.
+
+### W8: a proxy in front (done 2026-12-23, but for nginx)
+
+- **Nothing in the engine had to change for it.** A client is given the proxy's address alone. The proxy finds the leader
+  by which port accepts, by checking the ports or by trying them.
+- **A fault found:** a proxy that kept closing one session's idle links was reported as trouble in the network. The
+  server counted a link's idle time from the session's last request, on whichever link that was. It now counts from when
+  the link began, and the line names the idle limit as the cause, as §6.8 asks.
+- **The client's line for a call that waits** no longer says that nobody accepts a connection, since a proxy does accept
+  it. It says that nobody has answered, and what a proxy looks for.
+- **The tests' proxy** (`Proxy`) works in both ways that real ones do: it checks each port every 500 ms, as HAProxy does,
+  or tries each in turn, as nginx does. It drops, stalls and closes idle links.
+- **Measured,** with every client behind one address, and the defaults, on one machine:
+
+  | Ten kills of the leader behind | Writes accepted again after |
+  |---|---|
+  | The tests' proxy, checking and trying by turns | 2.6 to 4.0 s |
+  | HAProxy 3.4.11, with `docs/proxy/haproxy.cfg` | 2.8 to 4.5 s |
+
+  Nothing acknowledged was lost in either, and nothing was done twice.
+- **HAProxy,** also by hand (`RealProxyTest`, which `mvn verify` skips): a link idle for 75 s, past its limit of a minute,
+  stays open. It was built from its source with MSYS2, since it has no Windows build.
+- **A leader whose process is suspended** still has connections accepted by its system. Behind HAProxy a new client wrote
+  after 5.4 s, once it had given up the first connection, and one that was there after 27 s.
+- **Left to do: nginx.** Its configuration is in `docs/proxy/nginx.conf`, marked as not tried. With its program at hand:
+  `-Dtest=RealProxyTest -Dknowledge.proxy=nginx -Dknowledge.proxy.program=<path>`.
+- **Shown by `ProxyTest`:** the kills; links dropped at random 60 times through a kill and a handover, then all links gone
+  silent, which was noticed after 30 s; and idle links closed after 6 s, but none by a proxy that allows 12 s.
+- **Planted faults,** each turning it red: the port open always, and the idle time not begun anew.
+- Item 6's part of item 11 is W9's.

@@ -7,6 +7,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -23,7 +24,7 @@ import java.util.concurrent.atomic.AtomicLong;
 final class Relay implements AutoCloseable {
 
     private final ServerSocket listening;
-    private final InetSocketAddress target;
+    private final Route route;
     private final Set<Socket> open = ConcurrentHashMap.newKeySet();
     private final AtomicInteger accepted = new AtomicInteger();
     private volatile boolean closed;
@@ -40,6 +41,13 @@ final class Relay implements AutoCloseable {
     private volatile long downTo = Long.MAX_VALUE;
     private final java.util.List<java.io.ByteArrayOutputStream> recorded = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final boolean recording;
+    /** A connection that has carried nothing either way for this long is closed, as a proxy does; 0 for never. */
+    volatile long idleMillis;
+
+    /** Where a new connection is carried to: connected already, or an exception if nowhere. */
+    interface Route {
+        Socket connect() throws IOException;
+    }
 
     /** A relay to the server listening on loopback at {@code port}. */
     Relay(int port) throws IOException {
@@ -51,11 +59,31 @@ final class Relay implements AutoCloseable {
      * direction as one stream, so what one frame holds is contiguous in it.
      */
     Relay(int port, boolean recording) throws IOException {
+        this(() -> connected(port, 5_000), recording);
+    }
+
+    /** A relay to wherever {@code route} leads each connection. */
+    Relay(Route route) throws IOException {
+        this(route, false);
+    }
+
+    private Relay(Route route, boolean recording) throws IOException {
         this.recording = recording;
-        InetAddress loopback = InetAddress.getLoopbackAddress();
-        listening = new ServerSocket(0, 50, loopback);
-        target = new InetSocketAddress(loopback, port);
+        this.route = route;
+        listening = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         Thread.ofPlatform().daemon().name("relay-accept").start(this::accept);
+    }
+
+    /** A connection to the server listening on loopback at {@code port}, made within {@code millis}. */
+    static Socket connected(int port, int millis) throws IOException {
+        Socket s = new Socket();
+        try {
+            s.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), millis);
+            return s;
+        } catch (IOException e) {
+            s.close();
+            throw e;
+        }
     }
 
     /** Where a client connects to reach the server through it. */
@@ -85,21 +113,26 @@ final class Relay implements AutoCloseable {
                 quietly(in);
                 continue;
             }
-            Socket out = new Socket();
+            Socket out = null;
             try {
-                out.connect(target, 5_000);
+                out = route.connect();
                 in.setTcpNoDelay(true);
                 out.setTcpNoDelay(true);
+                in.setSoTimeout((int) idleMillis);
+                out.setSoTimeout((int) idleMillis);
             } catch (IOException e) {
                 quietly(in);
-                quietly(out);
+                if (out != null) {
+                    quietly(out);
+                }
                 continue;
             }
             open.add(in);
             open.add(out);
             accepted.incrementAndGet();
-            pump(in, out, true);
-            pump(out, in, false);
+            AtomicLong last = new AtomicLong(System.nanoTime());
+            pump(in, out, true, last);
+            pump(out, in, false, last);
         }
     }
 
@@ -148,7 +181,24 @@ final class Relay implements AutoCloseable {
         return recorded.stream().map(s -> { synchronized (s) { return s.toByteArray(); } }).toList();
     }
 
-    private void pump(Socket from, Socket to, boolean up) {
+    /** The next bytes, or -1 at the end or once neither way has carried any for {@link #idleMillis}. */
+    private static int read(InputStream i, byte[] buffer, AtomicLong last, long idle) throws IOException {
+        while (true) {
+            try {
+                int n = i.read(buffer);
+                last.set(System.nanoTime());
+                return n;
+            } catch (SocketTimeoutException e) {
+                if (System.nanoTime() - last.get() >= idle * 1_000_000) {
+                    return -1;
+                }
+            }
+        }
+    }
+
+    /** @param last when either way last carried anything */
+    private void pump(Socket from, Socket to, boolean up, AtomicLong last) {
+        long idle = idleMillis;
         java.io.ByteArrayOutputStream log = recording ? new java.io.ByteArrayOutputStream() : null;
         if (log != null) {
             recorded.add(log);
@@ -158,7 +208,7 @@ final class Relay implements AutoCloseable {
             try {
                 InputStream i = from.getInputStream();
                 OutputStream o = to.getOutputStream();
-                for (int n; (n = i.read(buffer)) >= 0; ) {
+                for (int n; (n = read(i, buffer, last, idle)) >= 0; ) {
                     if (wayMillis > 0) {
                         Thread.sleep(wayMillis);
                     }

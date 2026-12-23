@@ -50,8 +50,7 @@ unless `--knowledge.listen.plaintext=true` accepts that.
 
 **A client whose link drops** has 30 s to come back to its session (`--knowledge.session.resume=30s`; `0s` ends each
 session with its link). Until then the session holds what it had open: claims, snapshots, and its place among its role's
-`sessions.max`. A proxy in front must pass TCP through and allow a link to be idle for more than 10 s, since both ends
-send something every 10 s. If it does not, the log says that links drop often, and after how long idle.
+`sessions.max`.
 
 **As a cluster** (slice 7, being built: followers do not answer reads yet). Each server runs one replica. While
 they are stopped, one directory is formed, copied to every machine, and each copy is given its number:
@@ -80,6 +79,20 @@ one leads. What was open on the old one is lost, and `Engine.run` begins it agai
 ```java
 KnowledgeClient.connect("tcp:a:7400,tcp:b:7400,tcp:c:7400", Credentials.password("admin", password))
 ```
+
+**Behind a proxy,** a client is given the proxy's address alone. Any that passes TCP through will do. It needs to know
+nothing of the database: only the leader's port accepts, so whichever server it can connect to is the right one.
+
+- **[HAProxy](proxy/haproxy.cfg)** checks each server twice a second. Ten kills of the leader behind it cost pauses of 2.8
+  to 4.5 s.
+- **[nginx](proxy/nginx.conf)** tries one server after another for each connection. This configuration has not been tried
+  with nginx yet. `max_fails=0` matters: without it, nginx leaves a server alone for 10 s after a refusal, and those that
+  do not lead refuse all the time.
+- **Let a link be idle for more than 10 s,** since both ends send something every 10 s. If the proxy closes them sooner,
+  sessions carry on, and the server's log says what is closing its links.
+- **The way from the client to the proxy is not encrypted.** A server on the proxy's own machine listens on loopback, so
+  it starts without `knowledge.listen.plaintext`, even if the proxy takes clients from anywhere.
+- **Replicas do not go through it:** each reaches the others at their own addresses.
 
 **To restart the server that leads,** first hand its lead over, as a role with `ADMIN`:
 `engine.replicas().handOver(0)` gives it to the replica furthest along, or to the one whose number is given.

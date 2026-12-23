@@ -26,7 +26,8 @@ throughout, and switched on afterwards.
 
 M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Its decisions are ruled, and its proof,
 file formats and replication core are done. Three servers replicate and fail over, a session outlives a dropped link, and
-clients find the new leader by themselves (W7). Next are a proxy in front (W8) and reads by followers (W9).
+clients find the new leader by themselves (W7), or through a TCP proxy (W8; tried with HAProxy, not yet with nginx). Next
+are reads by followers (W9).
 
 | # | Milestone | What |
 |---|---|---|

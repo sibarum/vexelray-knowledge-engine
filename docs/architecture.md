@@ -700,13 +700,14 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 - **A follower's read is asked for:** `TxnOptions.stale(within)`, read-only, still at or above the client's floor
   (N-12). Everything else goes to the leader.
 
-**Built so far** (slice 7, W7): a cluster of servers runs, one replica of the shard in each, formed and repaired by the
+**Built so far** (slice 7, W8): a cluster of servers runs, one replica of the shard in each, formed and repaired by the
 server's own program while stopped ([building.md](building.md)). They elect, take over and copy their stores, over links
 of their own on which each side proves a shared key. The log says what every wait and failover was due to, and
 `Engine.replicas()` lists them.
 
 - **Only the leader's port for clients is open,** so whatever finds the port that accepts finds the leader: a client given
-  every address, which tries them in turn, or a plain TCP proxy.
+  every address, which tries them in turn, or a plain TCP proxy ([configurations](building.md)). Neither costs more than
+  the 5 s that a failover may take.
 - **A lost leader costs a pause of 2.5 to 4.1 s,** measured over ten kills with the defaults on one machine. Most of it is
   waiting out the old leader's lease.
 - **An `ADMIN` can hand the lead over** before a planned restart (`Replicas.handOver`), which is recorded in `$audit`. The
