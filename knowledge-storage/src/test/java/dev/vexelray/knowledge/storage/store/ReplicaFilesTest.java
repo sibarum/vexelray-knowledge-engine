@@ -44,8 +44,7 @@ final class ReplicaFilesTest {
             for (int i = 1; i <= 9; i++) {
                 w.appendCommit(commit(i, "old " + "x".repeat(60)));
             }
-            w.replaceFrom(6);
-            w.term(2);
+            w.replaceFrom(6, 2);
             w.append(LogFormat.LEASE, new LeaseRecord(Timestamp.ofMicros(4_000), 2).encode());
             w.appendCommit(commit(5, "new"));
             w.force();

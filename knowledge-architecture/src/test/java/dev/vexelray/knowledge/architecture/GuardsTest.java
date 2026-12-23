@@ -13,6 +13,7 @@ import dev.vexelray.knowledge.index.BTreeIndex;
 import dev.vexelray.knowledge.processor.EntityProcessor;
 import dev.vexelray.knowledge.query.Planner;
 import dev.vexelray.knowledge.runtime.ShardStarter;
+import dev.vexelray.knowledge.raft.Raft;
 import dev.vexelray.knowledge.replica.ShardReplica;
 import dev.vexelray.knowledge.server.Server;
 import dev.vexelray.knowledge.shard.ShardEngine;
@@ -78,6 +79,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * And slice 6's (plan §9): guard 1, only {@code Sequencer} makes or changes {@code Claims}.
  *
+ * And slice 7's (plan §9): guard 1, {@code knowledge-raft} names {@code java.lang} and {@code java.util} only, and in
+ * them no thread, lock, clock or random source, so that its outputs are a function of its inputs.
+ *
  * Each guard is shown red on a planted violation in its own test, and quiet on look-alikes it must not flag.
  */
 final class GuardsTest {
@@ -101,6 +105,8 @@ final class GuardsTest {
             // Compile time only: no other module may name it (guard 7 of slice 2 §9 at the class level).
             new Module("knowledge-processor", EntityProcessor.class, Set.of("processor", "expr", "encoding", "api")),
             new Module("knowledge-time", Hlc.class, Set.of("time", "api")),
+            // The replication core (slice 7 plan §6.2): the JDK alone, and little of that (slice 7 guard 1).
+            new Module("knowledge-raft", Raft.class, Set.of("raft")),
             // Authentication's mechanisms (M6 plan §6.2): no server code, so the client may name it.
             new Module("knowledge-auth", Scram.class, Set.of("auth", "time", "api")),
             new Module("knowledge-storage", FileIO.class, Set.of("storage", "encoding", "time", "api")),
@@ -122,7 +128,7 @@ final class GuardsTest {
             // The client (slice 5 plan §6.3): the protocol and the API, and no server code (slice 5 guard 2).
             new Module("knowledge-client", ClientEngine.class, Set.of("client", "auth", "wire", "expr", "encoding", "time", "api")),
             new Module("knowledge-testkit", LocalDriver.class,
-                    Set.of("testkit", "auth", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time",
+                    Set.of("testkit", "raft", "auth", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time",
                             "api")),
             new Module("knowledge-shard-runtime", ShardStarter.class,
                     Set.of("runtime", "auth", "wire", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
@@ -303,6 +309,63 @@ final class GuardsTest {
                 .get(ENGINE + "client/Embedder.class");
         assertEquals(List.of(), threads(embedder));
         assertTrue(!threads(ConstantPool.of(Planted.class)).isEmpty(), "one that did would be seen");
+    }
+
+    /**
+     * Slice 7's guard 1: what {@code knowledge-raft} may not name: a file, a link, a clock, a thread, or a source of
+     * randomness. Of the JDK it may name {@code java.lang} and {@code java.util} themselves, less what is one of those.
+     */
+    static List<String> impure(ConstantPool pool) {
+        Set<String> not = Set.of("java/lang/Thread", "java/lang/ThreadLocal", "java/lang/Process",
+                "java/lang/ProcessBuilder", "java/lang/Runtime", "java/util/Timer", "java/util/Random",
+                "java/util/SplittableRandom", "java/util/UUID", "java/util/Date", "java/util/Calendar",
+                "java/util/Scanner");
+        List<String> found = new ArrayList<>();
+        for (String c : pool.classes()) {
+            String pkg = c.contains("/") ? c.substring(0, c.lastIndexOf('/')) : "";
+            // What the compiler itself names: lambdas, string concatenation, records' methods, pattern switches.
+            boolean compilers = pkg.equals("java/lang/invoke") || pkg.equals("java/lang/runtime");
+            if (!c.startsWith("[") && (not.contains(c) || !compilers && !pkg.equals("java/lang")
+                    && !pkg.equals("java/util") && !pkg.equals("java/util/function") && !pkg.equals("java/util/stream")
+                    && !pkg.equals(ENGINE + "raft"))) {
+                found.add(c);
+            }
+        }
+        for (String m : pool.members()) {
+            if (m.equals("java/lang/System.nanoTime") || m.equals("java/lang/System.currentTimeMillis")
+                    || m.equals("java/lang/Math.random") || m.equals("java/lang/System.identityHashCode")) {
+                found.add(m);
+            }
+        }
+        return found;
+    }
+
+    @Test
+    void slice7Guard1TheReplicationCoreIsAFunctionOfItsInputs() {
+        List<String> found = new ArrayList<>();
+        ConstantPool.module(Raft.class).forEach((file, pool) -> impure(pool).forEach(m -> found.add(file + " uses " + m)));
+        assertEquals(List.of(), found);
+    }
+
+    /** What a core that is not one would name. */
+    static final class PlantedCore {
+        final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
+
+        long due() throws java.io.IOException {
+            java.nio.file.Files.size(java.nio.file.Path.of("log"));
+            return System.nanoTime() + new java.util.Random().nextInt() + java.time.Instant.now().getNano();
+        }
+    }
+
+    @Test
+    void slice7Guard1SeesFilesClocksLocksAndRandomness() {
+        List<String> found = impure(ConstantPool.of(PlantedCore.class));
+        for (String c : List.of("java/util/concurrent/locks/ReentrantLock", "java/io/IOException", "java/nio/file/Files",
+                "java/util/Random", "java/time/Instant", "java/lang/System.nanoTime")) {
+            assertTrue(found.contains(c), c + " in " + found);
+        }
+        assertTrue(impure(ConstantPool.of(dev.vexelray.knowledge.storage.log.LogWriter.class))
+                .contains(ENGINE + "storage/io/FileIO"));
     }
 
     static final String CLAIMS = ENGINE + "txn/Claims";

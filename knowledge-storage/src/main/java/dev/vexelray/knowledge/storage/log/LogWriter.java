@@ -92,21 +92,24 @@ public final class LogWriter implements Closeable {
     }
 
     /**
-     * Replaces every record at {@code index} and above: the next appended takes that index. Durable when it returns, by
-     * itself: a crash straight after leaves the log ending just below {@code index}. The caller sees to it that none
-     * of them was committed.
+     * Replaces every record at {@code index} and above: the next appended takes that index, and {@code term}, which may
+     * be below the term of those replaced, but not of the one before {@code index}. Durable when it returns, by itself: a
+     * crash straight after leaves the log ending just below {@code index}. The caller sees to it that none of them was
+     * committed.
      */
-    public void replaceFrom(long index) throws IOException {
+    public void replaceFrom(long index, long term) throws IOException {
         alive();
         if (index < 1 || index > nextIndex) {
             throw new IllegalArgumentException("index " + index + ", where the next is " + nextIndex);
         }
         if (index == nextIndex) {
+            term(term);
             return;
         }
         try {
             seal();
             nextIndex = index;
+            this.term = term;
             begin(segment + 1);
         } catch (IOException | RuntimeException e) {
             failed = true;

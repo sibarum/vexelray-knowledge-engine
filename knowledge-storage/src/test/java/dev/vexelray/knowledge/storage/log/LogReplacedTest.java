@@ -73,14 +73,17 @@ final class LogReplacedTest {
                 durable = now.size();
             } else {
                 replacing = 1 + r.nextInt(now.size() + 1);
-                w.replaceFrom(replacing);
+                // The new leader's records may be of any term from the last one that stands.
+                long floor = replacing == 1 ? 0 : now.get(replacing - 2).term();
+                long next = replacing <= now.size() ? floor + r.nextInt((int) (term - floor) + 2) : term + 1;
+                w.replaceFrom(replacing, next);
                 if (replacing <= now.size()) {
                     replacements++;
                     durable = replacing - 1;                  // durable by itself, with all that stands
                 }
                 now = new ArrayList<>(now.subList(0, replacing - 1));
                 replacing = 0;
-                w.term(++term);
+                term = next;
             }
         }
 
@@ -104,7 +107,7 @@ final class LogReplacedTest {
             now = found;
             durable = found.size();
             replacing = 0;
-            term = Math.max(term, rec.lastTerm());
+            term = rec.lastTerm();
         }
     }
 
@@ -227,8 +230,8 @@ final class LogReplacedTest {
             w.appendCommit(Commits.random(new Random(1), 1));
             w.force();
             assertThrows(IllegalArgumentException.class, () -> w.term(2), "a term falls");
-            assertThrows(IllegalArgumentException.class, () -> w.replaceFrom(3), "a gap");
-            assertThrows(IllegalArgumentException.class, () -> w.replaceFrom(0));
+            assertThrows(IllegalArgumentException.class, () -> w.replaceFrom(3, 3), "a gap");
+            assertThrows(IllegalArgumentException.class, () -> w.replaceFrom(0, 3));
         }
         LogWriter.open(io, SMALL, LogRecovery.recover(io, SMALL)).close();        // seals 1, begins 2 at index 2
 

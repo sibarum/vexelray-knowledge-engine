@@ -20,6 +20,10 @@
     <dependencies>
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-raft</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-shard</artifactId>
         </dependency>
         <!-- The Embedder, which works on any engine: its suites run on every host. -->

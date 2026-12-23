@@ -1,7 +1,7 @@
 # Slice 7: replication
 
 Status: **ruled 2026-12-22.** The author ruled on N-3, N-4 and N-7, asked for N-10, N-13 and N-19, and accepted the rest
-as recommended. W0 and W1 are done (§13).
+as recommended. W0 to W2 are done (§13).
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -225,7 +225,7 @@ also Raft's own rule, that a leader commits a record of its term before it count
 
 - **`Raft`** is one object with `step(Input) → Output`. Inputs: a message, a tick with the time, records to propose, and
   "forced up to *i*". Outputs: messages to send, records to append, a vote to force, "committed up to *i*", and a change
-  of role. It names no file, link or clock, and depends on `knowledge-encoding` alone.
+  of role. It names no file, link or clock, and depends on nothing but the JDK.
 - **A follower acknowledges only what it has forced.** A vote is forced before it is sent.
 - **Timers.** A leader sends at least every 100 ms (`knowledge.replica.heartbeat`). A follower that hears nothing for a
   random 1 to 2 s (`knowledge.replica.election`) asks for votes. One replica alone has no timer at all.
@@ -516,3 +516,32 @@ are in architecture.md.
   - `OldStoreTest`: a store written by the build before this one, kept in the repository, opens with every row and
     vector, loads its index files, and goes on.
   - Three planted faults in replacing were each caught, and `DifferentialTest` was run by hand and agrees.
+
+**W2 (2026-12-22).** `knowledge-raft`, on its own: nothing in the engine uses it yet.
+
+- **`Raft.step(now, input)`** answers an `Output` whose parts are to be done in order: force the vote, send the
+  messages, append the records, apply what is committed. Appending and forcing may run beside other steps. The host then
+  says which writes are on disk, by their numbers, so that a force which ends after its records were replaced counts for
+  nothing.
+- **The log stays with the host.** The core keeps the terms of its records and those not yet forced, and asks for others
+  when a follower lacks them.
+- **A replica calls a record committed only once it is on its own disk too.** Otherwise a crash could leave a store
+  ahead of its log. This is a little stricter than N-6: **a leader whose own disk is the slowest waits for it,** though
+  two followers have the record. To be weighed when W10 measures.
+- **A new leader must propose a record at once,** which its lease will be (W3).
+- **Copies:** the core says which followers need one, and `wantsCopy` whether one is safe to put in place. Making and
+  sending it is W4's.
+- **`LogWriter.replaceFrom` takes the term** the log goes on in. It may be below that of the records replaced, which W1
+  had refused.
+- **Shown by:**
+  - `RaftTest`: 22 cases by name, among them figures 7 and 8 of the paper;
+  - `RaftClusterTest`: 2,000 clusters of one, three and five, in about 10 s, with real log and vote files on disks that
+    fail at any write, on `SimulatedNetwork`. 12,000 were run once: 6.8 million commits, 176,000 crashes, no fault
+    found;
+  - four planted faults are seen in every build: a vote sent before it is forced, a record called forced too early, a
+    wiped replica voting, any log being good enough. A lease ignored, and a leader that decides early, are W4's;
+  - eight rules of the core were broken by hand, one at a time. Seven were caught, by one of the two tests or both. The
+    eighth, ignoring late refusals, only saves sending records again;
+  - guard 1 (§9), red on a planted class.
+- **How long an election takes** (simulated, 1 to 2 s, clocks up to 20 % off): once the faults end, a leader is followed
+  after 0.4 s in the median, 2.4 s in 99 of 100, 3.2 s at most.
