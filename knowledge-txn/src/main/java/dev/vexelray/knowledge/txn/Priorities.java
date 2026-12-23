@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.txn;
 import dev.vexelray.knowledge.api.Claim;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.NotLeader;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.api.TxnOptions;
@@ -67,12 +68,19 @@ final class Priorities {
     }
 
     private final Shard shard;
+    private final Leader leader;
     private final PrioritySettings settings;
     private final ConcurrentSkipListMap<Long, Open> open = new ConcurrentSkipListMap<>();
 
-    Priorities(Shard shard, PrioritySettings settings) {
+    Priorities(Shard shard, Leader leader, PrioritySettings settings) {
         this.shard = shard;
+        this.leader = leader;
         this.settings = settings;
+    }
+
+    /** Ends every one that is open, as their leader stops. One that is committing ends with its commit's answer. */
+    void stop(String why) {
+        open.values().forEach(p -> end(p, why));
     }
 
     PrioritySettings settings() {
@@ -107,7 +115,7 @@ final class Priorities {
         }
         try {
             Timestamp snapshot = claimed(p, options.claims());
-            Transaction t = new Transaction(shard, options, snapshot, role, p);
+            Transaction t = new Transaction(shard, leader, options, snapshot, role, p);
             long rows = count(options.claims(), role, snapshot);
             if (rows > settings.rows()) {
                 throw new EngineException(over(rows));
@@ -155,7 +163,7 @@ final class Priorities {
     private void release(Open p) {
         synchronized (p) {
             check(p);
-            shard.sequencer.release(p.id);
+            leader.sequencer.release(p.id);
         }
     }
 
@@ -386,7 +394,7 @@ final class Priorities {
         CompletableFuture<ClaimRequest.Grant> answer;
         synchronized (p) {
             check(p);
-            answer = shard.sequencer.claim(new ClaimRequest(p.id, snapshot, shard.hlc.current(), wants));
+            answer = leader.sequencer.claim(new ClaimRequest(p.id, snapshot, shard.hlc.current(), wants));
         }
         try {
             return answer.get(shard.settings.waitMillis(), TimeUnit.MILLISECONDS);
@@ -394,6 +402,9 @@ final class Priorities {
             Thread.currentThread().interrupt();
             throw new EngineException("interrupted waiting for claims", e);
         } catch (ExecutionException e) {
+            if (e.getCause() instanceof NotLeader n) {
+                throw n;
+            }
             throw new EngineException("claiming failed: " + e.getCause(), e.getCause());
         } catch (TimeoutException e) {
             throw new EngineException("no answer to a claim in " + shard.settings.waitMillis()
@@ -455,7 +466,7 @@ final class Priorities {
         p.state = State.ENDED;
         p.why = why;
         if (release) {
-            shard.sequencer.release(p.id);
+            leader.sequencer.release(p.id);
         }
         if (p.snapshot != null) {
             shard.closed(p.snapshot);

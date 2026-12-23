@@ -19,6 +19,7 @@ import dev.vexelray.knowledge.testkit.kb.DocV1_;
 import dev.vexelray.knowledge.testkit.kb.Doc_;
 import dev.vexelray.knowledge.testkit.kb.KbSchema;
 import dev.vexelray.knowledge.time.ManualClock;
+import dev.vexelray.knowledge.txn.ReplicaSettings;
 import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.knowledge.txn.Step;
@@ -103,7 +104,9 @@ final class WakeTest {
     @Test
     void everyQueueingPathWakesItsStep() throws Exception {
         ManualClock clock = new ManualClock(T0);
-        Shard shard = Shard.open(io, EngineTest.SETTINGS.with(clock), woken::add);
+        // A lease longer than the test, whose reads would wake the sequencer too (LeadTest shows that).
+        Shard shard = Shard.open(io, EngineTest.SETTINGS.with(clock).with(new ReplicaSettings(3_600_000_000L, 8)),
+                woken::add);
         open.add(shard);
         assertEquals(Step.NAMES, woken(), "each step once as the shard opens, for what recovery left");
         ShardEngine e = new ShardEngine(shard);

@@ -693,6 +693,11 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 - **A follower's read is asked for:** `TxnOptions.stale(within)`, read-only, still at or above the client's floor
   (N-12). Everything else goes to the leader.
 
+**Built so far** (slice 7, W3): a shard's single replica commits through the replication core. The sequencer sends a
+batch and goes on, with up to 8 out (`knowledge.replica.batches`), each decided against those before it. An answer of
+any kind waits for every batch sent before it. Work that needs a leader fails as `NotLeader` where there is none, which
+says whether a commit is in doubt.
+
 ---
 
 ## 9. Storage engine (per shard)
@@ -975,8 +980,10 @@ with its placement.
 
 *A leader lost, rather than handing over,* is slice 7's case (N-4). It cannot say up to where it served. So it commits a
 **lease** to the log, 3 s ahead, and serves nothing above it. Its successor finds the lease in its own log, and commits
-nothing until its clock is `max_offset` past it. Proved (§16.1, `Failover.lean`). The rest of this section is about a
-planned move.
+nothing until its clock is `max_offset` past it. Proved (§16.1, `Failover.lean`). *Built in W3 for one replica*
+(`knowledge.replica.lease`): the lease is renewed once half of it is used, with the next force, and an idle shard renews
+nothing. A restart waits for the lower of the lease and its own clock plus `max_offset`, since every read before it was
+its own; one down for longer than a lease does not wait. The rest of this section is about a planned move.
 
 Moving a unit from owner A to owner B: A closes the unit at a handoff timestamp *H* and stops accepting commits on
 it. *H* is at or above every commit in the unit's log, every read A served on the unit, **the unit's previous
@@ -1571,7 +1578,7 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     slice 6 W7 (2026-12-22), by reading the code.* *Open:* end it at X, which would cut off long reads; keep it from
     holding back cleanup past the cap on R and fail its reads with "snapshot too old", as §7.4 designs; or only show
     open transactions to an admin.
-34. **Replicating a shard (§8, §11).** *Decided for slice 7 (2026-12-22, its N-1 to N-19), not built:* Raft as
+34. **Replicating a shard (§8, §11).** *Decided for slice 7 (2026-12-22, its N-1 to N-19), being built:* Raft as
     published, written here; a 3 s lease in the log; one durability level, a majority; the set of replicas fixed while
     the database runs, and formed or repaired by a tool while it is stopped; the client port open on the leader only, so
     that an ordinary TCP proxy finds it; a session kept for 30 s after its link drops; and every wait that replication

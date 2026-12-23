@@ -36,8 +36,9 @@ final class IdGeneratorTest {
             VersionStore store = VersionStore.open(io, Bench.STORE);
             Sequencer s = Sequencer.open(store, COMMITS, SequencerConfig.DEFAULT, Timestamp.ZERO,
                     Sequencer::describeRaw);
-            IdGenerator g = IdGenerator.open(store, clock, 7, COMMITS.tick(), waitMillis);
+            IdGenerator g = IdGenerator.open(store, clock, 7, waitMillis);
             s.systemWriter(g);
+            s.publish();                                // its first reservation
             return new Node(store, s, g);
         }
     }
@@ -79,25 +80,32 @@ final class IdGeneratorTest {
     }
 
     /**
-     * Opened with a commit timestamp below its row's, as a clock stepped back would give, the generator still writes
-     * its reservation above the last one, so the next life resumes above everything issued.
+     * With the clock stepped back, a shard still writes its reservation above the last one, though that was flushed to
+     * a segment, so the next life resumes above everything issued.
      */
     @Test
-    void aReservationWrittenAtAnEarlierTimestampStillCounts() throws IOException {
+    void aReservationWrittenAfterTheClockSteppedBackStillCounts() throws IOException {
         ManualClock clock = new ManualClock(T0 * 1000);
         FaultyFileIO io = new FaultyFileIO();
-        for (long at : new long[] {100, 5}) {
-            VersionStore store = VersionStore.open(io, Bench.STORE);
-            IdGenerator.open(store, clock, 7, Timestamp.ofMicros(at), 1000).next(16);
-            store.close();
-            clock.advance(60_000_000);                   // a minute on: past the first life's reservation
+        ShardSettings settings = ShardSettings.defaults().with(clock);
+        for (long millis : new long[] {T0 + 60_000, T0, T0 + 30_000}) {
+            clock.set(millis * 1000);
+            Shard shard = Shard.open(io, settings);
+            long before = shard.leader().generator.reservedUntil();
+            Id id = shard.leader().generator.next(16);
+            assertTrue(id.timestampMillis() >= T0 + 60_000, "above the first life's: " + id.timestampMillis());
+            assertEquals(before, reserved(shard), "the newest row is the latest reservation");
+            shard.store.freeze();
+            while (shard.store.flushStep()) {
+                // to a segment, so that no record of it is left in the log read
+            }
+            shard.close();
         }
-        VersionStore store = VersionStore.open(io, Bench.STORE);
-        clock.set(T0 * 1000);                             // and back again
-        Id third = IdGenerator.open(store, clock, 7, Timestamp.ofMicros(5), 1000).next(16);
-        assertTrue(third.timestampMillis() > T0 + 60_000 + IdGenerator.RESERVE_MILLIS,
-                "resumes above the second life's reservation: " + third.timestampMillis());
-        store.close();
+    }
+
+    private static long reserved(Shard shard) throws IOException {
+        IdGenerator again = IdGenerator.open(shard.store, new ManualClock(0), 7, 1000);
+        return again.reservedUntil();
     }
 
     @Test
@@ -124,7 +132,7 @@ final class IdGeneratorTest {
             FaultyFileIO io = new FaultyFileIO();
             Set<Id> issued = new HashSet<>();
             for (int life = 0; life < 6; life++) {
-                io.crashAfter(1 + r.nextInt(40));
+                io.crashAfter(1 + r.nextInt(50));       // opening takes about a dozen, the vote included
                 try {
                     Node n = Node.open(io, clock, 1);
                     for (int act = 0; act < 300; act++) {      // then the power is cut, if nothing crashed first

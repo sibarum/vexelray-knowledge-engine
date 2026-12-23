@@ -13,6 +13,7 @@ import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.txn.EmbedSettings;
 import dev.vexelray.knowledge.txn.FeedSettings;
 import dev.vexelray.knowledge.txn.PrioritySettings;
+import dev.vexelray.knowledge.txn.ReplicaSettings;
 import dev.vexelray.knowledge.txn.SecurityAuditSettings;
 import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.knowledge.txn.Wakeup;
@@ -86,6 +87,8 @@ public final class ShardStarter {
                                   @Setting(value = "knowledge.embed.pending", def = "100000") int embedPending,
                                   @Setting(value = "knowledge.embed.lease", def = "60s") String embedLease,
                                   @Setting(value = "knowledge.embed.inflight", def = "256") int embedInflight,
+                                  @Setting(value = "knowledge.replica.lease", def = "3s") String replicaLease,
+                                  @Setting(value = "knowledge.replica.batches", def = "8") int replicaBatches,
                                   All<IndexPlugin> indexes) {
         ShardSettings d = ShardSettings.defaults();
         LogConfig log = new LogConfig(logBytes, StoreConfig.DEFAULT.log().maxRecordBytes());
@@ -97,7 +100,8 @@ public final class ShardStarter {
                 generator, d.waitMillis(), d.audit(), d.maxRows(), d.indexes(), d.vectorIndexes(), d.checkpoints(),
                 new FeedSettings(Durations.micros(feedWindow), feedBuffer), auditSettings(auditRetention, auditPrivileges),
                 new PrioritySettings(priorityRows, priorityMax, Durations.micros(priorityAge)),
-                new EmbedSettings(embedPending, Durations.micros(embedLease), embedInflight))
+                new EmbedSettings(embedPending, Durations.micros(embedLease), embedInflight),
+                new ReplicaSettings(Durations.micros(replicaLease), replicaBatches))
                 .withIndexes(indexes.list());
     }
 

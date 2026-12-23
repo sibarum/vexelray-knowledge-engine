@@ -72,7 +72,7 @@ final class ShardFeed implements Changefeed {
                 throw new EngineException("feed too old: its snapshot at " + start + " is below the GC horizon "
                         + shard.horizon());
             }
-            snapshot = new Transaction(shard, TxnOptions.snapshot(), start, Role.OWNER, null);
+            snapshot = new Transaction(shard, shard.leader(), TxnOptions.snapshot(), start, Role.OWNER, null);
         }
         try {
             this.tap = shard.feeds.open(start);

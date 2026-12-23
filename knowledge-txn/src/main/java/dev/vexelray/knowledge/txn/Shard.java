@@ -11,6 +11,7 @@ import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.IndexDef;
+import dev.vexelray.knowledge.api.NotLeader;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.RefDef;
 import dev.vexelray.knowledge.api.Row;
@@ -56,11 +57,20 @@ import java.util.concurrent.atomic.AtomicLong;
  * One shard's transactional core (slice 1 plan §7.4, §7.5): the version store, the sequencer, the catalog and the ID
  * generator, and the transactions over them. It owns no threads: {@link #steps()} are for a driver to call.
  * {@code ShardEngine} wraps it as an {@code Engine}.
+ *
+ * <p>It is in two parts (slice 7 plan §6.4). What is here every replica has: the store, the catalog, and what is kept
+ * from the commits applied. What decides and writes only the {@link Leader} has, which comes with {@link #lead} and
+ * goes with {@link #follow}. Without one, whatever needs it is refused as {@link NotLeader}. Until W4 a shard has one
+ * replica, which leads from when it opens.
  */
 public final class Shard implements AutoCloseable {
 
     final VersionStore store;
-    final Sequencer sequencer;
+    final Replica replica;
+    /** What only a leader has; {@code null} while this replica does not lead. */
+    private volatile Leader leader;
+    /** While it does not lead, up to where it knows that every commit is applied. */
+    private volatile Timestamp followed;
     final Catalog catalog;
     final SecurityCatalog security;
     /** {@link Access} by role, schema and security state: both are cached by version, so identity is enough. */
@@ -70,11 +80,9 @@ public final class Shard implements AutoCloseable {
             return size() > 256;
         }
     };
-    final IdGenerator generator;
     final Hlc hlc;
     final ShardSettings settings;
     final Registry registry = new Registry();
-    final IndexBuilder builder = new IndexBuilder(this);
     final VectorIndexes vectors;
     /** What the asynchronous embedding versions still lack (slice 6 plan §6.4). */
     final Coverages coverages;
@@ -83,8 +91,6 @@ public final class Shard implements AutoCloseable {
     final Wakeup wakeup;
     /** The security audit (M6 plan A-14). */
     final SecurityAudit audit;
-    /** The open priority transactions (slice 6 plan §6.2). */
-    final Priorities priorities;
     private final Map<TableDef, List<NamedCheck>> compiledChecks = new ConcurrentHashMap<>();
     private final AtomicLong txnIds;
     /** The applied watermark as the shard opened: what its recovery reached. */
@@ -92,41 +98,98 @@ public final class Shard implements AutoCloseable {
     /** Open snapshots and how many transactions hold each: what holds back the GC horizon. */
     private final ConcurrentSkipListMap<Timestamp, Integer> snapshots = new ConcurrentSkipListMap<>();
 
-    private Shard(VersionStore store, Sequencer sequencer, IdGenerator generator, Hlc hlc, ShardSettings settings,
-                  Wakeup wakeup)
+    private Shard(VersionStore store, Replica replica, Hlc hlc, ShardSettings settings, Wakeup wakeup)
             throws IOException {
         this.store = store;
+        this.replica = replica;
         this.catalog = new Catalog(store);
         this.security = new SecurityCatalog(store);
-        this.sequencer = sequencer;
-        this.generator = generator;
         this.hlc = hlc;
         this.settings = settings;
         this.wakeup = wakeup;
         this.txnIds = new AtomicLong(hlc.current().wallMicros() << 4);
-        this.recoveredTo = sequencer.appliedWatermark();
+        this.recoveredTo = hlc.current();
+        this.followed = recoveredTo;
         this.vectors = new VectorIndexes(this, catalog.at(Timestamp.MAX));
         this.coverages = new Coverages(this, settings.embed());
-        this.feeds = new FeedLog(store, sequencer::appliedWatermark, settings.clock()::nowMicros, settings.feeds(),
-                recoveredTo);
-        sequencer.applied(this::applied);
-        sequencer.wakeups(() -> wakeup.wake(Step.SEQUENCER), this::published);
+        this.feeds = new FeedLog(store, this::closed, settings.clock()::nowMicros, settings.feeds(), recoveredTo);
         store.wakeups(() -> wakeup.wake(Step.FLUSHER), () -> wakeup.wake(Step.COMPACTOR));
-        generator.renewal(() -> wakeup.wake(Step.SEQUENCER));
         this.audit = new SecurityAudit(store, hlc, settings.securityAudit());
         audit.wake(() -> wakeup.wake(Step.SEQUENCER));
+    }
+
+    // ---- leading and following (slice 7 plan §6.4) ----
+
+    /**
+     * Takes the lead: makes what only a leader has, and opens it. Its first batch grants its lease and reserves IDs,
+     * and until that is committed and applied nothing is read or decided. The caller has seen to it that the clock is
+     * past every read that may have been served before, and past every commit; and that no step of the last leader is
+     * running.
+     *
+     * @param served at or above every read served before
+     */
+    void lead(Timestamp served) throws IOException {
+        if (leader != null) {
+            throw new IllegalStateException("it leads already");
+        }
+        Sequencer sequencer = Sequencer.open(store, replica, settings.replica(), SequencerClock.of(hlc),
+                settings.sequencer(), served, this::describe);
+        IdGenerator generator = IdGenerator.open(store, settings.clock(), settings.generatorId(),
+                settings.waitMillis());
+        generator.renewal(() -> wakeup.wake(Step.SEQUENCER));
         sequencer.systemWriter(Sequencer.both(generator, audit));
-        this.priorities = new Priorities(this, settings.priority());
+        sequencer.applied(this::applied);
+        sequencer.wakeups(() -> wakeup.wake(Step.SEQUENCER), this::published);
+        Leader l = new Leader(this, sequencer, generator);
+        l.builder.recover();
+        leader = l;
+        sequencer.publish();
+    }
+
+    /**
+     * Leads no more: everything queued is refused as {@link NotLeader}, everything open ends, and what was on its way
+     * to be committed is in doubt. What every replica has stays.
+     */
+    void follow(String why) {
+        Leader l = leader;
+        if (l != null) {
+            l.stop(why);
+            followed = l.sequencer.appliedWatermark();
+            leader = null;
+            audit.again();
+        }
+    }
+
+    /** What this replica has as the leader. */
+    Leader leader() {
+        Leader l = leader;
+        if (l == null) {
+            throw new NotLeader("this replica does not lead the shard", false);
+        }
+        return l;
+    }
+
+    /** The applied watermark: every commit at or below it that this replica knows of is applied. */
+    Timestamp watermark() {
+        Leader l = leader;
+        return l == null ? followed : l.sequencer.appliedWatermark();
+    }
+
+    /** Where nothing at or below is still to be committed: what may be promised to a client. */
+    private Timestamp closed() {
+        Leader l = leader;
+        return l == null ? followed : l.sequencer.closed();
     }
 
     /**
      * Opens the shard in {@code io}, recovering it.
      *
-     * <p>A read served before the restart was at most {@code max_offset} ahead of physical time then (the HLC's
-     * bound), so a shard that existed before waits until physical time passes {@code open time + max_offset} before it
-     * serves anything, as CockroachDB does. Every timestamp it issues afterwards is above every read served before,
-     * and its timestamp cache starts from there, without its clock running ahead of physical time. A new shard has
-     * served nothing and does not wait. The clock also restarts above every commit timestamp the log still holds.
+     * <p>Every read served before the restart was at or below the last lease in the log, and at most {@code max_offset}
+     * ahead of physical time then (the HLC's bound). So a shard that existed before waits until physical time is past
+     * the lower of the lease and {@code open time + max_offset}, before it serves anything: not at all if it was down
+     * for as long as a lease. Every timestamp it issues afterwards is above every read served before, and its timestamp
+     * cache starts from there, without its clock running ahead of physical time. A new shard has served nothing and
+     * does not wait. The clock also restarts above every commit timestamp in the store.
      */
     public static Shard open(FileIO io, ShardSettings settings) throws IOException {
         return open(io, settings, Wakeup.NONE);
@@ -140,46 +203,68 @@ public final class Shard implements AutoCloseable {
     public static Shard open(FileIO io, ShardSettings settings, Wakeup wakeup) throws IOException {
         VersionStore store = VersionStore.open(io, settings.store());
         try {
-            Timestamp floor = Timestamp.ZERO;
+            Timestamp served = served(store, settings);
+            try {
+                settings.clock().waitUntil(served.wallMicros() + 1);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted waiting out the last lease on restart", e);
+            }
+            Timestamp floor = served;
             for (CommitRecord c : store.recovered().commits()) {
                 floor = Timestamp.max(floor, c.commitTs());
             }
-            boolean existed = !store.recovered().records().isEmpty() || store.segmentCount() > 0;
-            Timestamp lowWater = Timestamp.ZERO;
-            if (existed) {
-                lowWater = Timestamp.ofMicros(settings.clock().nowMicros() + settings.maxOffsetMicros());
-                try {
-                    settings.clock().waitUntil(lowWater.wallMicros() + 1);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException("interrupted waiting out max_offset on restart", e);
-                }
+            Timestamp flushed = store.newestInSegments();
+            if (flushed.equals(Timestamp.MAX)) {        // not known; the row that must never be written beneath is
+                flushed = store.newestTimestampIn(SystemObjects.GENERATOR, new byte[0], null);
             }
-            Hlc hlc = new Hlc(settings.clock(), settings.maxOffsetMicros(), Timestamp.max(floor, lowWater));
-            Shard[] self = new Shard[1];
-            Sequencer sequencer = Sequencer.open(store, SequencerClock.of(hlc), settings.sequencer(), lowWater,
-                    (o, k) -> self[0] == null ? Sequencer.describeRaw(o, k) : self[0].describe(o, k));
-            IdGenerator generator = IdGenerator.open(store, settings.clock(), settings.generatorId(), hlc.now(),
-                    settings.waitMillis());
-            self[0] = new Shard(store, sequencer, generator, hlc, settings, wakeup);
-            self[0].builder.recover();
+            floor = flushed == null ? floor : Timestamp.max(floor, flushed);
+            Hlc hlc = new Hlc(settings.clock(), settings.maxOffsetMicros(), floor);
+            Shard shard = new Shard(store, new Replica(store), hlc, settings, wakeup);
+            shard.lead(served);
             for (String step : Step.NAMES) {
                 wakeup.wake(step);          // what recovery left: frozen memtables, segments, builds, the vector feed
             }
-            return self[0];
+            return shard;
         } catch (IOException | RuntimeException e) {
             store.close();
             throw e;
         }
     }
 
+    /**
+     * At or above every read served from {@code store} before this opening. All of them were this replica's own, whose
+     * clock this is, so what bounds a read by the clock holds as well as the lease.
+     */
+    private static Timestamp served(VersionStore store, ShardSettings settings) {
+        if (store.recovered().records().isEmpty() && store.segmentCount() == 0) {
+            return Timestamp.ZERO;
+        }
+        Timestamp ahead = Timestamp.ofMicros(settings.clock().nowMicros() + settings.maxOffsetMicros());
+        // A store from before there were leases has none, and one whose segments do not say how new they are may hold a
+        // commit ahead of the clock.
+        return store.lease().equals(Timestamp.ZERO) || store.newestInSegments().equals(Timestamp.MAX) ? ahead
+                : Timestamp.min(ahead, store.lease());
+    }
+
     /** The sequencer, the flusher, the compactor, the index builder, the vector indexes' step and coverage's, for a driver. */
     public List<Step> steps() {
         return List.of(
-                new Step(Step.SEQUENCER, sequencer::step),
+                new Step(Step.SEQUENCER, () -> {
+                    Leader l = leader;
+                    return l != null && l.sequencer.step();
+                }),
                 new Step(Step.FLUSHER, store::flushStep),
-                new Step(Step.COMPACTOR, () -> priorities.step() | store.compactStep(horizon()) | audit.prune()),
-                new Step(Step.BUILDER, builder::step),
+                new Step(Step.COMPACTOR, () -> {
+                    Leader l = leader;
+                    boolean ended = l != null && l.priorities.step();
+                    boolean merged = store.compactStep(horizon());
+                    return ended | merged | (l != null && audit.prune());
+                }),
+                new Step(Step.BUILDER, () -> {
+                    Leader l = leader;
+                    return l != null && l.builder.step();
+                }),
                 new Step(Step.VECTORS, vectors::step),
                 new Step(Step.COVERAGE, coverages::step));
     }
@@ -189,10 +274,14 @@ public final class Shard implements AutoCloseable {
         vectors.applied(records, positions);
         coverages.applied(records);
         feeds.applied(records, positions);
+        Leader l = leader;
+        if (l == null) {
+            return;
+        }
         for (CommitRecord r : records) {
             for (CommitRecord.Write w : r.writes()) {
                 if (w.objectId() == SystemObjects.TABLE) {
-                    builder.awaitingRead = true;
+                    l.builder.awaitingRead = true;
                     return;
                 }
             }
@@ -202,7 +291,8 @@ public final class Shard implements AutoCloseable {
     /** After a publish, once reads at it are let through: wakes the steps that wait for that. */
     private void published() {
         feeds.published();
-        if (builder.awaitingRead || builder.awaitingClaims) {
+        Leader l = leader;
+        if (l != null && (l.builder.awaitingRead || l.builder.awaitingClaims)) {
             wakeup.wake(Step.BUILDER);
         }
         if (vectors.published()) {
@@ -391,8 +481,9 @@ public final class Shard implements AutoCloseable {
                 throw new EngineException(why);
             }
         }
+        Leader leading = leader();
         if (options.priority()) {
-            return priorities.begin(options, role);
+            return leading.priorities.begin(options, role);
         }
         Timestamp snapshot;
         if (options.trustedSnapshot() != null) {
@@ -407,7 +498,7 @@ public final class Shard implements AutoCloseable {
         } else {
             snapshot = hlc.now();
         }
-        return new Transaction(this, options, snapshot, role, null);
+        return new Transaction(this, leading, options, snapshot, role, null);
     }
 
     /**
@@ -424,10 +515,11 @@ public final class Shard implements AutoCloseable {
 
     /** {@link #beginApplied(Timestamp)}, acting as {@code role}, as a micro-commit of a role's stream is; {@code null} for now. */
     public Txn beginApplied(Timestamp snapshot, String role) {
+        Leader leading = leader();
         if (snapshot == null) {
-            return new Transaction(this, TxnOptions.snapshot(), hlc.now(), role, null).refusedAtCommit();
+            return new Transaction(this, leading, TxnOptions.snapshot(), hlc.now(), role, null).refusedAtCommit();
         }
-        Timestamp applied = sequencer.appliedWatermark();
+        Timestamp applied = leading.sequencer.appliedWatermark();
         if (snapshot.isAfter(applied)) {
             throw new EngineException("a snapshot of " + snapshot + " is above what the shard has applied, " + applied);
         }
@@ -436,12 +528,12 @@ public final class Shard implements AutoCloseable {
             throw new EngineException("a snapshot of " + snapshot + " is further back than the deadline allows, "
                     + earliest);
         }
-        return new Transaction(this, TxnOptions.snapshot(), snapshot, role, null).refusedAtCommit();
+        return new Transaction(this, leading, TxnOptions.snapshot(), snapshot, role, null).refusedAtCommit();
     }
 
     /** The open priority transactions, the first to begin first. */
     public List<dev.vexelray.knowledge.api.security.PriorityInfo> priorities() {
-        return priorities.list();
+        return leader().priorities.list();
     }
 
     /**
@@ -450,7 +542,7 @@ public final class Shard implements AutoCloseable {
      * @return whether this ended it; not if there is none, or it is committing
      */
     public boolean endPriority(long id, String by) {
-        return priorities.end(id, by);
+        return leader().priorities.end(id, by);
     }
 
     /**
@@ -561,7 +653,7 @@ public final class Shard implements AutoCloseable {
                         Catalog.encode(t.changed(def, ids, building))));
                 writes.add(new CommitRecord.Write(SystemObjects.SEQUENCE, Catalog.SEQUENCE_ROW,
                         Catalog.sequenceValue(id + 1)));
-                builds.add(builder.expect(t.id(), index.name()));
+                builds.add(leader().builder.expect(t.id(), index.name()));
             }
             case Ddl.AddCheck(String name, CheckDef check) -> {
                 Catalog.Table t = userTable(schema, name);
@@ -580,7 +672,7 @@ public final class Shard implements AutoCloseable {
                 building.add(check.name());
                 writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(),
                         Catalog.encode(t.changed(def, t.indexIds(), building))));
-                builds.add(builder.expect(t.id(), check.name()));
+                builds.add(leader().builder.expect(t.id(), check.name()));
             }
             case Ddl.CreateGraph(GraphDef graph) -> {
                 if (schema.graph(graph.name()).isPresent()) {
@@ -680,8 +772,8 @@ public final class Shard implements AutoCloseable {
                         Catalog.encodeEmbedding(space.withState(to))));
             }
         }
-        return built(await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
-                writes, guards, List.of(), List.of()))), builds);
+        return built(decide(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
+                writes, guards, List.of(), List.of())), builds);
     }
 
     /**
@@ -1031,12 +1123,12 @@ public final class Shard implements AutoCloseable {
                 t = old.changed(def, ids, building);
                 for (String name : building) {
                     if (!old.isBuilding(name)) {
-                        builds.add(builder.expect(old.id(), name));
+                        builds.add(leader().builder.expect(old.id(), name));
                     }
                 }
             }
             if (next > Id.MAX_CLASSIFIER) {
-                builder.forget(builds);
+                leader().builder.forget(builds);
                 throw new EngineException("no catalog ids left");
             }
             writes.add(new CommitRecord.Write(SystemObjects.TABLE, t.catalogKey(), Catalog.encode(t)));
@@ -1046,8 +1138,8 @@ public final class Shard implements AutoCloseable {
                     Catalog.sequenceValue(next)));
         }
         Outcome outcome = writes.isEmpty() ? new Outcome.Committed(at)
-                : await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
-                        guards, List.of(), List.of())));
+                : decide(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false, writes,
+                        guards, List.of(), List.of()));
         return built(outcome, builds);
     }
 
@@ -1057,7 +1149,7 @@ public final class Shard implements AutoCloseable {
      */
     private Outcome built(Outcome outcome, List<CompletableFuture<String>> builds) {
         if (!outcome.committed()) {
-            builder.forget(builds);
+            leader().builder.forget(builds);
             return outcome;
         }
         for (CompletableFuture<String> b : builds) {
@@ -1068,6 +1160,9 @@ public final class Shard implements AutoCloseable {
                 Thread.currentThread().interrupt();
                 throw new EngineException("interrupted waiting for an online build", e);
             } catch (ExecutionException | TimeoutException e) {
+                if (e.getCause() instanceof NotLeader n) {
+                    throw n;
+                }
                 throw new EngineException("an online build has not finished: " + e, e);
             }
             if (failure != null) {
@@ -1113,7 +1208,7 @@ public final class Shard implements AutoCloseable {
                 new EngineException("no index plugin of kind " + IndexPlugins.DEFAULT_KIND + "; this shard has "
                         + settings.indexes().kinds()));
         for (int i = 0; i < all.size(); i++) {
-            out.add(plugin.create(table.indexIds().get(i), all.get(i), table.def(), sequencer::appliedWatermark));
+            out.add(plugin.create(table.indexIds().get(i), all.get(i), table.def(), this::watermark));
         }
         return out;
     }
@@ -1232,7 +1327,7 @@ public final class Shard implements AutoCloseable {
         CommitRequest nothing = new CommitRequest(nextTxnId(), widen(role, key), Timestamp.ZERO, hlc.current(), false,
                 false,
                 List.of(), List.of(), List.of(), List.of());
-        return sequencer.submit(nothing).thenApply(o -> o instanceof Outcome.Duplicate d
+        return leader().sequencer.submit(nothing).thenApply(o -> o instanceof Outcome.Duplicate d
                 ? Optional.of(d.original()) : Optional.<Outcome>empty());
     }
 
@@ -1254,7 +1349,7 @@ public final class Shard implements AutoCloseable {
         }
         List<Id> out = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            out.add(generator.next(t.id()));
+            out.add(leader().generator.next(t.id()));
         }
         return out;
     }
@@ -1281,9 +1376,9 @@ public final class Shard implements AutoCloseable {
     private void await(CommitRequest.ReadItem item, Timestamp at) {
         try {
             if (item == null) {
-                sequencer.awaitApplied(at, settings.waitMillis(), TimeUnit.MILLISECONDS);
+                leader().sequencer.awaitApplied(at, settings.waitMillis(), TimeUnit.MILLISECONDS);
             } else {
-                sequencer.serve(item, at, settings.waitMillis(), TimeUnit.MILLISECONDS);
+                leader().sequencer.serve(item, at, settings.waitMillis(), TimeUnit.MILLISECONDS);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -1392,8 +1487,8 @@ public final class Shard implements AutoCloseable {
         List<CommitRecord.Write> writes = new ArrayList<>(p.writes());
         writes.add(audit.row(role, null, dev.vexelray.knowledge.api.security.SecurityEvent.CHANGE,
                 SecurityAudit.describe(change)));
-        return await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
-                writes, p.guards(), List.of(), List.of())));
+        return decide(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
+                writes, p.guards(), List.of(), List.of()));
     }
 
     /** The security audit (A-14): where logins and uses of privileges are recorded, and what reads it. */
@@ -1461,11 +1556,11 @@ public final class Shard implements AutoCloseable {
                 return found.get();
             }
             byte[] fresh = entropy.bytes(32);
-            Outcome o = await(sequencer.submit(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
+            Outcome o = decide(new CommitRequest(nextTxnId(), null, at, hlc.current(), false, false,
                     List.of(new CommitRecord.Write(SystemObjects.CREDENTIAL, CredentialCatalog.secretKey(),
                             CredentialCatalog.encodeSecret(fresh))),
                     List.of(new CommitRequest.KeyRead(SystemObjects.CREDENTIAL, CredentialCatalog.secretKey())),
-                    List.of(), List.of())));
+                    List.of(), List.of()));
             if (o.committed()) {
                 return fresh;
             }
@@ -1492,6 +1587,11 @@ public final class Shard implements AutoCloseable {
         return schema.table(name).orElseThrow(() -> new EngineException("no table " + name));
     }
 
+    /** What the sequencer decides on {@code c}, waited for. */
+    private Outcome decide(CommitRequest c) {
+        return await(leader().sequencer.submit(c));
+    }
+
     Outcome await(java.util.concurrent.CompletableFuture<Outcome> outcome) {
         try {
             return outcome.get(settings.waitMillis(), TimeUnit.MILLISECONDS);
@@ -1499,6 +1599,9 @@ public final class Shard implements AutoCloseable {
             Thread.currentThread().interrupt();
             throw new EngineException("interrupted waiting for a commit's outcome", e);
         } catch (ExecutionException e) {
+            if (e.getCause() instanceof NotLeader n) {
+                throw n;
+            }
             throw new EngineException("the commit failed: " + e.getCause(), e.getCause());
         } catch (TimeoutException e) {
             throw new EngineException("no outcome in " + settings.waitMillis() + " ms; is the shard being driven?", e);

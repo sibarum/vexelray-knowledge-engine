@@ -47,7 +47,7 @@ public final class SecurityAudit implements Sequencer.SystemWriter {
     private Runnable wake = () -> { };
     /** Queued rows, by key; a null value is a deletion. */
     private final TreeMap<byte[], byte[]> queued = new TreeMap<>(Arrays::compareUnsigned);
-    /** What {@link #take} gave, until {@link #durable}: written and maybe applied, not yet known durable. */
+    /** What {@link #take} gave and is not yet known to be applied. A key is taken again only after that. */
     private final TreeMap<byte[], byte[]> taken = new TreeMap<>(Arrays::compareUnsigned);
     private int sequence;
 
@@ -225,18 +225,32 @@ public final class SecurityAudit implements Sequencer.SystemWriter {
     }
 
     @Override
-    public synchronized List<CommitRecord.Write> take() {
+    public synchronized Sequencer.Riding take() {
         List<CommitRecord.Write> rows = new ArrayList<>(queued.size());
         for (Map.Entry<byte[], byte[]> e : queued.entrySet()) {
             rows.add(new CommitRecord.Write(SystemObjects.AUDIT, e.getKey(), e.getValue()));
             taken.put(e.getKey(), e.getValue());
         }
         queued.clear();
-        return rows;
+        return new Sequencer.Riding(rows, () -> applied(rows));
     }
 
-    @Override
-    public synchronized void durable() {
+    private synchronized void applied(List<CommitRecord.Write> rows) {
+        for (CommitRecord.Write w : rows) {
+            taken.remove(w.key());
+        }
+    }
+
+    /**
+     * After its leader stopped: queues again what was taken and may never be committed. If it was, the same rows are
+     * written once more.
+     */
+    synchronized void again() {
+        for (Map.Entry<byte[], byte[]> e : taken.entrySet()) {
+            if (!queued.containsKey(e.getKey())) {
+                queued.put(e.getKey(), e.getValue());
+            }
+        }
         taken.clear();
     }
 

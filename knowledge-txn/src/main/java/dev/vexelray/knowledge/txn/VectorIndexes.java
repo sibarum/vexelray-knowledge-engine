@@ -321,7 +321,7 @@ public final class VectorIndexes {
 
     /** Matches the indexes to the catalog: one per vector table whose space has indexes, rebuilt if they change. */
     private void refresh() throws IOException {
-        Catalog.Schema s = shard.catalog.at(shard.sequencer.appliedWatermark());
+        Catalog.Schema s = shard.catalog.at(shard.watermark());
         Set<Integer> wanted = new HashSet<>();
         for (Catalog.Table t : s.byId().values()) {
             if (!isVectorTable(t)) {
@@ -464,7 +464,7 @@ public final class VectorIndexes {
     private void build(TableIndex ti) throws IOException {
         ti.lock.writeLock().lock();
         try {
-            Timestamp b = shard.sequencer.appliedWatermark();
+            Timestamp b = shard.watermark();
             List<NearestIndex.Version> versions = new ArrayList<>();
             try (VersionStore.Cursor c = shard.store.scan(ti.objectId, new byte[0], null, b)) {
                 while (c.next()) {

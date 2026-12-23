@@ -60,7 +60,7 @@ final class Coverages {
     Coverages(Shard shard, EmbedSettings settings) {
         this.shard = shard;
         this.settings = settings;
-        this.fed = shard.sequencer.appliedWatermark();
+        this.fed = shard.watermark();
     }
 
     // ---- the feed ----
@@ -104,7 +104,7 @@ final class Coverages {
     // ---- what a tracker asks ----
 
     Timestamp watermark() {
-        return shard.sequencer.appliedWatermark();
+        return shard.watermark();
     }
 
     /** The applied watermark, if it has reached {@code from}; else {@code null}, and the step is woken when it may have. */
@@ -341,7 +341,8 @@ final class Coverages {
         }
         List<EmbedWork> out = new ArrayList<>();
         long size = 0;
-        try (Transaction t = new Transaction(shard, TxnOptions.snapshot(), shard.hlc.now(), role, null)) {
+        try (Transaction t = new Transaction(shard, shard.leader(), TxnOptions.snapshot(), shard.hlc.now(), role,
+                null)) {
             EmbeddingDef e = t.toEmbed(key);
             requireTracked(e);
             Coverage.Pending after = null;

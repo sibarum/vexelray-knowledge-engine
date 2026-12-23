@@ -3,6 +3,7 @@ package dev.vexelray.knowledge.txn;
 import dev.vexelray.knowledge.api.ColumnType;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
+import dev.vexelray.knowledge.api.NotLeader;
 import dev.vexelray.knowledge.api.Row;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.encoding.Keys;
@@ -25,7 +26,7 @@ import java.util.List;
  * holding the generator's id and the reservation. Reservations ride in the sequencer's forces, renewed well before
  * they run out; on recovery it resumes above the last reservation, so no ID is issued twice, including one handed to a
  * transaction that aborted and so appears nowhere. If allocation outruns the reservation it waits for the next force.
- * Thread-safe.
+ * It belongs to a leader, and ends with it. Thread-safe.
  */
 public final class IdGenerator implements Sequencer.SystemWriter {
 
@@ -45,6 +46,7 @@ public final class IdGenerator implements Sequencer.SystemWriter {
     private long renewing = -1;
     private long lastMillis;
     private int sequence;
+    private NotLeader stopped;
 
     private IdGenerator(PhysicalClock clock, int generator, long reserved, long waitMillis) {
         this.clock = clock;
@@ -56,13 +58,14 @@ public final class IdGenerator implements Sequencer.SystemWriter {
     }
 
     /**
-     * Opens the generator recorded in {@code store}, or creates generator {@code generatorId} if there is none, and
-     * durably reserves ahead before answering, at commit timestamp {@code at}.
+     * The generator recorded in {@code store}, or generator {@code generatorId} if there is none. It has nothing
+     * reserved: it wants to write from the start, and allocates once that is committed. The sequencer it writes through
+     * must stamp above every row in the store, so that its newest row is its last.
      *
      * @param waitMillis how long an allocation that outruns the reservation waits for the next one
      */
-    public static IdGenerator open(VersionStore store, PhysicalClock clock, int generatorId, Timestamp at,
-                                   long waitMillis) throws IOException {
+    public static IdGenerator open(VersionStore store, PhysicalClock clock, int generatorId, long waitMillis)
+            throws IOException {
         if (generatorId < 0 || generatorId > Id.MAX_96_BIT_FIELD) {
             throw new IllegalArgumentException("generator " + generatorId);
         }
@@ -70,7 +73,6 @@ public final class IdGenerator implements Sequencer.SystemWriter {
         long reserved = -1;
         Version newest = store.version(SystemObjects.GENERATOR, ROW, Timestamp.MAX);
         if (newest != null && !newest.isTombstone()) {
-            at = Timestamp.max(at, newest.ts().next());     // above the last reservation, whatever clock was given
             try {
                 Row r = RowCodec.decode(TYPES, newest.value());
                 id = (Integer) r.get(0);
@@ -79,14 +81,7 @@ public final class IdGenerator implements Sequencer.SystemWriter {
                 throw new StoreCorruptedException("the $generator row: " + e.getMessage());
             }
         }
-        IdGenerator g = new IdGenerator(clock, id, reserved, waitMillis);
-        long until = Math.max(g.nowMillis(), reserved + 1) + RESERVE_MILLIS;
-        CommitRecord reservation = new CommitRecord(0, at, null, List.of(g.row(until)));
-        var position = store.append(reservation);
-        store.force();
-        store.apply(reservation, position);
-        g.reserved = until;
-        return g;
+        return new IdGenerator(clock, id, reserved, waitMillis);
     }
 
     private volatile Runnable renewal = () -> { };
@@ -108,9 +103,12 @@ public final class IdGenerator implements Sequencer.SystemWriter {
     /**
      * A new entity ID for a row of the table whose catalog id is {@code classifier}.
      *
-     * @throws EngineException if the reservation could not be renewed in time
+     * @throws EngineException if the reservation could not be renewed in time, or its leader leads no more
      */
     public synchronized Id next(int classifier) {
+        if (stopped != null) {
+            throw stopped;
+        }
         long millis = Math.max(nowMillis(), lastMillis);
         int seq = 0;
         if (millis == lastMillis) {
@@ -135,6 +133,9 @@ public final class IdGenerator implements Sequencer.SystemWriter {
                 Thread.currentThread().interrupt();
                 throw new EngineException("interrupted waiting for the ID generator's reservation", e);
             }
+            if (stopped != null) {
+                throw stopped;
+            }
         }
         lastMillis = millis;
         sequence = seq;
@@ -152,21 +153,24 @@ public final class IdGenerator implements Sequencer.SystemWriter {
     }
 
     @Override
-    public synchronized List<CommitRecord.Write> take() {
+    public synchronized Sequencer.Riding take() {
         if (!wants()) {
-            return List.of();
+            return Sequencer.Riding.NONE;
         }
         renewing = Math.max(nowMillis(), lastMillis) + RESERVE_MILLIS;
-        return List.of(row(renewing));
+        return new Sequencer.Riding(List.of(row(renewing)), this::renewed);
     }
 
-    @Override
-    public synchronized void durable() {
-        if (renewing >= 0) {
-            reserved = Math.max(reserved, renewing);
-            renewing = -1;
-            notifyAll();
-        }
+    private synchronized void renewed() {
+        reserved = Math.max(reserved, renewing);
+        renewing = -1;
+        notifyAll();
+    }
+
+    /** Issues nothing more: every allocation from now on, and any waiting, is refused with {@code why}. */
+    synchronized void stop(NotLeader why) {
+        stopped = why;
+        notifyAll();
     }
 
     private CommitRecord.Write row(long until) {

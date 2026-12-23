@@ -115,7 +115,7 @@ final class GuardsTest {
             new Module("knowledge-index-vector", Kernels.class,
                     Set.of("vector", "storage", "encoding", "time", "api")),
             new Module("knowledge-txn", Sequencer.class,
-                    Set.of("txn", "vector", "index", "expr", "storage", "encoding", "time", "api")),
+                    Set.of("txn", "raft", "vector", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-query", Planner.class,
                     Set.of("query", "txn", "vector", "index", "expr", "storage", "encoding", "time", "api")),
             new Module("knowledge-exec", Executor.class,

@@ -28,6 +28,10 @@
         </dependency>
         <dependency>
             <groupId>dev.vexelray.knowledge</groupId>
+            <artifactId>knowledge-raft</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.vexelray.knowledge</groupId>
             <artifactId>knowledge-index-vector</artifactId>
         </dependency>
     </dependencies>

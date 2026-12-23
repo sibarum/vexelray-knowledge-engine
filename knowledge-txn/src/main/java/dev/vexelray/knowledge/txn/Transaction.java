@@ -7,6 +7,7 @@ import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Isolation;
+
 import dev.vexelray.knowledge.api.KeyRange;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.RefDef;
@@ -83,6 +84,8 @@ final class Transaction implements Txn {
     }
 
     private final Shard shard;
+    /** The leader it began at, and ends with. */
+    private final Leader leader;
     private final TxnOptions options;
     private final Timestamp begun;
     private Timestamp statement;
@@ -120,8 +123,10 @@ final class Transaction implements Txn {
      *
      * @param priority what a priority transaction is known by, or {@code null} for any other
      */
-    Transaction(Shard shard, TxnOptions options, Timestamp snapshot, String role, Priorities.Open priority) {
+    Transaction(Shard shard, Leader leader, TxnOptions options, Timestamp snapshot, String role,
+                Priorities.Open priority) {
         this.shard = shard;
+        this.leader = leader;
         this.options = options;
         this.begun = snapshot;
         this.statement = snapshot;
@@ -133,7 +138,7 @@ final class Transaction implements Txn {
         if (priority == null) {
             shard.opened(snapshot);
         } else {
-            shard.priorities.reads(priority, snapshot);
+            leader.priorities.reads(priority, snapshot);
         }
     }
 
@@ -206,13 +211,13 @@ final class Transaction implements Txn {
         if (bytes > most) {
             String why = "it writes more than a commit holds, " + most + " bytes";
             if (priority != null) {
-                shard.priorities.end(priority, why);
+                leader.priorities.end(priority, why);
                 throw new EngineException("the priority transaction has ended: " + why);
             }
             throw new EngineException("the transaction would write more than a commit holds, " + most + " bytes");
         }
         if (priority == null) {
-            Outcome.Claimed claimed = refusedAtCommit ? null : shard.sequencer.claimed(0, staged);
+            Outcome.Claimed claimed = refusedAtCommit ? null : leader.sequencer.claimed(0, staged);
             if (claimed != null) {
                 throw new WriteRefused(claimed);
             }
@@ -222,15 +227,15 @@ final class Transaction implements Txn {
         for (CommitRecord.Write w : staged) {
             wants.add(new ClaimRequest.Want(new CommitRequest.KeyRead(w.objectId(), w.key()), ClaimRequest.Kind.WRITE));
         }
-        List<ClaimRequest.Want> more = shard.sequencer.uncovered(priority.id, wants);
+        List<ClaimRequest.Want> more = leader.sequencer.uncovered(priority.id, wants);
         if (!more.isEmpty()) {
             Map<Integer, Catalog.Table> tables = schema(statement).byId();
             long claiming = more.stream().filter(w -> w.kind() == ClaimRequest.Kind.WRITE
                             && w.item() instanceof CommitRequest.KeyRead k && tables.containsKey(k.objectId()))
                     .map(w -> (CommitRequest.KeyRead) w.item())
                     .map(k -> new CommitRequest.ObjectKey(k.objectId(), k.key())).distinct().count();
-            shard.priorities.budget(priority, claiming);
-            if (shard.priorities.claim(priority, begun, more) instanceof ClaimRequest.Grant.Refused(Outcome why)) {
+            leader.priorities.budget(priority, claiming);
+            if (leader.priorities.claim(priority, begun, more) instanceof ClaimRequest.Grant.Refused(Outcome why)) {
                 throw new WriteRefused(why);
             }
             priority.rows += claiming;
@@ -279,10 +284,14 @@ final class Transaction implements Txn {
         }
     }
 
-    /** After reading: a priority transaction ended meanwhile no longer keeps the versions it read from. */
+    /**
+     * After reading: its leader still leads, and a priority transaction ended meanwhile no longer keeps the versions it
+     * read from.
+     */
     private void alive() {
+        leader.check();
         if (priority != null) {
-            shard.priorities.alive(priority);
+            leader.priorities.alive(priority);
         }
     }
 
@@ -581,7 +590,7 @@ final class Transaction implements Txn {
         if (t.def().extensionOf() != null) {
             throw new EngineException(table + " is an extension: promote its base, or update it by the base's ID");
         }
-        Id id = shard.generator.next(t.id());
+        Id id = leader.generator.next(t.id());
         writeRow(t, id, null, newKey(t, id, row, at), null, row, at);   // a fresh ID: no row before it
         return id;
     }
@@ -1100,7 +1109,7 @@ final class Transaction implements Txn {
     public <T> Ref<T> newRef(EntityType<T> type) {
         Timestamp at = statement();
         shard.registry.require(type.javaType(), type);
-        return Ref.of(shard.generator.next(seen(type.table().name(), at).id()));
+        return Ref.of(leader.generator.next(seen(type.table().name(), at).id()));
     }
 
     @Override
@@ -1392,14 +1401,14 @@ final class Transaction implements Txn {
             throw new EngineException("the transaction, with its idempotency key, is more than a commit holds");
         }
         if (priority != null) {
-            shard.priorities.committing(priority);
+            leader.priorities.committing(priority);
         }
         finished = true;
         if (!stale.isEmpty()) {
             done("a vector it writes is stale", false);
             released();
             // Sent again under a key already decided, it is owed how that ended, though its sources have changed since.
-            Outcome before = idempotencyKey == null ? null : shard.sequencer.decided(idempotencyKey);
+            Outcome before = idempotencyKey == null ? null : leader.sequencer.decided(idempotencyKey);
             if (before != null) {
                 shard.awaitApplied(shard.hlc.now());
             }
@@ -1451,7 +1460,7 @@ final class Transaction implements Txn {
                 snapshot, stamp,
                 options.trusted(), options.priority(), List.copyOf(writes.values()), List.copyOf(guardItems.values()),
                 reads, unique, priority == null ? 0 : priority.id);
-        return shard.sequencer.submit(request).whenComplete((o, e) -> {
+        return leader.sequencer.submit(request).whenComplete((o, e) -> {
             done(o == null ? "its commit failed: " + e : ended(o), o instanceof Outcome.Committed);
             if (o == null || !o.committed()) {
                 released();
@@ -1484,7 +1493,7 @@ final class Transaction implements Txn {
         if (priority == null) {
             shard.closed(begun);
         } else {
-            shard.priorities.finished(priority, how, committed);
+            leader.priorities.finished(priority, how, committed);
         }
     }
 

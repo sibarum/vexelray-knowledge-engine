@@ -1,7 +1,7 @@
 # Slice 7: replication
 
 Status: **ruled 2026-12-22.** The author ruled on N-3, N-4 and N-7, asked for N-10, N-13 and N-19, and accepted the rest
-as recommended. W0 to W2 are done (§13).
+as recommended. W0 to W3 are done (§13).
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -545,3 +545,42 @@ are in architecture.md.
   - guard 1 (§9), red on a planted class.
 - **How long an election takes** (simulated, 1 to 2 s, clocks up to 20 % off): once the faults end, a leader is followed
   after 0.4 s in the median, 2.4 s in 99 of 100, 3.2 s at most.
+
+**W3 (2026-12-22).** The shard in two parts, on one replica, which commits through the core.
+
+- **`Replica`** hosts the core for the only replica. It elects itself as it opens, with a vote on disk and a term of its
+  own, and what it has forced is committed. It sends nothing until W4.
+- **`Shard.lead` and `follow`** make and drop a `Leader`: the sequencer, the generator, the index builder and priority
+  transactions. Without one, what needs it fails as **`NotLeader`,** a new exception, which says whether a commit is in
+  doubt: one still queued is not, one already sent is. Only tests call `follow` before W4.
+- **`send` and `settle`** are the halves of `publish`. Up to 8 batches are out (`knowledge.replica.batches`). Every
+  answer waits for the batches sent before it, refusals too, since a refusal says that something else was committed.
+- **The lease** is the first record of a batch (`knowledge.replica.lease`, 3 s). A read past half of it asks for a
+  renewal and is served; one above it waits. The watermark given to clients and feeds stops at it. As W0 found, a
+  commit's stamp need not be below it, so §6.4's "or stamp" does not hold.
+- **An idle shard writes nothing.** The first read after more than a lease of idling waits for one commit.
+- **A restart waits for the lower of the lease and `max_offset`.** Every read before it was this replica's own, on this
+  clock. One down for longer than a lease does not wait at all. A store from before leases waits `max_offset`, as
+  before.
+- **The generator's reservation** rides in the leader's first batch, rather than being forced on its own.
+- **Item 8.** Eight alternating rounds against the build before the slice, by their medians:
+
+  | | Before | After | Cost |
+  |---|---|---|---|
+  | A lone commit, all in memory | 1.89 ms | 1.89 ms | 1.00 |
+  | A lone commit, flushed data | 1.85 ms | 1.89 ms | 1.02 |
+  | 10,000 micro-commits, all in memory | 66,400/s | 67,000/s | 0.99 |
+  | 10,000 micro-commits, flushed data | 69,100/s | 68,200/s | 1.01 |
+
+- **Shown by:**
+  - `BatchesOutTest`, with a replica that commits only when told: 400 random histories come to the same outcomes and
+    rows whether batches are committed at once or late;
+  - `LeadTest`: the lease, leading again after following, a build finished by the next leader, and 300 random histories
+    with crashes, in which the log always holds a lease for every read served;
+  - `DifferentialTest`, which `mvn verify` skips, was run by hand and agrees with the model.
+  - Eight faults were planted, one at a time. Five were caught. The other three showed gaps, a lease used before it
+    was committed, writes on their way forgotten too early and an idle shard renewing its lease, and are caught by
+    tests since added or mended.
+- **Left to W4:** what several replicas need. Sending and hearing messages, waiting `max_offset` past another replica's
+  lease, holding back records not known to be committed, copies, and what the audit has queued when the lead is lost.
+  **Left to W5:** logging the waits a lease causes.

@@ -71,7 +71,7 @@ The full table is [architecture.md §14](architecture.md#14-module-layout).
 | `knowledge-api` | Value and column types, definitions, `Engine` and `Txn`, the plan IR, the typed `Query` API, entity annotations, SPIs |
 | `knowledge-encoding` | Order-preserving keys, the row codec, varints, checksummed framing |
 | `knowledge-time` | The hybrid logical clock, timestamps, the timestamp cache |
-| `knowledge-raft` | The replication core: elections and log replication, as a function of its inputs. Not used by the engine yet |
+| `knowledge-raft` | The replication core: elections and log replication, as a function of its inputs |
 | `knowledge-auth` | Authentication's mechanisms at both ends: SCRAM-SHA-256 over the JDK's SHA-256, HMAC and PBKDF2, checked against published vectors. From M6's W4, the one module that names `java.security` |
 | `knowledge-storage` | `FileIO`, the log, memtable, segments, manifest, flush, merge and GC, recovery |
 | `knowledge-index` | The index SPI and the B-tree secondary index |

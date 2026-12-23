@@ -2,6 +2,7 @@ package dev.vexelray.knowledge.storage.store;
 
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
+import dev.vexelray.knowledge.storage.log.LeaseRecord;
 import dev.vexelray.knowledge.storage.log.LogFormat;
 import dev.vexelray.knowledge.storage.log.LogPosition;
 import dev.vexelray.knowledge.storage.log.LogRecord;
@@ -264,14 +265,31 @@ public final class VersionStore implements Closeable {
 
     // ---- writing: the sequencer's ----
 
-    /** Appends a commit to the log. Not durable until {@link #force()}; not visible until {@link #apply}. */
+    /**
+     * Appends a commit to the log, in the term of the last record. Not durable until {@link #force()}; not visible
+     * until {@link #apply}.
+     */
     public LogPosition append(CommitRecord commit) throws IOException {
+        return append(log.nextIndex(), log.term(), LogFormat.COMMIT, commit.encode());
+    }
+
+    /**
+     * Appends a record of {@code term} to the log: a commit's or a lease's {@code payload}. Not durable until
+     * {@link #force()}; of no effect until applied.
+     *
+     * @param index where it must land: the caller's count of the log and this one agree
+     */
+    public LogPosition append(long index, long term, int type, byte[] payload) throws IOException {
         alive();
         try {
-            long index = log.nextIndex();
-            LogPosition at = log.appendCommit(commit);
+            if (index != log.nextIndex()) {
+                throw new IllegalStateException("appending at index " + index + ", where the next is "
+                        + log.nextIndex());
+            }
+            log.term(term);
+            LogPosition at = log.append(type, payload);
             synchronized (applying) {
-                appended.add(new Covered(at, index, log.term(), Timestamp.ZERO));
+                appended.add(new Covered(at, index, term, Timestamp.ZERO));
             }
             return at;
         } catch (IOException | RuntimeException e) {
@@ -295,25 +313,71 @@ public final class VersionStore implements Closeable {
     public void apply(CommitRecord commit, LogPosition position) throws IOException {
         alive();
         synchronized (applying) {
-            Covered next = appended.peek();
-            if (next == null || !next.position().equals(position)) {
-                throw new IllegalStateException("applying the record at " + position + ", where the next is "
-                        + (next == null ? "none" : next.position()));
-            }
-            appended.remove();
+            Covered next = next(position);
             apply(commit, position, next.index(), next.term());
         }
+    }
+
+    /** Applies a durable lease, appended at {@code position}: in its place among the commits, as {@link #apply}. */
+    public void apply(LeaseRecord granted, LogPosition position) throws IOException {
+        alive();
+        synchronized (applying) {
+            Covered next = next(position);
+            apply(granted, position, next.index(), next.term());
+        }
+    }
+
+    /** Guarded by {@code applying}: takes the next record to apply, which must be the one at {@code position}. */
+    private Covered next(LogPosition position) {
+        Covered next = appended.peek();
+        if (next == null || !next.position().equals(position)) {
+            throw new IllegalStateException("applying the record at " + position + ", where the next is "
+                    + (next == null ? "none" : next.position()));
+        }
+        return appended.remove();
+    }
+
+    private void apply(LeaseRecord granted, LogPosition position, long index, long term) {
+        lease = Timestamp.max(lease, granted.until());
+        view.active.appliedThrough(new Covered(position, index, term, lease));
     }
 
     private void applyRecovered(LogRecord r) {
         synchronized (applying) {
             if (r.type() == LogFormat.LEASE) {
-                lease = Timestamp.max(lease, r.lease().until());
-                view.active.appliedThrough(new Covered(r.position(), r.index(), r.term(), lease));
+                apply(r.lease(), r.position(), r.index(), r.term());
             } else {
                 apply(r.commit(), r.position(), r.index(), r.term());
             }
         }
+    }
+
+    /** The latest vote this replica gave; {@link Vote#NONE} if it never did. */
+    public Vote vote() throws IOException {
+        return Vote.read(io);
+    }
+
+    /** Replaces the vote, durably. */
+    public void vote(Vote vote) throws IOException {
+        alive();
+        try {
+            vote.write(io);
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
+    /**
+     * The newest timestamp of any version in the segments: {@link Timestamp#ZERO} if there is none, and
+     * {@link Timestamp#MAX} if one is of a format that does not say.
+     */
+    public Timestamp newestInSegments() {
+        Timestamp newest = Timestamp.ZERO;
+        for (Segment s : view.segments) {
+            newest = Timestamp.max(newest, s.file.newest());
+        }
+        return newest;
     }
 
     /** The highest lease the log has held, among the records applied: no leader served above it. */

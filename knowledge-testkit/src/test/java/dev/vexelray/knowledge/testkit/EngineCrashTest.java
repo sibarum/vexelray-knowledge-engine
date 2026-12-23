@@ -137,6 +137,7 @@ final class EngineCrashTest {
 
             io.crashAfter(1 + r.nextInt(r.nextBoolean() ? 40 : 400));
             List<Submitted> pending = new ArrayList<>();
+            long sinceLease = 0;
             try {
                 for (int step = 0; step < 200; step++) {
                     int a = r.nextInt(10);
@@ -146,7 +147,17 @@ final class EngineCrashTest {
                         driver.stepAll();
                         resolve(pending, state, markers, totals);
                     } else {
-                        clock.advance(r.nextInt(800_000));
+                        int by = r.nextInt(800_000);
+                        clock.advance(by);
+                        sinceLease += by;
+                        if (sinceLease > 1_500_000) {
+                            // Past half the lease: a read asks for its renewal, and the next step grants it. On one
+                            // thread, as here, a read above the lease would wait for ever.
+                            rows(e);
+                            driver.stepAll();
+                            resolve(pending, state, markers, totals);
+                            sinceLease = 0;
+                        }
                     }
                 }
                 driver.stepAll();

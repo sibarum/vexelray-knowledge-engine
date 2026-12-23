@@ -1,5 +1,7 @@
 package dev.vexelray.knowledge.txn;
 
+import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.NotLeader;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.encoding.ByteReader;
@@ -9,6 +11,7 @@ import dev.vexelray.knowledge.encoding.MalformedException;
 import dev.vexelray.knowledge.encoding.Varint;
 import dev.vexelray.knowledge.index.UniqueCheck;
 import dev.vexelray.knowledge.storage.log.CommitRecord;
+import dev.vexelray.knowledge.storage.log.LeaseRecord;
 import dev.vexelray.knowledge.storage.log.LogPosition;
 import dev.vexelray.knowledge.storage.store.StoreCorruptedException;
 import dev.vexelray.knowledge.storage.store.VersionStore;
@@ -46,9 +49,20 @@ import java.util.concurrent.locks.ReentrantLock;
  *       or guards, or in a range it guards, including versions in flight and accepted earlier in the batch;</li>
  *   <li>stamps each accepted commit above the clock, the trusted client's stamp, and the timestamp cache of every key
  *       it writes, so every commit timestamp is above the clock and the log stays in timestamp order;</li>
- *   <li>appends the accepted commits to the log and forces once (group commit), applies them, and only then answers,
- *       so an acknowledged commit is durable.</li>
+ *   <li>appends the accepted commits to the log and forces once (group commit), and once the replicas have committed
+ *       them applies them, and only then answers, so an acknowledged commit is durable.</li>
  * </ol>
+ *
+ * <p><b>Batches out</b> (slice 7 plan §6.4). The last of these is in two halves, {@link #send} and {@link #settle}: a
+ * batch appended is out until the core says it is committed, and up to {@link ReplicaSettings#batches} may be, each
+ * decided against those before it, which are in flight. They are settled in the order sent, and an answer of any kind
+ * waits for every batch sent before it: a refusal says that something else was committed. A single replica commits a
+ * batch by forcing it, so none is ever left out.
+ *
+ * <p><b>The lease.</b> Nothing is read above {@link #lease}, which a record of the log grants, so a later leader knows
+ * how far reads were served by this one and commits only above that ({@code proofs/KnowledgeProofs/Failover.lean}).
+ * Half used, it is renewed with the next force; a read above it asks for one and waits. A commit's stamp need not be
+ * below it.
  *
  * Deciding an idempotency key records it at once, so a duplicate within one batch is answered like one from an
  * earlier batch (the model's reading). Decided keys are rows of {@code $idempotency}, written in the same force as
@@ -133,18 +147,21 @@ public final class Sequencer {
 
     /**
      * Something of the engine's own that rides in the sequencer's forces: the ID generator's reservations. Its rows
-     * are written with the next batch, and it is told once they are durable.
+     * are written with the next batch, and it is told once they are committed and applied.
      */
     public interface SystemWriter {
 
         /** Whether it has rows to write, so a step should force even with no commits. */
         boolean wants();
 
-        /** The rows to write now; empty if none. */
-        List<CommitRecord.Write> take();
+        /** The rows to write now, none perhaps. Others may be taken before these are applied. */
+        Riding take();
+    }
 
-        /** The rows {@link #take} gave are durable. */
-        void durable();
+    /** Rows that ride in a force, and what to call once they are committed and applied. */
+    public record Riding(List<CommitRecord.Write> rows, Runnable applied) {
+
+        static final Riding NONE = new Riding(List.of(), () -> { });
     }
 
     private volatile SystemWriter systemWriter;
@@ -156,7 +173,7 @@ public final class Sequencer {
         this.systemWriter = writer;
     }
 
-    /** Several writers as one: each's rows in order, and each told when they are durable. */
+    /** Several writers as one: each's rows in order, and each told when its own are applied. */
     public static SystemWriter both(SystemWriter... writers) {
         List<SystemWriter> all = List.of(writers);
         return new SystemWriter() {
@@ -166,17 +183,17 @@ public final class Sequencer {
             }
 
             @Override
-            public List<CommitRecord.Write> take() {
+            public Riding take() {
                 List<CommitRecord.Write> rows = new ArrayList<>();
+                List<Runnable> applied = new ArrayList<>();
                 for (SystemWriter w : all) {
-                    rows.addAll(w.take());
+                    Riding r = w.take();
+                    if (!r.rows.isEmpty()) {
+                        rows.addAll(r.rows);
+                        applied.add(r.applied);
+                    }
                 }
-                return rows;
-            }
-
-            @Override
-            public void durable() {
-                all.forEach(SystemWriter::durable);
+                return rows.isEmpty() ? Riding.NONE : new Riding(rows, () -> applied.forEach(Runnable::run));
             }
         };
     }
@@ -229,7 +246,32 @@ public final class Sequencer {
     private record SubmittedRelease(Release work, CompletableFuture<Void> answer) implements Submitted {
     }
 
+    /**
+     * A batch sent and not yet settled.
+     *
+     * @param last      the log's last record once it was appended, its own or an earlier one: settled once that is
+     *                  committed
+     * @param lease     the lease it grants, its first record, or {@code null}
+     * @param leaseAt   where that is
+     * @param records   its commits
+     * @param positions where each is
+     * @param inFlight  how many of the commits in flight are its
+     * @param riding    the engine's own rows in it
+     * @param filled    the backfills in it
+     * @param freed     whether claims were released before it
+     * @param batch     the work it answers
+     * @param decided   how that was decided
+     */
+    private record Out(long last, LeaseRecord lease, LogPosition leaseAt, List<CommitRecord> records,
+                       List<LogPosition> positions, int inFlight, Riding riding, List<Backfill> filled, boolean freed,
+                       List<Submitted> batch, Batch decided) {
+    }
+
+    private static final Batch NOTHING = new Batch(List.of(), Map.of());
+
     private final VersionStore store;
+    private final Replica replica;
+    private final ReplicaSettings leading;
     private final SequencerClock clock;
     private final SequencerConfig config;
     private final TimestampCache cache;
@@ -256,32 +298,51 @@ public final class Sequencer {
      */
     public CompletableFuture<Void> backfill(List<CommitRecord.Write> entries, Timestamp at, CommitRecord.Write progress) {
         CompletableFuture<Void> durable = new CompletableFuture<>();
-        if (failed) {
-            durable.completeExceptionally(new IOException("the sequencer has failed; reopen the shard"));
+        Exception why = over;
+        if (why != null) {
+            durable.completeExceptionally(why);
         } else {
             backfills.add(new Backfill(List.copyOf(entries), at, progress, durable));
+            refuseIfOver();
             queuedWake.run();
         }
         return durable;
     }
+
     /** Every decided key not yet deleted, in the order decided ({@link #remember}), so the oldest is first. */
     private final java.util.LinkedHashMap<String, Seen> seen = new java.util.LinkedHashMap<>();
+    /** Every commit accepted and not yet applied: first those of the batches out, {@link #sent} of them. */
     private final List<InFlight> inFlight = new ArrayList<>();
+    private int sent;
+    /** The batches out, in the order sent; the step's own. */
+    private final java.util.ArrayDeque<Out> out = new java.util.ArrayDeque<>();
+    /** Nothing is read above this: the end of the latest lease known to be committed. Written under the lock. */
+    private volatile Timestamp lease;
+    /** Reads above this ask for a renewal: half a lease below the latest one sent. Written under the lock. */
+    private volatile Timestamp renewAbove;
+    private volatile boolean renewing;
     private final Claims claims = new Claims();
     /** Whether anyone holds claims: set under the lock, read without it, so that writes cost nothing while nobody does. */
     private volatile boolean claiming;
     /** Owners whose release is queued: their claims refuse nothing more before a commit is judged. */
     private final java.util.Set<Long> ending = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    /** Whether claims were released since the last publish; the step's own. */
+    /** Whether claims were released since the last batch was sent; the step's own. */
     private boolean freed;
     private final Map<CommitRequest.ObjectKey, Timestamp> inFlightKeys = new HashMap<>();
     private final List<CommitRecord.Write> unsavedSeen = new ArrayList<>();
     private final List<Timestamp> unsavedSeenAt = new ArrayList<>();
-    private volatile boolean failed;
+    /** Why it takes no more work: it failed, or it was {@link #stop stopped}. {@code null} while it goes on. */
+    private volatile Exception over;
+    /** Held to step, and to stop. */
+    private final Object stepping = new Object();
 
-    private Sequencer(VersionStore store, SequencerClock clock, SequencerConfig config, Timestamp lowWater,
-                      Describer describer) {
+    private Sequencer(VersionStore store, Replica replica, ReplicaSettings leading, Timestamp lease,
+                      SequencerClock clock, SequencerConfig config, Timestamp lowWater, Describer describer) {
         this.store = store;
+        this.replica = replica;
+        this.leading = leading;
+        this.lease = lease;
+        this.renewAbove = lease;
         this.clock = clock;
         this.config = config;
         this.cache = new TimestampCache(config.cacheCapacity(), lowWater);
@@ -289,14 +350,37 @@ public final class Sequencer {
     }
 
     /**
-     * A sequencer over {@code store}, remembering the idempotency keys its {@code $idempotency} rows hold.
-     *
-     * @param lowWater every key's timestamp-cache value to start with: after a restart, at or above every read the
-     *                 shard may have served before it
+     * A sequencer over {@code store}, its only replica, under a lease that never ends: for running it beside the model,
+     * whose clock tells no time and which has no leases.
      */
-    public static Sequencer open(VersionStore store, SequencerClock clock, SequencerConfig config, Timestamp lowWater,
-                                 Describer describer) throws IOException {
-        Sequencer s = new Sequencer(store, clock, config, lowWater, describer);
+    static Sequencer open(VersionStore store, SequencerClock clock, SequencerConfig config, Timestamp lowWater,
+                          Describer describer) throws IOException {
+        return unleased(store, new Replica(store), clock, config, lowWater, describer);
+    }
+
+    static Sequencer unleased(VersionStore store, Replica replica, SequencerClock clock, SequencerConfig config,
+                              Timestamp lowWater, Describer describer) throws IOException {
+        return open(store, replica, ReplicaSettings.DEFAULT, Timestamp.MAX, clock, config, lowWater, describer);
+    }
+
+    /**
+     * A sequencer over {@code store}, whose replica leads, remembering the idempotency keys its {@code $idempotency}
+     * rows hold. It serves no read before its first step has been committed, which grants it a lease.
+     *
+     * @param lowWater every key's timestamp-cache value to start with: at or above every read the shard may have served
+     *                 before, by this replica or another. Its clock is above that
+     */
+    static Sequencer open(VersionStore store, Replica replica, ReplicaSettings leading, SequencerClock clock,
+                          SequencerConfig config, Timestamp lowWater, Describer describer) throws IOException {
+        Sequencer s = open(store, replica, leading, Timestamp.ZERO, clock, config, lowWater, describer);
+        s.renewing = true;
+        return s;
+    }
+
+    private static Sequencer open(VersionStore store, Replica replica, ReplicaSettings leading, Timestamp lease,
+                                  SequencerClock clock, SequencerConfig config, Timestamp lowWater,
+                                  Describer describer) throws IOException {
+        Sequencer s = new Sequencer(store, replica, leading, lease, clock, config, lowWater, describer);
         List<Map.Entry<String, Seen>> rows = new ArrayList<>();
         try (VersionStore.Cursor c = store.scan(SystemObjects.IDEMPOTENCY, new byte[0], null, Timestamp.MAX)) {
             while (c.next()) {
@@ -428,67 +512,112 @@ public final class Sequencer {
     }
 
     private void enqueue(Submitted s) {
-        if (failed) {
-            s.answer().completeExceptionally(new IOException("the sequencer has failed; reopen the shard"));
+        Exception why = over;
+        if (why != null) {
+            s.answer().completeExceptionally(why);
         } else {
             queue.add(s);
+            refuseIfOver();
             queuedWake.run();
         }
     }
 
+    /** After queueing: whatever ended this may have emptied the queues just before. */
+    private void refuseIfOver() {
+        Exception why = over;
+        if (why != null) {
+            refuseQueued(why);
+        }
+    }
+
+    private void refuseQueued(Exception why) {
+        for (Submitted s; (s = queue.poll()) != null; ) {
+            s.answer().completeExceptionally(why);
+        }
+        for (Backfill b; (b = backfills.poll()) != null; ) {
+            b.durable().completeExceptionally(why);
+        }
+    }
+
     /**
-     * Decides a batch of what is queued, makes it durable, applies it and answers it.
+     * Settles the batches committed since the last step; then decides a batch of what is queued and sends it, unless as
+     * many are out as may be, and settles that too if it is committed at once.
      *
      * @return whether there was anything to do
      */
     public boolean step() throws IOException {
-        if (failed) {
-            throw new IOException("the sequencer has failed; reopen the shard");
+        synchronized (stepping) {
+            if (over instanceof NotLeader) {
+                return false;
+            }
+            if (over != null) {
+                throw new IOException("the sequencer has failed; reopen the shard", over);
+            }
+            List<Submitted> batch = new ArrayList<>();
+            try {
+                boolean settled = settle();
+                if (out.size() >= leading.batches()) {
+                    return settled;             // a commit of one of those out wakes this step
+                }
+                for (Submitted s; batch.size() < config.maxBatch() && (s = queue.poll()) != null; ) {
+                    batch.add(s);
+                }
+                boolean pending = renewing || !backfills.isEmpty();
+                lock.lock();
+                try {
+                    pending |= inFlight.size() > sent || !unsavedSeen.isEmpty();
+                } finally {
+                    lock.unlock();
+                }
+                SystemWriter w = systemWriter;
+                pending |= w != null && w.wants();
+                if (batch.isEmpty() && !pending) {
+                    return settled;
+                }
+                send(batch, decide(batch.stream().map(Submitted::work).toList()));
+                settle();
+                return true;
+            } catch (IOException | RuntimeException e) {
+                IOException failed = new IOException("the sequencer has failed; reopen the shard", e);
+                end(failed, e, e);
+                for (Submitted s : batch) {
+                    s.answer().completeExceptionally(e);        // unless it was sent, and is refused already
+                }
+                throw e;
+            }
         }
-        List<Submitted> batch = new ArrayList<>();
-        for (Submitted s; batch.size() < config.maxBatch() && (s = queue.poll()) != null; ) {
-            batch.add(s);
+    }
+
+    /**
+     * Ends it: this replica leads no more. Nothing is decided or read after this; what was queued was not done, and
+     * what was out may yet be committed.
+     */
+    void stop(String why) {
+        synchronized (stepping) {
+            if (over == null) {
+                NotLeader stopped = new NotLeader(why, false);
+                end(stopped, stopped, new NotLeader(why + "; whether this was committed is not known yet", true));
+            }
         }
-        boolean pending;
+    }
+
+    /** Refuses all work from now on with {@code why}, the queued with {@code queued}, the out with {@code sent}. */
+    private void end(Exception why, Exception queued, Exception sent) {
         lock.lock();
         try {
-            pending = !inFlight.isEmpty() || !unsavedSeen.isEmpty();
+            over = why;
+            published.signalAll();
         } finally {
             lock.unlock();
         }
-        SystemWriter w = systemWriter;
-        pending |= w != null && w.wants();
-        pending |= !backfills.isEmpty();
-        if (batch.isEmpty() && !pending) {
-            return false;
-        }
-        try {
-            Batch decided = decide(batch.stream().map(Submitted::work).toList());
-            publish();
-            Map<CommitRequest, Outcome> outcomes = new IdentityHashMap<>();
-            for (Decided d : decided.commits) {
-                outcomes.put(d.request, d.outcome);
+        refuseQueued(queued);
+        for (Out o; (o = out.poll()) != null; ) {
+            for (Submitted s : o.batch) {
+                s.answer().completeExceptionally(sent);
             }
-            for (Submitted s : batch) {
-                switch (s) {
-                    case SubmittedCommit c -> c.answer.complete(outcomes.get(c.work));
-                    case SubmittedClaim c -> c.answer.complete(decided.grants.get(c.work));
-                    case SubmittedRelease e -> e.answer.complete(null);
-                }
+            for (Backfill b : o.filled) {
+                b.durable().completeExceptionally(sent);
             }
-            return true;
-        } catch (IOException | RuntimeException e) {
-            failed = true;
-            for (Submitted s : batch) {
-                s.answer().completeExceptionally(e);
-            }
-            for (Submitted s; (s = queue.poll()) != null; ) {
-                s.answer().completeExceptionally(e);
-            }
-            for (Backfill b; (b = backfills.poll()) != null; ) {
-                b.durable().completeExceptionally(e);
-            }
-            throw e;
         }
     }
 
@@ -781,6 +910,33 @@ public final class Sequencer {
         }
     }
 
+    /**
+     * The timestamp at or below which nothing is still to be committed, by this leader or a later one: the applied
+     * watermark, and no further than the lease. What may be promised to a client. If the lease holds it back, it asks
+     * for a renewal, and this rises once that is committed.
+     */
+    public Timestamp closed() {
+        lock.lock();
+        try {
+            Timestamp w = appliedWatermark();
+            return leased(w) ? w : lease;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Under the lock: whether the lease reaches {@code at}. If less than half of one is left beyond that, it asks for a
+     * renewal, so that a shard being read rarely waits for one, and one that is not renews none.
+     */
+    private boolean leased(Timestamp at) {
+        if (at.isAfter(renewAbove) && !renewing) {
+            renewing = true;
+            queuedWake.run();
+        }
+        return !at.isAfter(lease);
+    }
+
     /** The rank as an ascending order (architecture.md §6.4), at batch time {@code now}. */
     private Comparator<Work> rank(Timestamp now) {
         Timestamp clampFloor = config.rankClampMicros() == Long.MAX_VALUE ? Timestamp.ZERO
@@ -794,17 +950,31 @@ public final class Sequencer {
 
     /**
      * Step 5 (the model's {@code publish}): appends everything in flight and the idempotency keys decided to the log,
-     * forces once, applies, and lets waiting reads through.
+     * forces once, and, committed by that on a single replica, applies it and lets waiting reads through.
      */
     public void publish() throws IOException {
+        synchronized (stepping) {
+            send(List.of(), NOTHING);
+            settle();
+        }
+    }
+
+    /**
+     * Its first half: everything accepted since the last, as one batch appended and forced, with the engine's own rows
+     * and a lease if one is due. {@code batch} is the work it answers once settled.
+     */
+    private void send(List<Submitted> work, Batch decided) throws IOException {
         List<InFlight> batch;
         List<CommitRecord.Write> seenRows;
         List<Timestamp> seenAt;
         lock.lock();
         try {
-            batch = List.copyOf(inFlight);
+            batch = List.copyOf(inFlight.subList(sent, inFlight.size()));
+            sent = inFlight.size();
             seenRows = List.copyOf(unsavedSeen);
             seenAt = List.copyOf(unsavedSeenAt);
+            unsavedSeen.clear();
+            unsavedSeenAt.clear();
         } finally {
             lock.unlock();
         }
@@ -836,18 +1006,18 @@ public final class Sequencer {
             records.add(new CommitRecord(0, clock.tick(), null, List.of(b.progress())));
         }
         SystemWriter writer = systemWriter;
-        List<CommitRecord.Write> own = writer == null ? List.of() : writer.take();
-        if (!records.isEmpty() || !own.isEmpty()) {
+        Riding riding = writer == null ? Riding.NONE : writer.take();
+        if (!records.isEmpty() || !riding.rows.isEmpty()) {
             // Only beside other work, so a shard with nothing to do forces nothing for this; and faster than keys are
             // decided, so what has expired always shrinks, but by little for a lone commit.
-            int decided = seenRows.size();
+            int keys = seenRows.size();
             for (InFlight f : batch) {
-                decided += f.seen == null ? 0 : 1;
+                keys += f.seen == null ? 0 : 1;
             }
             List<CommitRecord.Write> expired;
             lock.lock();
             try {
-                expired = expired(2 * decided + EXPIRED_AT_LEAST);
+                expired = expired(2 * keys + EXPIRED_AT_LEAST);
             } finally {
                 lock.unlock();
             }
@@ -857,58 +1027,129 @@ public final class Sequencer {
                 records.add(new CommitRecord(0, clock.current(), null, expired));
             }
         }
-        if (!own.isEmpty()) {
+        if (!riding.rows.isEmpty()) {
             // A fresh tick, so each write of a row of the engine's own lands above the last: the newest version is
             // always the latest write.
-            records.add(new CommitRecord(0, clock.tick(), null, own));
+            records.add(new CommitRecord(0, clock.tick(), null, riding.rows));
         }
-        if (!records.isEmpty()) {
-            List<LogPosition> at = new ArrayList<>();
-            for (CommitRecord r : records) {
-                at.add(store.append(r));
+        LeaseRecord granted = null;
+        if (renewing || !records.isEmpty() && clock.current().isAfter(renewAbove)) {
+            granted = new LeaseRecord(clock.now().plusMicros(leading.leaseMicros()), replica.self());
+            lock.lock();
+            try {
+                renewAbove = granted.until().plusMicros(-leading.leaseMicros() / 2);
+                renewing = false;
+            } finally {
+                lock.unlock();
             }
-            store.force();
-            for (int i = 0; i < records.size(); i++) {
-                store.apply(records.get(i), at.get(i));
+        }
+        List<Replica.Record> all = new ArrayList<>(records.size() + 1);
+        if (granted != null) {
+            all.add(new Replica.Lease(granted));
+        }
+        records.forEach(r -> all.add(new Replica.Commit(r)));
+        List<LogPosition> at;
+        try {
+            at = all.isEmpty() ? List.of() : replica.append(all);
+        } catch (IOException | RuntimeException e) {
+            filled.forEach(b -> b.durable().completeExceptionally(e));
+            throw e;
+        }
+        out.add(new Out(replica.last(), granted, granted == null ? null : at.getFirst(), records,
+                granted == null ? at : at.subList(1, at.size()), batch.size(), riding, filled, freed, work, decided));
+        freed = false;
+    }
+
+    /**
+     * Its second half, for each batch out that is committed, in the order sent: applies it, lets waiting reads through,
+     * and answers its work.
+     *
+     * @return whether there was any
+     */
+    private boolean settle() throws IOException {
+        boolean any = false;
+        for (Out o; (o = out.peek()) != null && o.last <= replica.committed(); any = true) {
+            if (o.lease != null) {
+                store.apply(o.lease, o.leaseAt);
+            }
+            for (int i = 0; i < o.records.size(); i++) {
+                store.apply(o.records.get(i), o.positions.get(i));
             }
             java.util.function.BiConsumer<List<CommitRecord>, List<LogPosition>> listener = applied;
-            if (listener != null) {
-                listener.accept(records, at);
+            if (listener != null && !o.records.isEmpty()) {
+                listener.accept(o.records, o.positions);
             }
-        }
-        if (!own.isEmpty()) {
-            writer.durable();
-        }
-        for (Backfill b : filled) {
-            b.durable().complete(null);
-        }
-        lock.lock();
-        try {
-            inFlight.subList(0, batch.size()).clear();
-            unsavedSeen.subList(0, seenRows.size()).clear();
-            unsavedSeenAt.subList(0, seenAt.size()).clear();
-            inFlightKeys.clear();
-            for (InFlight f : inFlight) {
-                for (CommitRecord.Write w : f.request.writes()) {
-                    CommitRequest.ObjectKey k = new CommitRequest.ObjectKey(w.objectId(), w.key());
-                    inFlightKeys.put(k, latest(inFlightKeys.get(k), f.ts));
+            o.riding.applied.run();
+            for (Backfill b : o.filled) {
+                b.durable().complete(null);
+            }
+            lock.lock();
+            try {
+                List<InFlight> done = inFlight.subList(0, o.inFlight);
+                if (done.size() == inFlight.size()) {
+                    inFlightKeys.clear();
+                } else {
+                    for (InFlight f : done) {
+                        for (CommitRecord.Write w : f.request.writes()) {
+                            // Still there with a later timestamp if a commit after it writes the key too.
+                            inFlightKeys.remove(new CommitRequest.ObjectKey(w.objectId(), w.key()), f.ts);
+                        }
+                    }
                 }
+                done.clear();
+                sent -= o.inFlight;
+                if (o.lease != null) {
+                    lease = Timestamp.max(lease, o.lease.until());
+                }
+                published.signalAll();
+            } finally {
+                lock.unlock();
             }
-            published.signalAll();
-        } finally {
-            lock.unlock();
+            out.remove();
+            if (!o.records.isEmpty() || o.lease != null || o.freed) {
+                // An index build may wait for claims to go, as others wait for the watermark.
+                publishedWake.run();
+            }
+            answer(o);
         }
-        if (!records.isEmpty() || freed) {
-            freed = false;              // an index build may wait for claims to go, as others wait for the watermark
-            publishedWake.run();
+        return any;
+    }
+
+    private static void answer(Out o) {
+        if (o.batch.isEmpty()) {
+            return;
         }
+        Map<CommitRequest, Outcome> outcomes = new IdentityHashMap<>();
+        for (Decided d : o.decided.commits) {
+            outcomes.put(d.request, d.outcome);
+        }
+        for (Submitted s : o.batch) {
+            switch (s) {
+                case SubmittedCommit c -> c.answer.complete(outcomes.get(c.work));
+                case SubmittedClaim c -> c.answer.complete(o.decided.grants.get(c.work));
+                case SubmittedRelease e -> e.answer.complete(null);
+            }
+        }
+    }
+
+    /** How many batches are out: sent, and not known to be committed. */
+    int batchesOut() {
+        synchronized (stepping) {
+            return out.size();
+        }
+    }
+
+    /** The end of the lease that reads are served under. */
+    Timestamp lease() {
+        return lease;
     }
 
     // ---- reading ----
 
     /**
      * Whether a read of anything at {@code at} may be served now (the model's {@code canRead}): it is at or below the
-     * clock and below every timestamp in flight, so the applied watermark has reached it.
+     * clock and the lease, and below every timestamp in flight, so the applied watermark has reached it. If it is the
+     * lease that is short, it asks for a renewal.
      */
     public boolean canRead(Timestamp at) {
         lock.lock();
@@ -969,8 +1210,14 @@ public final class Sequencer {
                 clock.raise(at);
             }
             while (!(item == null ? readable(at) : readable(item, at))) {
+                if (over != null) {
+                    throw over instanceof NotLeader n ? n
+                            : new EngineException("the sequencer has failed; reopen the shard", over);
+                }
                 if (nanos <= 0) {
-                    throw new TimeoutException("the commits at or below " + at + " have not all been applied");
+                    throw new TimeoutException(at.isAfter(lease)
+                            ? "the lease reaches only " + lease + ", and its renewal has not been committed"
+                            : "the commits at or below " + at + " have not all been applied");
                 }
                 nanos = published.awaitNanos(nanos);
             }
@@ -982,8 +1229,13 @@ public final class Sequencer {
         }
     }
 
+    /** Whether anything may be read at {@code at}: it is not above the clock or the lease, and this has not stopped. */
+    private boolean open(Timestamp at) {
+        return !(over instanceof NotLeader) && !at.isAfter(clock.current()) && leased(at);
+    }
+
     private boolean readable(Timestamp at) {
-        if (at.isAfter(clock.current())) {
+        if (!open(at)) {
             return false;
         }
         for (InFlight f : inFlight) {
@@ -999,7 +1251,7 @@ public final class Sequencer {
      * are left out: they are never read at a snapshot.
      */
     private boolean readable(CommitRequest.ReadItem item, Timestamp at) {
-        if (at.isAfter(clock.current())) {
+        if (!open(at)) {
             return false;
         }
         for (InFlight f : inFlight) {
