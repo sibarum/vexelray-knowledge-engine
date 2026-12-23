@@ -1235,6 +1235,9 @@ with its own plan in `docs/plans/`:
 | **M6** | M6: built-in authentication, roles, grants, row security, the engine privileges, a stored security audit (its A-1). Before slice 6, which needs its `COMMIT_PRIORITY` | [slice-M6-auth.md](plans/slice-M6-auth.md); ruled 2026-12-20, built by 2026-12-21 (§1, §4.4, §5.3, §12, §13, *As built in M6*). Its latency bound (A-21) was set 2026-12-21: a policy costs at most 1.5 times its absence |
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21, built by 2026-12-22 (§5.5, §6.4, §7.3 and §12.2, *As built in slice 6*). It closes the MVP. No bound is set on embedding (its P-16) |
 
+**Slice 7** is M8, replication: [slice-7-replication.md](plans/slice-7-replication.md), drafted 2026-12-22, its
+decisions not yet ruled.
+
 **The MVP is built (2026-12-22).** Of what §6 and §7 design for one node, it closes without these, none of which has a
 slice:
 

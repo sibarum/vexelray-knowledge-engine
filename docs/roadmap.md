@@ -24,8 +24,7 @@ throughout, and switched on afterwards.
 
 ## Next: distribution
 
-M8 has no plan yet. It must decide, among other things, what a priority transaction does when its shard's leader is
-lost: its claims are in the leader's memory, so as built it ends.
+M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Its decisions wait for the author.
 
 | # | Milestone | What |
 |---|---|---|
