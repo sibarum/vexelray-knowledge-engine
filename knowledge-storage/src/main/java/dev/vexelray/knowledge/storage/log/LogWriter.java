@@ -16,6 +16,9 @@ import java.io.IOException;
  * headerless last segment removed, and a fresh segment is begun. So a writer only ever appends to a segment it
  * created, and every segment before it is sealed.
  *
+ * <p>A record takes the next index, and the term {@link #term(long)} last set. {@link #replaceFrom} begins again at an
+ * earlier index, for a replica whose last records a new leader has others for.
+ *
  * <p>After any {@link IOException} the writer is failed and refuses everything: what reached the disk is unknown, and
  * the shard must restart and recover. Not thread-safe.
  */
@@ -25,9 +28,12 @@ public final class LogWriter implements Closeable {
     private final LogConfig config;
     private final ByteWriter frame = new ByteWriter();
     private AppendFile file;
-    private long segment;
+    /** Set once the segment's header is on disk, so whoever reads the log by it finds one. */
+    private volatile long segment;
     private long offset;
     private long records;
+    private long nextIndex;
+    private long term;
     private boolean failed;
 
     private LogWriter(FileIO io, LogConfig config) {
@@ -38,6 +44,8 @@ public final class LogWriter implements Closeable {
     /** Repairs the tail {@code recovered} found and opens a new segment after it. */
     public static LogWriter open(FileIO io, LogConfig config, LogRecovery.Recovered recovered) throws IOException {
         LogWriter w = new LogWriter(io, config);
+        w.nextIndex = recovered.nextIndex();
+        w.term = recovered.lastTerm();
         LogRecovery.Tail tail = recovered.tail();
         long next = switch (tail.state()) {
             case NONE -> 1;
@@ -65,6 +73,47 @@ public final class LogWriter implements Closeable {
         return w;
     }
 
+    /** Sets the term of the records appended from now on. It never falls while it goes on from the last record. */
+    public void term(long term) {
+        if (term < this.term) {
+            throw new IllegalArgumentException("term " + term + " after " + this.term);
+        }
+        this.term = term;
+    }
+
+    /** The term of the records appended now. */
+    public long term() {
+        return term;
+    }
+
+    /** The index the next record takes. */
+    public long nextIndex() {
+        return nextIndex;
+    }
+
+    /**
+     * Replaces every record at {@code index} and above: the next appended takes that index. Durable when it returns, by
+     * itself: a crash straight after leaves the log ending just below {@code index}. The caller sees to it that none
+     * of them was committed.
+     */
+    public void replaceFrom(long index) throws IOException {
+        alive();
+        if (index < 1 || index > nextIndex) {
+            throw new IllegalArgumentException("index " + index + ", where the next is " + nextIndex);
+        }
+        if (index == nextIndex) {
+            return;
+        }
+        try {
+            seal();
+            nextIndex = index;
+            begin(segment + 1);
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
     /** Appends a commit. Not durable until {@link #force()}. */
     public LogPosition appendCommit(CommitRecord commit) throws IOException {
         return append(LogFormat.COMMIT, commit.encode());
@@ -83,13 +132,15 @@ public final class LogWriter implements Closeable {
             throw new IllegalArgumentException("record of " + payload.length + " bytes, over " + config.maxRecordBytes());
         }
         try {
-            if (records > 0 && offset + Frames.size(payload.length) > config.segmentBytes()) {
+            if (records > 0
+                    && offset + LogFormat.recordBytes(nextIndex, term, payload.length) > config.segmentBytes()) {
                 seal();
                 begin(segment + 1);
             }
             LogPosition at = new LogPosition(segment, offset);
-            write(type, payload);
+            write(type, LogFormat.record(nextIndex, term, payload));
             records++;
+            nextIndex++;
             return at;
         } catch (IOException | RuntimeException e) {
             failed = true;
@@ -129,12 +180,12 @@ public final class LogWriter implements Closeable {
 
     private void begin(long number) throws IOException {
         file = io.create(LogFormat.segmentName(number));
-        segment = number;
         offset = 0;
         records = 0;
-        write(LogFormat.HEADER, LogFormat.header(number));
+        write(LogFormat.HEADER, LogFormat.header(number, nextIndex));
         file.force();                 // the header is on disk before any record is written behind it
         io.syncDirectory();           // and the segment's name before any record in it is acknowledged
+        segment = number;
     }
 
     private void seal() throws IOException {

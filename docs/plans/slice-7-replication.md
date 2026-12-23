@@ -1,7 +1,7 @@
 # Slice 7: replication
 
 Status: **ruled 2026-12-22.** The author ruled on N-3, N-4 and N-7, asked for N-10, N-13 and N-19, and accepted the rest
-as recommended. W0 is done (§13); nothing else is built.
+as recommended. W0 and W1 are done (§13).
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -142,11 +142,11 @@ into architecture.md (§8, §11, §17 Q34).
 | **N-2** | The protocol, and who writes it. §15 says Raft. | **Raft as published, written here** (`knowledge-raft`), so that it follows the engine's rules. With two usual additions: a replica asks whether it could win before it raises the term, and a leader that hears from no majority steps down. *Rejected:* an existing Java implementation, which brings threads, reflection and its own log. |
 | **N-3** | How much is proved. | **Ruled (2026-12-22): Raft is not proved again.** Its safety is established, and our use of it is ordinary. What is ours alone is proved: a commit protocol whose leader changes, with N-4's lease (§6.1). That is small, and builds on `Handoff.lean`. The Java core is checked by the simulated cluster, not against a model. |
 | **N-4** | How a new leader stays above everything the old one served (finding 1). | **Ruled (2026-12-22): a lease that is a timestamp, in the log, of 3 s,** with logging that says where the time went and what to change (N-19). The leader commits a record saying "I serve nothing above *E*", with *E* 3 s ahead (`knowledge.replica.lease`), and renews it as it is used. A new leader finds the last *E* in its log, and commits nothing until its own clock is past *E* + `max_offset`. *Found by the proof (W0):* *E* need bound only reads and closed timestamps, not commit stamps, so a commit never waits for a renewal. Snapshots are then exact whatever the clocks do. |
-| **N-5** | How a log drops records that were never committed (finding 2). | **It appends, and the later record wins.** Each record carries its term and its index. A record at index *i* replaces everything written before it at *i* and above. Sealed segments still never change. Recovery applies what is known committed and holds the rest until the leader says. This is log format 2 and manifest format 3; today's formats are still read. *Rejected:* truncating, which would have to reopen sealed segments. |
+| **N-5** | How a log drops records that were never committed (finding 2). | **It appends, and the later record wins.** Each record carries its term and its index. A segment beginning at index *i* replaces everything written before it at *i* and above. Sealed segments still never change. Recovery applies what is known committed and holds the rest until the leader says. This is log format 2 and manifest format 3; today's formats are still read. *Rejected:* truncating, which would have to reopen sealed segments. |
 | **N-6** | When a commit is acknowledged. §8 has levels. | **When a majority has forced it to disk.** One level. The leader sends a batch before its own force, so the two run side by side. An asynchronous commit still means not waiting for the answer. *Rejected for now:* acknowledging on the leader's force alone, which loses acknowledged commits in a failover. |
 | **N-7** | How a cluster is formed, and how a machine is replaced (finding 4). | **Ruled (2026-12-22): offline,** as a tool run while the database is stopped. The set of replicas is fixed while it runs. A replica whose directory is empty, or belongs to another forming, refuses to start and says what to do. One of three lost for good leaves the other two serving, so the downtime can be chosen. The tool is §6.5. |
 | **N-8** | How a replica far behind catches up. | **From a copy of the leader's segments,** which are immutable files, then from the log. A leader keeps log for a slow follower up to a limit (`knowledge.replica.keep`, 1 GiB); past that the follower copies. Each replica builds its own vector indexes. |
-| **N-9** | What taking over costs (finding 3). | **Followers keep the leader's memory warm:** the idempotency keys, the catalog, the vector indexes and the coverage tracker are followed as records are applied, on every replica. **Expired keys are deleted,** in bounded batches like the audit's, once they are older than their window. The target is item 4's 5 s from kill to first commit, most of it the lease. |
+| **N-9** | What taking over costs (finding 3). | **Followers keep the leader's memory warm:** the idempotency keys, the catalog, the vector indexes and the coverage tracker are followed as records are applied, on every replica. **Expired keys are deleted,** a few beside each force, once they are older than their window. The target is item 4's 5 s from kill to first commit, most of it the lease. |
 | **N-10** | What survives a dropped link, a restart and a failover. **The author, 2026-12-22:** open work and resilience are important. The draft ended all open work with its link, as today. | **Three layers.** **(a) As today:** a commit whose answer was lost is settled by its key, and a stream's are sent again, now against whichever replica leads. **(b) New: a dropped link no longer ends a session.** The leader keeps it for 30 s (`knowledge.session.resume`). A client back in that time carries on with its open transactions, priority ones included, its cursors and its queries. **(c) New: `Engine.run(options, work)`** runs a transaction and runs it again after a conflict, a restart or a failover, until a time limit. It never repeats one that may have committed. **What still ends:** a transaction open when its *leader* dies. Its writes so far are only in that process's memory. *Rejected:* replicating open transactions, which would send every write twice for something `run` does again. |
 | **N-11** | Which closed timestamps are built (finding 5). | **Trailing only.** The leader sends its clock with every message, promising that no commit at or below it is still to come. That costs writes nothing. Leading ones move to M9, with the units that would have them. |
 | **N-12** | Who may read from a follower, and how. | **Only a transaction that asks.** `TxnOptions.stale(within)` is read-only, at the newest snapshot the follower can serve, and fails over to the leader if that is older than `within`. It never misses the client's own writes, since it carries the client's floor. Everything else goes to the leader. *Rejected:* followers by default, since a reader would miss what another client was just told. |
@@ -231,13 +231,15 @@ also Raft's own rule, that a leader commits a record of its term before it count
   random 1 to 2 s (`knowledge.replica.election`) asks for votes. One replica alone has no timer at all.
 - **Handing over on purpose** (`transfer`), for a planned restart: the leader stops deciding, commits a last lease that
   ends at the highest timestamp it served, and tells the most advanced follower to stand. Nobody then waits out a lease.
+  *Found in W1:* the proof has a new leader wait out every earlier lease, so a last, shorter one does not yet release
+  it. W7 extends the proof to it, or hands over at the cost of the lease.
 
 ### 6.3 The log and the store (`knowledge-storage`)
 
 - **Log format 2.** Each record begins with its index and term. Beside `COMMIT` there is one new type, `LEASE`: *E*, and
   the leader.
-- **`LogRecovery`** reads in file order and lets a later record at index *i* drop those at *i* and above (N-5). It
-  answers what is known committed, and the rest apart.
+- **`LogRecovery`** reads in file order and lets a segment that begins at index *i* drop the records before it at *i*
+  and above (N-5). It answers the log as it stands. Which of it is known committed is for the store to say (W4).
 - **Manifest format 3** adds what the dropped log would have said: the index and term covered, and the last lease. It
   also holds what the tool wrote: the forming's identity, the set of replicas, and this one's number.
 - **The vote** (term, and for whom) is a small file, replaced whole and synced as the manifest is.
@@ -490,3 +492,27 @@ to a whole shard, and on its copies, which M9 filters to some units.
 that keeps the rules. `lake build` succeeds with no `sorry`, and `AxiomCheck` finds only the three standard axioms. The
 model relaxed one rule, that the lease bounds commit stamps (N-4), and fixed what §6.1 lists for the code. The rulings
 are in architecture.md.
+
+**W1 (2026-12-22).** The files a replica needs, on the single node, which uses their new parts only at index and term.
+
+- **Log format 2.** A record's payload begins with its index and term, and a segment's header says the index it begins
+  at. **Replacing records begins a segment,** so what an older segment lost can be told from the headers after it. That
+  matters to a feed, which reads one segment at a time. A leader's `LEASE` record is read and kept, and nothing writes
+  one before W3.
+- **Format 1** is numbered back from the first segment that says its index, or from 1, so a record keeps its index as
+  older segments go.
+- **Manifest format 3:** the coverage's index and term, the highest lease in what it covers, and `Replicas`. A store
+  that is one of several is refused until W4.
+- **`Vote`,** the file `VOTE`. A damaged one is an error, never "no vote".
+- **`VersionStore.apply`** checks that records are applied in the order appended. `applyUpTo`, and holding back what is
+  not known committed, wait for W4.
+- **Expired keys** go beside other work only: each force deletes up to 16, and two more for each key it decides, so what
+  has expired shrinks under any load, and an idle shard writes nothing. The deletions take no tick of the clock, so the
+  sequencer still does what the model does. After 10 minutes of a steady stream each key costs a second small write.
+- **Shown by:**
+  - `LogReplacedTest`, with a crash at every write of 60 random histories;
+  - `ReplicaFilesTest`;
+  - `SequencerTest`'s two on expired keys;
+  - `OldStoreTest`: a store written by the build before this one, kept in the repository, opens with every row and
+    vector, loads its index files, and goes on.
+  - Three planted faults in replacing were each caught, and `DifferentialTest` was run by hand and agrees.

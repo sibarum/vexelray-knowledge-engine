@@ -84,7 +84,7 @@ final class LogTest {
         w.appendCommit(c1);
         w.force();
         w.appendCommit(c2);                              // never forced
-        int c2Bytes = Frames.size(c2.encode().length);
+        int c2Bytes = LogFormat.recordBytes(w.nextIndex() - 1, w.term(), c2.encode().length);
         io.restart(FaultyFileIO_keep(c2Bytes - 1, true));  // all but the last byte of c2 survives, damaged
 
         LogRecovery.Recovered rec = LogRecovery.recover(io, SMALL);
@@ -166,7 +166,7 @@ final class LogTest {
     void aRecordOfAnUnknownTypeIsRefused() throws IOException {
         FaultyFileIO io = new FaultyFileIO();
         ByteWriter out = new ByteWriter();
-        Frames.write(out, LogFormat.HEADER, LogFormat.header(1));
+        Frames.write(out, LogFormat.HEADER, LogFormat.header(1, 1));
         Frames.write(out, 99, new byte[] {1});
         replace(io, LogFormat.segmentName(1), out.toByteArray());
         LogCorruptedException e = assertThrows(LogCorruptedException.class, () -> LogRecovery.recover(io, SMALL));

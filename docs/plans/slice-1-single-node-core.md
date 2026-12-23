@@ -382,7 +382,7 @@ Found or decided while building the slice, and not done in it:
 - **A dropped table's data** (rows and index entries) stays in the store; compaction does not yet know which objects
   are dropped.
 - **Idempotency keys past the window** are no longer answered from, but are not deleted: the in-memory map and
-  `$idempotency` grow until a cleanup writes their tombstones.
+  `$idempotency` grow until a cleanup writes their tombstones. *Slice 7, W1, deletes them.*
 - **The crash suite does not crash DDL**: the table is created before the crashes begin. Schema changes are commits
   like any other, but are not exercised under crashes.
 - **The last log segment's blind spot** (S3): a record damaged *after* it was forced, in the last segment only, reads

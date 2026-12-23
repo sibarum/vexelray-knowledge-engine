@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Slice 4 plan §7.5 and §7.6, index files in the store: the manifest names them and the log position each holds; a
  * file written but never named, or replaced, is deleted; the log is kept from the oldest position held, by a file or
- * by the pin, and released when the hold moves on; a format 1 manifest still reads.
+ * by the pin, and released when the hold moves on; a manifest of format 1 or 2 still reads.
  */
 final class IndexFilesTest {
 
@@ -104,7 +104,7 @@ final class IndexFilesTest {
     }
 
     @Test
-    void aFormatOneManifestStillReads() throws IOException {
+    void aManifestOfAnOlderFormatStillReads() throws IOException {
         FaultyFileIO io = new FaultyFileIO();
         Random r = new Random(9);
         VersionStore store = VersionStore.open(io, VersionStoreTest.SMALL);
@@ -113,11 +113,18 @@ final class IndexFilesTest {
         store.close();
         Manifest m = Manifest.read(io);
         assertTrue(m.indexFiles().isEmpty());
-        m.write(io, 1);
-        assertEquals(m, Manifest.read(io));
-        store = VersionStore.open(io, VersionStoreTest.SMALL);
-        assertEquals(List.of(), store.indexFiles());
-        store.close();
+        for (int format = 1; format <= 2; format++) {
+            m.write(io, format);
+            Covered at = new Covered(m.covered().position(), 0, 0, dev.vexelray.knowledge.api.Timestamp.ZERO);
+            assertEquals(m.covering(at), Manifest.read(io), "a position alone");
+            store = VersionStore.open(io, VersionStoreTest.SMALL);
+            assertEquals(List.of(), store.indexFiles());
+            commits(store, r, 20);
+            flushAll(store);
+            store.close();
+            m = Manifest.read(io);
+            assertEquals(20L * (format + 1), m.covered().index(), "the index found from the log");
+        }
     }
 
     @Test

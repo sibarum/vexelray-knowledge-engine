@@ -205,6 +205,9 @@ public final class Sequencer {
     private record Seen(Timestamp time, Outcome outcome) {
     }
 
+    /** How many expired keys a force deletes when it decides none ({@link #expired}). */
+    static final int EXPIRED_AT_LEAST = 16;
+
     /** A commit stamped and waiting for the force; {@code seen} is its decided idempotency key's row, if any. */
     private record InFlight(CommitRequest request, Timestamp ts, CommitRecord.Write seen) {
     }
@@ -261,7 +264,8 @@ public final class Sequencer {
         }
         return durable;
     }
-    private final Map<String, Seen> seen = new HashMap<>();
+    /** Every decided key not yet deleted, in the order decided ({@link #remember}), so the oldest is first. */
+    private final java.util.LinkedHashMap<String, Seen> seen = new java.util.LinkedHashMap<>();
     private final List<InFlight> inFlight = new ArrayList<>();
     private final Claims claims = new Claims();
     /** Whether anyone holds claims: set under the lock, read without it, so that writes cost nothing while nobody does. */
@@ -293,18 +297,61 @@ public final class Sequencer {
     public static Sequencer open(VersionStore store, SequencerClock clock, SequencerConfig config, Timestamp lowWater,
                                  Describer describer) throws IOException {
         Sequencer s = new Sequencer(store, clock, config, lowWater, describer);
+        List<Map.Entry<String, Seen>> rows = new ArrayList<>();
         try (VersionStore.Cursor c = store.scan(SystemObjects.IDEMPOTENCY, new byte[0], null, Timestamp.MAX)) {
             while (c.next()) {
                 ByteReader in = new ByteReader(c.value());
                 try {
                     Timestamp time = Timestamp.readFrom(in.readBytes(Timestamp.BYTES), 0);
-                    s.seen.put(idemId(c.key()), new Seen(time, readOutcome(in)));
+                    rows.add(Map.entry(idemId(c.key()), new Seen(time, readOutcome(in))));
                 } catch (MalformedException | IllegalArgumentException e) {
                     throw new StoreCorruptedException("an $idempotency row: " + e.getMessage());
                 }
             }
         }
+        rows.sort(Comparator.comparing(e -> e.getValue().time));
+        rows.forEach(e -> s.remember(e.getKey(), e.getValue()));
         return s;
+    }
+
+    /** Remembers how {@code idem} was decided, as the newest. */
+    private void remember(String idem, Seen how) {
+        seen.remove(idem);                  // a key decided again moves to the end
+        seen.put(idem, how);
+    }
+
+    /**
+     * Forgets up to {@code most} keys past their window, oldest first, and answers the deletions of their rows (slice 7
+     * plan N-9), and no more than fit well within one record. A lookup already passes such a key over, so nothing is
+     * answered differently. Forgotten here before the deletion is durable: after a crash the rows are found again, and
+     * deleted again.
+     */
+    private List<CommitRecord.Write> expired(int most) {
+        List<CommitRecord.Write> rows = new ArrayList<>();
+        long bytes = 0;                     // a key may be nearly half a record, which its commit held twice
+        Timestamp now = clock.current();
+        for (java.util.Iterator<Map.Entry<String, Seen>> it = seen.entrySet().iterator();
+                rows.size() < most && bytes < store.maxRecordBytes() / 4 && it.hasNext(); ) {
+            Map.Entry<String, Seen> e = it.next();
+            if (!now.isAfter(e.getValue().time.plusMicros(config.idempotencyMicros()))) {
+                break;
+            }
+            rows.add(CommitRecord.Write.delete(SystemObjects.IDEMPOTENCY,
+                    e.getKey().getBytes(StandardCharsets.ISO_8859_1)));
+            bytes += e.getKey().length() + 8;
+            it.remove();
+        }
+        return rows;
+    }
+
+    /** How many decided keys are remembered, expired ones not yet deleted among them. */
+    int remembered() {
+        lock.lock();
+        try {
+            return seen.size();
+        } finally {
+            lock.unlock();
+        }
     }
 
     // ---- writing: anyone submits, the driver steps ----
@@ -493,7 +540,7 @@ public final class Sequencer {
                 }
                 Outcome o = judge(c, now, accepted);
                 if (idem != null) {
-                    seen.put(idem, new Seen(now, o));
+                    remember(idem, new Seen(now, o));
                     CommitRecord.Write row = new CommitRecord.Write(SystemObjects.IDEMPOTENCY, c.idempotencyKey(),
                             seenRow(now, o));
                     if (o instanceof Outcome.Committed) {
@@ -790,6 +837,26 @@ public final class Sequencer {
         }
         SystemWriter writer = systemWriter;
         List<CommitRecord.Write> own = writer == null ? List.of() : writer.take();
+        if (!records.isEmpty() || !own.isEmpty()) {
+            // Only beside other work, so a shard with nothing to do forces nothing for this; and faster than keys are
+            // decided, so what has expired always shrinks, but by little for a lone commit.
+            int decided = seenRows.size();
+            for (InFlight f : batch) {
+                decided += f.seen == null ? 0 : 1;
+            }
+            List<CommitRecord.Write> expired;
+            lock.lock();
+            try {
+                expired = expired(2 * decided + EXPIRED_AT_LEAST);
+            } finally {
+                lock.unlock();
+            }
+            if (!expired.isEmpty()) {
+                // At the clock as it stands, so that nothing else is stamped differently for it. The keys' rows are at or
+                // below it and earlier in the log, and a key decided again is later in both.
+                records.add(new CommitRecord(0, clock.current(), null, expired));
+            }
+        }
         if (!own.isEmpty()) {
             // A fresh tick, so each write of a row of the engine's own lands above the last: the newest version is
             // always the latest write.

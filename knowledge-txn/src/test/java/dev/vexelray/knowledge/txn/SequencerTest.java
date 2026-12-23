@@ -2,6 +2,7 @@ package dev.vexelray.knowledge.txn;
 
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Timestamp;
+import dev.vexelray.knowledge.storage.log.CommitRecord;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -113,6 +114,86 @@ final class SequencerTest {
             assertTrue(b.step(commit(12, 42, b.clock.value(), b.clock.value(), false, false, 7)).get(12L).committed(),
                     "past the window the key is decided afresh");
         }
+    }
+
+    /** Slice 7 plan N-9: keys past their window are deleted, beside other work, a few at a time and oldest first. */
+    @Test
+    void expiredKeysAreDeleted() throws IOException {
+        try (Bench b = bench()) {
+            for (int i = 0; i < 100; i++) {
+                long now = b.clock.value();
+                assertTrue(b.step(commit(i + 1, 1000 + i, now, now, false, false, 7)).get(i + 1L).committed());
+            }
+            long conflicts = b.clock.value();
+            b.step(commit(200, 2000, 0, conflicts, false, false, 7));            // a refusal's key too
+            assertEquals(101, b.sequencer.remembered());
+            assertEquals(101, idempotencyRows(b));
+
+            b.clock.advance(W);                                                  // all but the last few decided
+            b.sequencer.step();
+            assertEquals(101, idempotencyRows(b), "an idle sequencer writes nothing for this");
+            b.clock.advance(1);
+
+            int left = 101;
+            for (int i = 0; left > 1; i++) {
+                assertTrue(i < 10, "still " + left);
+                long now = b.clock.value();
+                assertTrue(b.step(commit(300 + i, 3000 + i, now, now, false, false, 7)).get(300L + i).committed());
+                left = Math.max(0, left - 2 - Sequencer.EXPIRED_AT_LEAST);
+                assertEquals(left + i + 1, b.sequencer.remembered());
+                assertEquals(left + i + 1, idempotencyRows(b));
+            }
+
+            // A key decided again after its deletion is remembered again, past a restart.
+            long now = b.clock.value();
+            Outcome again = b.step(commit(400, 1000, now, now, false, false, 7)).get(400L);
+            assertTrue(again.committed());
+            int rows = idempotencyRows(b);
+            b.restart();
+            assertEquals(rows, b.sequencer.remembered(), "opening reads no deleted key");
+            assertEquals(new Outcome.Duplicate(again), b.step(commit(401, 1000, now, now, false, false, 7)).get(401L));
+        }
+    }
+
+    /** A key expired and decided again in one batch keeps its new row; keys as large as a record are deleted too. */
+    @Test
+    void anExpiredKeyDecidedAgainIsKeptAndLargeKeysAreDeletedInTurn() throws IOException {
+        try (Bench b = bench()) {
+            b.step(commit(1, 1, 0, 0, false, false, 7));
+            b.clock.advance(W + 5);
+            long now = b.clock.value();
+            Outcome again = b.step(commit(2, 1, now, now, false, false, 7)).get(2L);
+            assertTrue(again.committed());
+            b.restart();
+            assertEquals(new Outcome.Duplicate(again), b.step(commit(3, 1, now, now, false, false, 7)).get(3L));
+
+            for (int i = 0; i < 20; i++) {
+                byte[] key = new byte[20 << 10];
+                key[0] = (byte) i;
+                b.sequencer.prepare(List.of(new CommitRequest(100 + i, key, b.clock.current(), b.clock.current(),
+                        false, false, List.of(new CommitRecord.Write(Bench.OBJECT, Bench.key(8), new byte[0])),
+                        List.of(), List.of(), List.of())));
+                b.sequencer.publish();
+            }
+            assertEquals(21, b.sequencer.remembered());
+            b.clock.advance(W + 1);
+            for (int i = 0; i < 20; i++) {
+                now = b.clock.value();
+                assertTrue(b.step(commit(200 + i, 200 + i, now, now, false, false, 7)).get(200L + i).committed());
+            }
+            assertEquals(20, b.sequencer.remembered(), "one large key each time, and the small one with the first");
+            assertEquals(20, idempotencyRows(b));
+        }
+    }
+
+    private static int idempotencyRows(Bench b) throws IOException {
+        int n = 0;
+        try (var c = b.store.scan(SystemObjects.IDEMPOTENCY, new byte[0], null, Timestamp.MAX)) {
+            while (c.next()) {
+                n++;
+            }
+        }
+        return n;
     }
 
     @Test

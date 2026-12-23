@@ -24,8 +24,8 @@ throughout, and switched on afterwards.
 
 ## Next: distribution
 
-M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Its decisions are ruled and its proof is
-done; nothing else is built.
+M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Its decisions are ruled, and its proof
+and file formats are done.
 
 | # | Milestone | What |
 |---|---|---|
@@ -58,7 +58,7 @@ The rule that limits distribution: **never worse than a single shard**
 | Vectors | Dropping a retired embedding version automatically; marking an entity as not embeddable |
 | Vectors | Saving how far an asynchronous version is covered, so a restart need not read every entity again |
 | Storage | A cache of decoded blocks, with a size; range scans that skip segments (slice 6 §6.11) |
-| Storage | Compaction that removes a dropped table's data; cleanup of expired idempotency keys |
+| Storage | Compaction that removes a dropped table's data |
 | Storage | A columnar in-memory layout for hot data (§17 Q12) |
 | Operations | Progress of online index builds; stored audit records |
 | Compatibility | JDBC and/or the Postgres wire protocol (§17 Q4) |

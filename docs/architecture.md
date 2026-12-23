@@ -699,6 +699,9 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 
 - **Write-ahead log:** the single ordered record of commits for a shard, and the unit of replication. It is in
   timestamp order, within each unit when the shard's units have different leads (§11.1.1).
+- **What a log record says** (log format 2, slice 7): its index in the shard's log and the term of the leader that wrote
+  it, then a commit or a leader's lease. A replica whose last records a new leader has others for writes those in a new
+  segment, which replaces them from its first index on. Nothing written is ever changed. Format 1 still reads.
 - **Version store:** log-structured, an in-memory sorted buffer that flushes to immutable sorted segment files,
   merged in the background. Keys are `(table, row key, commit timestamp descending)`, which makes "newest version at
   or below *S*" one seek. A segment records its newest timestamp and a Bloom filter for each block, so a read skips
@@ -1256,7 +1259,7 @@ with its own plan in `docs/plans/`:
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21, built by 2026-12-22 (§5.5, §6.4, §7.3 and §12.2, *As built in slice 6*). It closes the MVP. No bound is set on embedding (its P-16) |
 
 **Slice 7** is M8, replication: [slice-7-replication.md](plans/slice-7-replication.md), ruled 2026-12-22, its
-proof done and nothing else built.
+proof and file formats done.
 
 **The MVP is built (2026-12-22).** Of what §6 and §7 design for one node, it closes without these, none of which has a
 slice:

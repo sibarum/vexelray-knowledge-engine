@@ -3,3 +3,6 @@
 
 # Intrabuf payloads, such as knowledge-wire's golden files: bytes, never line endings to convert.
 *.ibuf binary
+
+# Stores of earlier formats, as knowledge-testkit reads them.
+*.zip binary

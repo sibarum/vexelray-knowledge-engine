@@ -1,6 +1,5 @@
 package dev.vexelray.knowledge.storage.store;
 
-import dev.vexelray.knowledge.storage.log.LogPosition;
 
 import java.util.Iterator;
 import java.util.concurrent.ConcurrentSkipListSet;
@@ -14,7 +13,7 @@ final class Memtable implements VersionSource {
 
     private final ConcurrentSkipListSet<Version> versions = new ConcurrentSkipListSet<>(Version.ORDER);
     private volatile long bytes;
-    private volatile LogPosition last;
+    private volatile Covered last;
 
     /** Adds a version; a second write of one key at one timestamp replaces the first. Writer only. */
     void add(Version v) {
@@ -25,13 +24,13 @@ final class Memtable implements VersionSource {
         bytes += v.footprint();
     }
 
-    /** Records that every commit up to the one at {@code position} is in this memtable or older storage. */
-    void appliedThrough(LogPosition position) {
-        last = position;
+    /** Records that every record of the log up to {@code last} is in this memtable or older storage. */
+    void appliedThrough(Covered last) {
+        this.last = last;
     }
 
-    /** The log position of the last commit applied, or {@code null} if none was. */
-    LogPosition last() {
+    /** The log through the last record applied, or {@code null} if none was. */
+    Covered last() {
         return last;
     }
 

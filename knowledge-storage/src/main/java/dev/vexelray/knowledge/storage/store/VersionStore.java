@@ -13,13 +13,16 @@ import java.io.Closeable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -131,6 +134,12 @@ public final class VersionStore implements Closeable {
     private final List<Segment> obsolete = new ArrayList<>();
     /** Held to apply a commit, and to begin following. Taken before this store's own lock, never after. */
     private final Object applying = new Object();
+    /** Guarded by {@code applying}: what was appended and not yet applied, in log order. */
+    private final ArrayDeque<Covered> appended = new ArrayDeque<>();
+    /** Guarded by {@code applying}: the highest lease the log has held, among the records applied. */
+    private Timestamp lease = Timestamp.ZERO;
+    /** The index each log segment begins at, once asked for ({@link LogRecovery#firstIndex}): a header never changes. */
+    private final Map<Long, Long> firstIndexes = new ConcurrentHashMap<>();
     private final List<Changes> followed = new CopyOnWriteArrayList<>();
     private volatile boolean failed;
     private volatile Runnable frozenWake = () -> { };
@@ -155,7 +164,12 @@ public final class VersionStore implements Closeable {
      */
     public static VersionStore open(FileIO io, StoreConfig config) throws IOException {
         io.delete(Manifest.TEMP);
+        io.delete(Vote.TEMP);
         Manifest manifest = Manifest.read(io);
+        if (manifest.replicas() != null && manifest.replicas().members().size() > 1) {
+            throw new StoreCorruptedException("this store is replica " + manifest.replicas().self() + " of "
+                    + manifest.replicas().members() + "; this build runs a shard of one replica only");
+        }
         Set<Long> live = new HashSet<>(manifest.segments());
         Set<Long> liveIndexes = new HashSet<>();
         for (IndexFile f : manifest.indexFiles()) {
@@ -193,17 +207,20 @@ public final class VersionStore implements Closeable {
                 }
             }
             io.syncDirectory();
-            LogPosition covered = manifest.covered();
             LogRecovery.Recovered rec = LogRecovery.recover(io, config.log(), manifest.logFrom());
+            manifest = placed(manifest, rec);
+            Covered covered = manifest.covered();
             // The segments below are not read, but not deleted here either: a changefeed may keep them for its window
             // (slice 5 plan §6.5), and its pin is not set until the store is open. The next deletion takes what no pin
             // keeps.
             LogWriter log = LogWriter.open(io, config.log(), rec);
             VersionStore store = new VersionStore(io, config, log, rec, manifest, segments, highest + 1);
             store.nextIndexFile = highestIndex + 1;
+            store.lease = covered == null ? Timestamp.ZERO : covered.lease();
+            // One replica is a majority of one: all it finds in its log is committed.
             for (LogRecord r : rec.records()) {
-                if (r.type() == LogFormat.COMMIT && (covered == null || r.position().compareTo(covered) > 0)) {
-                    store.applyRecovered(r.commit(), r.position());
+                if (covered == null || r.index() > covered.index()) {
+                    store.applyRecovered(r);
                 }
             }
             return store;
@@ -213,6 +230,31 @@ public final class VersionStore implements Closeable {
             }
             throw e;
         }
+    }
+
+    /**
+     * {@code manifest}, its coverage's place in the shard's log filled in if it was read in a format that gave the
+     * position alone, and checked against the log if not.
+     */
+    private static Manifest placed(Manifest manifest, LogRecovery.Recovered rec) throws StoreCorruptedException {
+        Covered c = manifest.covered();
+        if (c == null) {
+            return manifest;
+        }
+        if (c.index() > 0) {
+            if (c.index() >= rec.nextIndex()) {
+                throw new StoreCorruptedException("the manifest covers the log through index " + c.index()
+                        + ", but it ends at " + (rec.nextIndex() - 1));
+            }
+            return manifest;
+        }
+        for (LogRecord r : rec.records()) {
+            if (r.position().equals(c.position())) {
+                return manifest.covering(new Covered(c.position(), r.index(), r.term(), c.lease()));
+            }
+        }
+        throw new StoreCorruptedException("the manifest covers the log through " + c.position()
+                + ", where no record starts");
     }
 
     /** What recovery read from the log, all of it, including commits already in segments. */
@@ -226,7 +268,12 @@ public final class VersionStore implements Closeable {
     public LogPosition append(CommitRecord commit) throws IOException {
         alive();
         try {
-            return log.appendCommit(commit);
+            long index = log.nextIndex();
+            LogPosition at = log.appendCommit(commit);
+            synchronized (applying) {
+                appended.add(new Covered(at, index, log.term(), Timestamp.ZERO));
+            }
+            return at;
         } catch (IOException | RuntimeException e) {
             failed = true;
             throw e;
@@ -244,19 +291,45 @@ public final class VersionStore implements Closeable {
         }
     }
 
-    /** Applies a durable commit, appended at {@code position}, to the active memtable. */
+    /** Applies a durable commit, appended at {@code position}, to the active memtable: each in the order appended. */
     public void apply(CommitRecord commit, LogPosition position) throws IOException {
         alive();
-        applyRecovered(commit, position);
+        synchronized (applying) {
+            Covered next = appended.peek();
+            if (next == null || !next.position().equals(position)) {
+                throw new IllegalStateException("applying the record at " + position + ", where the next is "
+                        + (next == null ? "none" : next.position()));
+            }
+            appended.remove();
+            apply(commit, position, next.index(), next.term());
+        }
     }
 
-    private void applyRecovered(CommitRecord commit, LogPosition position) {
+    private void applyRecovered(LogRecord r) {
+        synchronized (applying) {
+            if (r.type() == LogFormat.LEASE) {
+                lease = Timestamp.max(lease, r.lease().until());
+                view.active.appliedThrough(new Covered(r.position(), r.index(), r.term(), lease));
+            } else {
+                apply(r.commit(), r.position(), r.index(), r.term());
+            }
+        }
+    }
+
+    /** The highest lease the log has held, among the records applied: no leader served above it. */
+    public Timestamp lease() {
+        synchronized (applying) {
+            return lease;
+        }
+    }
+
+    private void apply(CommitRecord commit, LogPosition position, long index, long term) {
         synchronized (applying) {
             Memtable active = view.active;
             for (CommitRecord.Write w : commit.writes()) {
                 active.add(new Version(w.objectId(), w.key(), commit.commitTs(), w.value()));
             }
-            active.appliedThrough(position);
+            active.appliedThrough(new Covered(position, index, term, lease));
             for (Changes c : followed) {
                 for (CommitRecord.Write w : commit.writes()) {
                     if (c.covers(w.objectId())) {
@@ -550,7 +623,7 @@ public final class VersionStore implements Closeable {
                 io.syncDirectory();               // the segment's name is durable before a manifest names it
                 segment = new Segment(SegmentFile.open(io, n));
             }
-            LogPosition covered;
+            Covered covered;
             synchronized (this) {
                 View v = view;
                 List<Segment> segments = new ArrayList<>();
@@ -818,6 +891,7 @@ public final class VersionStore implements Closeable {
         below.sort(null);
         for (long s : below) {
             io.delete(LogFormat.segmentName(s));
+            firstIndexes.remove(s);
         }
     }
 
@@ -846,12 +920,30 @@ public final class VersionStore implements Closeable {
 
     /**
      * The records of log segment {@code segment}, read from disk. The one being written is read up to the last record
-     * whole on disk: everything forced is.
+     * whole on disk: everything forced is. Records a later segment replaced are left out.
      *
      * @throws FileNotFoundException if it has been deleted
      */
     public List<LogRecord> readLog(long segment) throws IOException {
-        return LogRecovery.read(io, config.log(), segment, segment >= log.segment());
+        long current = log.segment();
+        List<LogRecord> records = LogRecovery.read(io, config.log(), segment, segment >= current);
+        long replaced = Long.MAX_VALUE;
+        for (long s = segment + 1; s <= current; s++) {
+            replaced = Math.min(replaced, firstIndex(s));
+        }
+        while (!records.isEmpty() && records.getLast().index() >= replaced) {
+            records.removeLast();
+        }
+        return records;
+    }
+
+    private long firstIndex(long segment) throws IOException {
+        Long known = firstIndexes.get(segment);
+        if (known == null) {
+            known = LogRecovery.firstIndex(io, segment);
+            firstIndexes.put(segment, known);
+        }
+        return known;
     }
 
     // ---- index files (slice 4 plan §7.5) ----
@@ -939,6 +1031,11 @@ public final class VersionStore implements Closeable {
             failed = true;
             throw e;
         }
+    }
+
+    /** The largest record the log takes. */
+    public int maxRecordBytes() {
+        return config.log().maxRecordBytes();
     }
 
     /** The segment the log is being written to: where a commit applied from now on will be. */
