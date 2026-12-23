@@ -26,6 +26,8 @@ final class Relay implements AutoCloseable {
     private final Set<Socket> open = ConcurrentHashMap.newKeySet();
     private final AtomicInteger accepted = new AtomicInteger();
     private volatile boolean closed;
+    /** What it takes to carry a piece one way, in milliseconds: a slow network. */
+    volatile long wayMillis;
     private final java.util.List<java.io.ByteArrayOutputStream> recorded = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final boolean recording;
 
@@ -103,6 +105,9 @@ final class Relay implements AutoCloseable {
                 InputStream i = from.getInputStream();
                 OutputStream o = to.getOutputStream();
                 for (int n; (n = i.read(buffer)) >= 0; ) {
+                    if (wayMillis > 0) {
+                        Thread.sleep(wayMillis);
+                    }
                     o.write(buffer, 0, n);
                     if (log != null) {
                         synchronized (log) {
@@ -111,7 +116,7 @@ final class Relay implements AutoCloseable {
                     }
                     o.flush();
                 }
-            } catch (IOException e) {
+            } catch (IOException | InterruptedException e) {
                 // cut, or the other side went
             } finally {
                 quietly(from);

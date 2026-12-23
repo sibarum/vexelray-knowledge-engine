@@ -14,6 +14,8 @@ import dev.vexelray.knowledge.wire.Audited;
 import dev.vexelray.knowledge.wire.Secure;
 import dev.vexelray.knowledge.wire.Priorities;
 import dev.vexelray.knowledge.wire.PriorityList;
+import dev.vexelray.knowledge.wire.AskReplicas;
+import dev.vexelray.knowledge.wire.ReplicaList;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
 import dev.vexelray.knowledge.wire.CloseCursor;
@@ -73,10 +75,12 @@ import dev.vexelray.runtime.api.VexelRuntime;
                 Delete.class, Reparent.class, Embed.class, Unembed.class, Vector.class, SpaceAt.class, Scan.class,
                 ScanIndex.class, ScanUnder.class, Query.class, NextPage.class, CloseCursor.class, Explain.class,
                 Alter.class, Register.class, Describe.class, Ids.class, Settle.class, Stream.class, Subscribe.class,
-                Unsubscribe.class, Priorities.class, EndPriority.class, TakeWork.class, AskCoverage.class},
+                Unsubscribe.class, Priorities.class, EndPriority.class, TakeWork.class, AskCoverage.class,
+                AskReplicas.class},
         down = {Challenge.class, Welcome.class, Inspected.class, Audited.class, Done.class, Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class,
                 Ended.class, Described.class, IdBlock.class, Streamed.class, Refused.class, Changes.class, Watermark.class,
-                FeedLost.class, PriorityList.class, WorkList.class, CoverageFound.class})
+                FeedLost.class, PriorityList.class, WorkList.class, CoverageFound.class,
+                ReplicaList.class})
 public final class ClientRuntime {
 
     private ClientRuntime() {

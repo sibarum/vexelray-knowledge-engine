@@ -11,18 +11,27 @@ package dev.vexelray.knowledge.txn;
  * @param heartbeatMillis   how often a leader is heard at least
  * @param electionMinMillis how long a replica hears no leader before it asks for votes: a random time from this
  * @param electionMaxMillis to this
+ * @param slowMillis        a batch that waits longer than this for its majority, or a read for a lease, is reported,
+ *                          {@code knowledge.replica.slow}
  */
 public record ReplicaSettings(long leaseMicros, int batches, long keepBytes, long heartbeatMillis,
-                              long electionMinMillis, long electionMaxMillis) {
+                              long electionMinMillis, long electionMaxMillis, long slowMillis) {
 
     /** 3 s, 8 batches, 1 GiB, 100 ms, 1 to 2 s. */
     public static final ReplicaSettings DEFAULT = new ReplicaSettings(3_000_000L, 8);
 
     public ReplicaSettings {
-        if (leaseMicros < 1_000 || batches < 1 || keepBytes < 0) {
+        if (leaseMicros < 1_000 || batches < 1 || keepBytes < 0 || slowMillis < 1) {
             throw new IllegalArgumentException("knowledge.replica: a lease of " + leaseMicros + " microseconds, "
-                    + batches + " batches at once, " + keepBytes + " bytes of log kept");
+                    + batches + " batches at once, " + keepBytes + " bytes of log kept, slow after " + slowMillis
+                    + " ms");
         }
+    }
+
+    /** With 100 ms being slow. */
+    public ReplicaSettings(long leaseMicros, int batches, long keepBytes, long heartbeatMillis, long electionMinMillis,
+                           long electionMaxMillis) {
+        this(leaseMicros, batches, keepBytes, heartbeatMillis, electionMinMillis, electionMaxMillis, 100);
     }
 
     /** With the default log kept and election times. */

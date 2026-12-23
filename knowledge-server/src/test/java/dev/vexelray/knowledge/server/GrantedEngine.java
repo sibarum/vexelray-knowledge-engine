@@ -157,6 +157,11 @@ final class GrantedEngine implements Engine {
     }
 
     @Override
+    public dev.vexelray.knowledge.api.Replicas replicas() {
+        return admin.replicas();
+    }
+
+    @Override
     public Security security() {
         return user.security();
     }

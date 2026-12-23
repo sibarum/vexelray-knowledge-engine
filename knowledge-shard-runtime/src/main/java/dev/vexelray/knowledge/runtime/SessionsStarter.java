@@ -87,11 +87,26 @@ public final class SessionsStarter {
                     + " does. Listen on UDS or loopback TCP, or set knowledge.listen.plaintext=true to accept that"
                     + " (M6, G1)");
         }
-        if (!accept.isEmpty() && !accept.startsWith("local:") && auth.initFile().isEmpty() && !hasAdmin(shard)) {
-            throw new IllegalStateException("no role that may log in holds ADMIN, and this server accepts clients at "
-                    + accept + ", where every client must log in: make one with --init-admin=<name>, which reads its"
-                    + " password from stdin, or with knowledge.auth.init.file (M6, A-11)");
+        // One of several replicas does not lead yet, so it cannot read who may log in: it looks once it does.
+        String nobody = shard.leads() ? nobodyMayLogIn(shard, auth) : null;
+        if (nobody != null) {
+            throw new IllegalStateException(nobody);
         }
+    }
+
+    /** What is wrong if clients would have to log in, and no admin can (A-11); else {@code null}. */
+    static String nobodyMayLogIn(Shard shard, Auth auth) {
+        String accept = auth.accept();
+        return accept.isEmpty() || accept.startsWith("local:") || !auth.initFile().isEmpty() || hasAdmin(shard) ? null
+                : "no role that may log in holds ADMIN, and this server accepts clients at " + accept
+                + ", where every client must log in: make one with --init-admin=<name>, which reads its password from"
+                + " stdin, or with knowledge.auth.init.file (M6, A-11)";
+    }
+
+    /** Whether there is a role that would be an admin, as any replica may tell: a password is only read by the leader. */
+    static boolean knowsAdmin(Shard shard) {
+        return shard.knownSecurity().roles().values().stream()
+                .anyMatch(r -> r.login() && !r.locked() && r.privileges().contains(Privilege.ADMIN));
     }
 
     /**
@@ -169,7 +184,7 @@ public final class SessionsStarter {
         consume(file, consume);
     }
 
-    private static void consume(Path file, boolean consume) {
+    static void consume(Path file, boolean consume) {
         if (consume) {
             try {
                 Files.deleteIfExists(file);

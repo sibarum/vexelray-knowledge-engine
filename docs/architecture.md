@@ -693,11 +693,14 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 - **A follower's read is asked for:** `TxnOptions.stale(within)`, read-only, still at or above the client's floor
   (N-12). Everything else goes to the leader.
 
-**Built so far** (slice 7, W4): shards replicate, elect, take over and copy their stores in simulation; no deployable
-runs more than one replica yet. A shard commits through the replication core. The sequencer sends a batch and goes on,
-with up to 8 out (`knowledge.replica.batches`), each decided against those before it. An answer of any kind waits for
-every batch sent before it. Work that needs a leader fails as `NotLeader` where there is none, which says whether a
-commit is in doubt.
+**Built so far** (slice 7, W5): a cluster of servers runs, one replica of the shard in each, formed and repaired by the
+server's own program while stopped ([building.md](building.md)). They elect, take over and copy their stores, over links
+of their own on which each side proves a shared key. The log says what every wait and failover was due to, and
+`Engine.replicas()` lists them. A client has to be given the leader's address: a follower refuses it.
+
+A shard commits through the replication core. The sequencer sends a batch and goes on, with up to 8 out
+(`knowledge.replica.batches`), each decided against those before it. An answer of any kind waits for every batch sent
+before it. Work that needs a leader fails as `NotLeader` where there is none, which says whether a commit is in doubt.
 
 ---
 
@@ -1267,8 +1270,8 @@ with its own plan in `docs/plans/`:
 | **M6** | M6: built-in authentication, roles, grants, row security, the engine privileges, a stored security audit (its A-1). Before slice 6, which needs its `COMMIT_PRIORITY` | [slice-M6-auth.md](plans/slice-M6-auth.md); ruled 2026-12-20, built by 2026-12-21 (§1, §4.4, §5.3, §12, §13, *As built in M6*). Its latency bound (A-21) was set 2026-12-21: a policy costs at most 1.5 times its absence |
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21, built by 2026-12-22 (§5.5, §6.4, §7.3 and §12.2, *As built in slice 6*). It closes the MVP. No bound is set on embedding (its P-16) |
 
-**Slice 7** is M8, replication: [slice-7-replication.md](plans/slice-7-replication.md), ruled 2026-12-22, its
-proof, file formats and replication core done.
+**Slice 7** is M8, replication: [slice-7-replication.md](plans/slice-7-replication.md), ruled 2026-12-22, built up to
+three servers that replicate and fail over (W5).
 
 **The MVP is built (2026-12-22).** Of what §6 and §7 design for one node, it closes without these, none of which has a
 slice:

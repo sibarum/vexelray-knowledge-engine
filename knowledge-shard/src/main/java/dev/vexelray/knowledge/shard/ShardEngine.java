@@ -19,6 +19,7 @@ import dev.vexelray.knowledge.txn.ShardSettings;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -181,6 +182,26 @@ public final class ShardEngine implements Engine {
     @Override
     public dev.vexelray.knowledge.api.security.Security security() {
         return new ShardSecurity(shard, role, this::used);
+    }
+
+    @Override
+    public dev.vexelray.knowledge.api.Replicas replicas() {
+        return () -> {
+            new ShardSecurity(shard, role, this::used).admin("list the replicas");
+            return replicas(shard.replication());
+        };
+    }
+
+    /** The replicas as the one that {@code r} is of knows them: if it does not lead, it knows only itself. */
+    static List<dev.vexelray.knowledge.api.ReplicaInfo> replicas(dev.vexelray.knowledge.txn.Replication r) {
+        List<dev.vexelray.knowledge.api.ReplicaInfo> all = new java.util.ArrayList<>();
+        all.add(new dev.vexelray.knowledge.api.ReplicaInfo(r.self(), r.leads(), r.term(), r.last(), 0, 0, false));
+        for (dev.vexelray.knowledge.txn.Replication.Follower f : r.followers()) {
+            all.add(new dev.vexelray.knowledge.api.ReplicaInfo(f.id(), false, r.term(), f.position(),
+                    Math.max(0, r.last() - f.position()), f.silent(), f.copying()));
+        }
+        all.sort(java.util.Comparator.comparingInt(dev.vexelray.knowledge.api.ReplicaInfo::number));
+        return List.copyOf(all);
     }
 
     @Override

@@ -229,6 +229,11 @@ public final class Shard implements AutoCloseable {
         sequencer.systemWriter(Sequencer.both(generator, audit));
         sequencer.applied(this::applied);
         sequencer.wakeups(() -> wakeup.wake(Step.SEQUENCER), this::published);
+        sequencer.leaseWaits(waited -> {
+            if (waited >= settings.replica().slowMillis()) {
+                replica.event(new ReplicaEvent.LeaseWait(waited));
+            }
+        });
         Leader l = new Leader(this, sequencer, generator);
         l.builder.recover();
         leader = l;
@@ -266,6 +271,34 @@ public final class Shard implements AutoCloseable {
         return replica.wakeAt();
     }
 
+    /** The replicas its store was formed as one of; {@code null} if it never was. */
+    public Replicas replicas() {
+        return store.replicas();
+    }
+
+    /** Where its replica stands: who leads, and what a leader knows of the others. */
+    public Replication replication() {
+        return replica.replication();
+    }
+
+    /**
+     * What happened to its replica since this was last asked: for whoever calls {@link #replicate}, who logs it. None
+     * for a shard with one replica.
+     */
+    public List<ReplicaEvent> replicaEvents() {
+        return replica.events();
+    }
+
+    /** How many bytes of log there are from record {@code index} on: what a replica that far has still to be sent. */
+    public long logBytesFrom(long index) throws IOException {
+        return store.logBytesFrom(index);
+    }
+
+    /** The longest the disk took to keep a write to the log since this was last asked, in microseconds. */
+    public long slowestForce() {
+        return replica.slowestForce();
+    }
+
     /** Whether this replica leads the shard, and takes reads and commits. */
     public boolean leads() {
         return leader != null;
@@ -282,11 +315,16 @@ public final class Shard implements AutoCloseable {
 
     /**
      * The applied watermark, for what is kept from the commits applied: all at or below it are, and none is still to
-     * come, from this leader or a later one. Without anybody reading, it stops at the lease.
+     * come, from this leader or a later one. Without anybody reading, it stops at the lease, or at the newest commit
+     * if that is later. On the leader it is never above what may be read: a batch being applied counts once it all is.
      */
     Timestamp watermark() {
         Leader l = leader;
-        return l == null ? newest : Timestamp.max(newest, l.sequencer.settledTo());
+        if (l == null) {
+            return newest;
+        }
+        Timestamp mayBeRead = l.sequencer.appliedWatermark();
+        return Timestamp.min(mayBeRead, Timestamp.max(newest, l.sequencer.settledTo()));
     }
 
     /** Where nothing at or below is still to be committed: what may be promised to a client. */
@@ -359,6 +397,10 @@ public final class Shard implements AutoCloseable {
             if (store.replicas() == null || store.replicas().members().size() == 1) {
                 throw new StoreCorruptedException("this store is not one of several replicas");
             }
+            if (store.replicas().self() == 0) {
+                throw new StoreCorruptedException("this store was formed as one of replicas "
+                        + store.replicas().members() + " and not told which");
+            }
             Shard shard = open(store, settings, wakeup, Timestamp.ZERO, maker);
             for (String step : Step.NAMES) {
                 wakeup.wake(step);
@@ -425,7 +467,7 @@ public final class Shard implements AutoCloseable {
     }
 
     /** A published batch, applied: onto the vector and coverage steps' lists; a catalog write may register a build. */
-    private void applied(List<CommitRecord> records, List<LogPosition> positions) {
+    void applied(List<CommitRecord> records, List<LogPosition> positions) {
         vectors.applied(records, positions);
         coverages.applied(records);
         feeds.applied(records, positions);
@@ -1744,6 +1786,18 @@ public final class Shard implements AutoCloseable {
         return security(hlc.now());
     }
 
+    /**
+     * The same as far as this replica has applied it, which any of them may tell and nobody is to rely on: the leader
+     * may be further, and another leader's may be other.
+     */
+    public SecurityCatalog.State knownSecurity() {
+        try {
+            return security.at(Timestamp.MAX);
+        } catch (IOException e) {
+            throw new EngineException("reading roles and grants", e);
+        }
+    }
+
     /** The table's owner and whether its row security is on, now. */
     public Optional<Catalog.Table> catalogTable(String name) {
         return schema(hlc.now()).table(name);
@@ -1807,6 +1861,12 @@ public final class Shard implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        Leader l = leader;
+        if (l != null) {
+            // Its steps have ended, so nothing would answer whoever still waits for one.
+            l.sequencer.stop("the shard was closed");
+            follow("the shard was closed");
+        }
         replica.close();
         store.close();
     }

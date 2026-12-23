@@ -17,6 +17,9 @@ import dev.vexelray.knowledge.api.Txn;
 import dev.vexelray.knowledge.api.TxnOptions;
 import dev.vexelray.knowledge.api.entity.Schema;
 import dev.vexelray.knowledge.wire.AskCoverage;
+import dev.vexelray.knowledge.wire.AskReplicas;
+import dev.vexelray.knowledge.wire.ReplicaList;
+import dev.vexelray.knowledge.wire.ReplicaSpec;
 import dev.vexelray.knowledge.wire.Began;
 import dev.vexelray.knowledge.wire.CoverageFound;
 import dev.vexelray.knowledge.wire.Describe;
@@ -252,6 +255,12 @@ public final class ClientEngine implements Engine {
     @Override
     public dev.vexelray.knowledge.api.security.Security security() {
         return new ClientSecurity(link, within, this::changed);
+    }
+
+    @Override
+    public dev.vexelray.knowledge.api.Replicas replicas() {
+        return () -> link.ask(ReplicaList.class, within, id -> new AskReplicas(id, within)).replicas().stream()
+                .map(ReplicaSpec::info).toList();
     }
 
     @Override

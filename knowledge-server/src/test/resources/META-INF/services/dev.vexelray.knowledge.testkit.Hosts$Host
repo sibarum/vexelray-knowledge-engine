@@ -1,2 +1,3 @@
 dev.vexelray.knowledge.server.DaemonHost
 dev.vexelray.knowledge.server.ClientHost
+dev.vexelray.knowledge.server.ReplicaHost

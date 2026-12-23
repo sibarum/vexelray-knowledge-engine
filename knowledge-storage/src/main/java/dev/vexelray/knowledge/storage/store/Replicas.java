@@ -15,7 +15,8 @@ import java.util.UUID;
  *
  * @param forming the forming's identity: replicas of different formings refuse each other
  * @param members every replica's number, rising
- * @param self    this one's
+ * @param self    this one's; 0 in a store formed and not yet given its number, which is not to be opened. So a copy of
+ *                its directory cannot run as the replica it was copied from
  */
 public record Replicas(UUID forming, List<Integer> members, int self) {
 
@@ -26,7 +27,7 @@ public record Replicas(UUID forming, List<Integer> members, int self) {
                 throw new IllegalArgumentException("replicas " + members);
             }
         }
-        if (forming == null || !members.contains(self)) {
+        if (forming == null || self != 0 && !members.contains(self)) {
             throw new IllegalArgumentException("replica " + self + " of " + members + ", formed as " + forming);
         }
     }

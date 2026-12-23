@@ -22,7 +22,8 @@ public final class Supervisor {
     public void status(ShardStatus status) {
         last = status;
         System.out.println("shard " + status.shard() + " " + status.state() + ", recovered to " + status.recoveredTo()
-                + ", generator " + status.generator());
+                + ", generator " + status.generator() + ", replica " + status.replica()
+                + (status.leads() ? " leads in term " : " follows in term ") + status.term());
     }
 
     @Subscribe

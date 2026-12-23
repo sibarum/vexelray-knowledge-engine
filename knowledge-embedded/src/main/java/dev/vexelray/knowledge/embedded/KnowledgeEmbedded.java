@@ -39,6 +39,7 @@ public final class KnowledgeEmbedded {
     private static final String DIR = "knowledge.dir";
     private static final String PLACEMENT = "spawn.shard.in";
     private static final String ADDRESS = "accept.clients.address";
+    private static final String PEERS = "accept.peers.address";
 
     private static final AtomicLong NEXT = new AtomicLong();
 
@@ -76,13 +77,15 @@ public final class KnowledgeEmbedded {
 
     /** {@link #start(Map)}, logged in with {@code credentials}, or as the owner if null. */
     public static Engine start(Map<String, String> settings, Credentials credentials) {
-        for (String own : List.of(PLACEMENT, ADDRESS)) {
+        for (String own : List.of(PLACEMENT, ADDRESS, PEERS)) {
             if (settings.containsKey(own)) {
                 throw new IllegalArgumentException(own + " is not an embedded engine's to set");
             }
         }
         String at = "local:knowledge-embedded-" + NEXT.incrementAndGet();
-        List<String> args = new ArrayList<>(List.of("--" + PLACEMENT + "=same", "--" + ADDRESS + "=" + at));
+        // No replica connects to an embedded engine, so the end for them opens no port either.
+        List<String> args = new ArrayList<>(List.of("--" + PLACEMENT + "=same", "--" + ADDRESS + "=" + at,
+                "--" + PEERS + "=" + at + "-peers"));
         settings.forEach((key, value) -> args.add("--" + key + "=" + value));
         Background server;
         try {

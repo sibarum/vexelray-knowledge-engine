@@ -131,8 +131,8 @@ final class GuardsTest {
                     Set.of("testkit", "raft", "auth", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage", "encoding", "time",
                             "api")),
             new Module("knowledge-shard-runtime", ShardStarter.class,
-                    Set.of("runtime", "auth", "wire", "shard", "exec", "query", "txn", "vector", "index", "expr", "storage",
-                            "encoding", "time", "api")),
+                    Set.of("runtime", "auth", "wire", "shard", "exec", "query", "txn", "raft", "vector", "index", "expr",
+                            "storage", "encoding", "time", "api")),
             new Module("knowledge-shard-replica", ShardReplica.class,
                     Set.of("replica", "runtime", "auth", "wire", "shard", "exec", "query", "txn", "vector", "index", "expr",
                             "storage", "encoding", "time", "api")),
@@ -428,6 +428,112 @@ final class GuardsTest {
         ConstantPool sequencer = ConstantPool.of(Sequencer.class);
         assertEquals(List.of(STORE + ".apply"), applies(ENGINE + "txn/Shard.class", sequencer));
         assertEquals(List.of(STORE + ".apply"), applies(ENGINE + "txn/ReplicaHelper.class", sequencer));
+    }
+
+    static final String PEER = "Ldev/vexelray/runtime/link/Peer;";
+    /** What asks which end a peer came by, and whether it has shown the key: {@code Replicator}'s own two. */
+    static final Set<String> ASKS = Set.of("link", "heard");
+
+    /**
+     * Slice 7's guard 3: the handlers in a class of a message between replicas that do not ask, before they call
+     * anything else with their peer, whether it is a replica's link. A runtime carries every message on every end it
+     * accepts at, so a client could send these.
+     */
+    static List<String> unasked(java.lang.classfile.ClassModel type) {
+        Set<String> between = new java.util.HashSet<>();
+        dev.vexelray.knowledge.wire.Wire.PEERS.forEach(c -> between.add(c.descriptorString()));
+        String own = type.thisClass().asInternalName();
+        List<String> found = new ArrayList<>();
+        for (java.lang.classfile.MethodModel m : type.methods()) {
+            List<String> takes = m.methodTypeSymbol().parameterList().stream().map(p -> p.descriptorString()).toList();
+            // Kept in the class file, and not for the program to see.
+            boolean hears = m.findAttribute(java.lang.classfile.Attributes.runtimeInvisibleAnnotations())
+                    .map(a -> a.annotations().stream().anyMatch(x -> x.className().stringValue()
+                            .equals("Ldev/vexelray/runtime/api/Subscribe;"))).orElse(false);
+            if (!hears || takes.isEmpty() || !between.contains(takes.getFirst())) {
+                continue;
+            }
+            boolean asked = false;
+            for (var e : m.code().orElseThrow()) {
+                if (e instanceof java.lang.classfile.instruction.InvokeInstruction i
+                        && i.typeSymbol().parameterList().stream().anyMatch(p -> p.descriptorString().equals(PEER))) {
+                    asked = i.owner().asInternalName().equals(own) && ASKS.contains(i.name().stringValue());
+                    break;
+                }
+            }
+            if (!takes.contains(PEER) || !asked) {
+                found.add(own.substring(own.lastIndexOf('/') + 1) + "." + m.methodName().stringValue());
+            }
+        }
+        return found;
+    }
+
+    static java.lang.classfile.ClassModel model(Class<?> type) {
+        try (java.io.InputStream in = type.getResourceAsStream(type.getName().substring(
+                type.getPackageName().length() + 1) + ".class")) {
+            return java.lang.classfile.ClassFile.of().parse(in.readAllBytes());
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    @Test
+    void slice7Guard3EveryHandlerOfAReplicasMessageAsksWhereItCameFrom() throws ClassNotFoundException {
+        List<String> found = new ArrayList<>();
+        int hearing = 0;
+        for (String file : ConstantPool.module(dev.vexelray.knowledge.runtime.Replicator.class).keySet()) {
+            Class<?> type = Class.forName(file.replace(".class", "").replace('/', '.'), false,
+                    getClass().getClassLoader());
+            found.addAll(unasked(model(type)));
+        }
+        for (java.lang.reflect.Method m : dev.vexelray.knowledge.runtime.Replicator.class.getDeclaredMethods()) {
+            if (m.getParameterCount() > 0 && dev.vexelray.knowledge.wire.Wire.PEERS.contains(m.getParameterTypes()[0])) {
+                hearing++;
+            }
+        }
+        assertEquals(List.of(), found);
+        assertEquals(dev.vexelray.knowledge.wire.Wire.PEERS.size(), hearing, "each of them has its handler, and was read");
+    }
+
+    /** Handlers that take what a client could send. */
+    static final class PlantedHandlers {
+        private final List<Object> heard = new ArrayList<>();
+
+        private Object link(dev.vexelray.runtime.link.Peer from) {
+            return from.end().equals("peers") ? from : null;
+        }
+
+        @dev.vexelray.runtime.api.Subscribe
+        public void asks(dev.vexelray.knowledge.wire.PeerPing p, dev.vexelray.runtime.link.Peer from) {
+            if (link(from) != null) {
+                heard.add(p);
+            }
+        }
+
+        @dev.vexelray.runtime.api.Subscribe
+        public void doesNot(dev.vexelray.knowledge.wire.PeerAppend a, dev.vexelray.runtime.link.Peer from) {
+            heard.add(a);
+        }
+
+        @dev.vexelray.runtime.api.Subscribe
+        public void cannot(dev.vexelray.knowledge.wire.PeerVoted v) {
+            heard.add(v);
+        }
+    }
+
+    @Test
+    void slice7Guard3SeesAHandlerThatDoesNotAsk() {
+        assertEquals(List.of("GuardsTest$PlantedHandlers.cannot", "GuardsTest$PlantedHandlers.doesNot"),
+                unasked(model(PlantedHandlers.class)).stream().sorted().toList());
+    }
+
+    /** What the ends between replicas do not list is dropped as it is sent, so they list all of it. */
+    @Test
+    void theReplicasLinksCarryEveryMessageBetweenThem() {
+        java.util.Collection<String> listed = ConstantPool.module(dev.vexelray.knowledge.replica.ShardReplica.class)
+                .get("dev/vexelray/knowledge/replica/ShardReplica.class").utf8();
+        assertEquals(List.of(), dev.vexelray.knowledge.wire.Wire.PEERS.stream()
+                .filter(c -> !listed.contains(c.descriptorString())).toList());
     }
 
     static List<String> compat(ConstantPool pool) {

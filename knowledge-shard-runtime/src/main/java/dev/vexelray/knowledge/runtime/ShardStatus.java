@@ -4,6 +4,7 @@ import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.runtime.api.TopicKind;
 import sibarum.atchung.Topic;
 import sibarum.intrabuf.Compat;
+import sibarum.intrabuf.annotation.Field;
 import sibarum.intrabuf.annotation.IntrabufMessage;
 
 /**
@@ -17,9 +18,13 @@ import sibarum.intrabuf.annotation.IntrabufMessage;
  * @param recoveredLogical its logical part
  * @param generator        the shard's ID generator id
  * @param state            {@link #OPEN} or {@link #CLOSING}
+ * @param replica          which of the shard's replicas it is (slice 7): 1 if there is only one; 0 from an older build
+ * @param leads            whether it leads the shard, and serves reads and commits
+ * @param term             the term it is in, which rises with each election
  */
-@IntrabufMessage(name = "knowledge.ShardStatus", compat = Compat.FULL)
-public record ShardStatus(String shard, long recoveredWall, int recoveredLogical, int generator, String state) {
+@IntrabufMessage(name = "knowledge.ShardStatus", minor = 1, compat = Compat.FULL)
+public record ShardStatus(String shard, long recoveredWall, int recoveredLogical, int generator, String state,
+                          @Field(since = 1) int replica, @Field(since = 1) boolean leads, @Field(since = 1) long term) {
 
     @TopicKind(TopicKind.Kind.KEYED_STATE)
     public static final Topic<ShardStatus> TOPIC = Topic.state(ShardStatus.class, ShardStatus::shard);

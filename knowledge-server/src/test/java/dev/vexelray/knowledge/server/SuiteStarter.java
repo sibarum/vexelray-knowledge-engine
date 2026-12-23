@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.server;
 
+import dev.vexelray.knowledge.runtime.WhenReplaced;
 import dev.vexelray.knowledge.storage.io.FileIO;
 import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.runtime.api.Configuration;
@@ -45,6 +46,12 @@ public final class SuiteStarter {
             throw new IllegalStateException("nothing was handed to the suite's shard under '" + key + "'");
         }
         return h;
+    }
+
+    /** This process holds other replicas too, so it does not end with one: the test stops it, and starts it again. */
+    @Provides
+    public WhenReplaced whenReplaced() {
+        return why -> { };
     }
 
     @Provides

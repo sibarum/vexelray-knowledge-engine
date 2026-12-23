@@ -170,6 +170,7 @@ final class Samples {
                 new EndPriority(1, 500, 7),
                 new TakeWork(1, 500, "bio@v1", 32),
                 new AskCoverage(1, 500, "bio@v1"),
+                new AskReplicas(1, 500),
                 new Challenge(1, "r=rOprNGfwEbeRWgbNEkqOxyz,s=AAAA,i=4096"),
                 new Welcome(1, "ada", "v=AAAA"),
                 new Done(1),
@@ -197,7 +198,23 @@ final class Samples {
                 new PriorityList(1, List.of(new PrioritySpec(7, "ada", s, s, 3, 400)), true),
                 new WorkList(1, List.of(Specs.work(new dev.vexelray.knowledge.api.vector.EmbedWork("member", ID, ROW, -7),
                         ALL_TYPES))),
-                new CoverageFound(1, "bio@v1", s, s, 3, true));
+                new CoverageFound(1, "bio@v1", s, s, 3, true),
+                new ReplicaList(1, List.of(new ReplicaSpec(1, true, 4, 900, 0, 0, false),
+                        new ReplicaSpec(2, false, 4, 7, 893, 120, true))),
+                new PeerHello(1, 5, -6, 2, new byte[]{1, 2, 3}),
+                new PeerChallenge(2, 5, -6, 1, new byte[]{4, 5}, new byte[]{6}),
+                new PeerProof(3, new byte[]{7, 8}),
+                new PeerAskVote(4, 1, 2, 9, true, 100, 8),
+                new PeerVoted(5, 2, 1, 9, true, true),
+                new PeerAppend(6, 1, 2, 9, 100, 8, 99, List.of(new PeerEntry(9, 1, new byte[]{1}),
+                        new PeerEntry(9, 2, new byte[0]))),
+                new PeerAppended(7, 2, 1, 9, true, 100, 102),
+                new PeerStandNow(8, 1, 2, 9),
+                new PeerOffer(9, 1, 2, 77, 90, 8, 1_000, 2, List.of(10L, 4_000_000_000L)),
+                new PeerAskPiece(10, 2, 1, 77, 1, 1 << 20),
+                new PeerPiece(11, 1, 2, 77, 1, 1 << 20, new byte[]{9, 9}),
+                new PeerPing(12, 123_456),
+                new PeerPong(13, 123_456, 1_000_000, 400, 0));
     }
 
     /** Whether two values are the same, field by field, arrays by content: records compare arrays by identity. */

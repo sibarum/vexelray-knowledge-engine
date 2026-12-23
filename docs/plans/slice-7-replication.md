@@ -1,7 +1,7 @@
 # Slice 7: replication
 
 Status: **ruled 2026-12-22.** The author ruled on N-3, N-4 and N-7, asked for N-10, N-13 and N-19, and accepted the rest
-as recommended. W0 to W4 are done (§13).
+as recommended. W0 to W5 are done (§13).
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -638,3 +638,59 @@ are in architecture.md.
   with faults reads them there. That belongs with followers' reads (W9).
 - **Left to W5:** the daemon, the links, and the log's lines. What the audit has queued when the lead is lost stays
   queued until this replica leads again.
+
+### W5: three replicas on daemons (done 2026-12-23)
+
+- **A cluster runs.** The tool forms a directory, each copy of it is given its number, and three servers started on them
+  link, elect a leader and serve. [building.md](../building.md) says how. Clients still have to be sent to the leader by
+  whoever configures them: a port that only the leader opens is W7.
+- **`Replicator`** is one more daemon of the shard's runtime. It steps the replica, sends what the step says and hands it
+  what arrives. A single node has it too, and it does nothing there.
+- **Links between replicas** have an end of their own (`accept.peers.address`), and each replica connects to those with
+  a lower number (`connect.below.addresses`, the runtime's G1). Both sides prove `knowledge.replica.key.file` before
+  anything else is heard, by an HMAC over the forming, both numbers and both nonces. A client is refused at that end, and
+  nothing a replica says is heard at the clients'.
+- **A follower serves no client yet:** a login there is refused, and says so. Followers' sessions are W9.
+- **The first admin** is made by whichever replica leads. `knowledge.auth.init.file` may be given to all of them, and
+  with `knowledge.auth.init.consume` each deletes its own once it knows of an admin.
+- **After a copy of the store** the replica's process ends with status 70 and is started again by its server, as after
+  any failure of the shard. `WhenReplaced` lets a test do otherwise.
+- **`Engine.replicas()`** lists them to an `ADMIN`: which leads, how far each is behind, how long it has been silent.
+- **The tool** (`--replicas=show`, `form`, `adopt`) is the server's own program. `form` wants to see a majority of the old
+  replicas and none further along than the one it forms from, or `--accept-loss`. It refuses a directory in use.
+- **Settings named here,** with W4's values: `knowledge.replica.keep` (1 GiB), `.heartbeat` (100 ms), `.election` (1 s) and
+  `.slow` (100 ms).
+- **The log** has every line of §6.8 but the sessions', which waits for W6. A failover is a warning, not information, or
+  a console in the default mode would not show it.
+- **Shown by:**
+  - the engine's suites on three replicas (`suites-on-three-replicas`), beside the other ways they run. Two cases that
+    open the store alone are skipped there;
+  - `FormTest`: item 7, and a new database formed from nothing, listening on TCP with its first admin;
+  - `LoggedTest` and `ReplicaLogTest`: item 13;
+  - `PeerKeyTest`: what a proof is good for, and which stores may not start;
+  - guard 3 (§9), red on a planted class;
+  - `DifferentialTest`, run by hand, since the sequencer was touched.
+- **Planted faults,** by hand: any proof accepted, messages heard over a link that proved nothing, and the handshake
+  begun at the clients' end. Each turns `LoggedTest` red. The last did not at first, and the test was made sharper.
+- **Real processes, by hand only:** three servers on loopback were formed, started, and the leader's shard killed.
+  Another led 1.3 s after the leader was last heard, and the killed one came back as a follower. No test does this
+  before W7.
+- **That run found what no test had.** A replica that listened on TCP did not start at all: it looked for an admin's
+  password, which only a leader can read. Then one given an init file ended as soon as it looked again. The suites had
+  missed both, as they listen in-VM. `FormTest` now listens on TCP.
+- **Also found:** a commit submitted while a shard shuts down was never answered, and its caller waited 30 s. Closing now
+  refuses what is queued at once (`LeadTest`).
+- **A valid micro-commit could be refused,** since W3 or W4, on a single node too. While a batch was being applied, the
+  watermark that coverage and feeds go by was for a moment above what may be read, and a commit validated at it was told
+  so. Nothing wrong was read or written. `EmbedRaceTest` met it once, in a full build; `LeadTest` now does every time.
+- **Micro-commits could be refused after a link came back,** since slice 5. The runtime holds what is sent once a link
+  has failed, and the client, hearing of it a little later, sends the same again. The server counted both copies as in
+  flight, so a client using all it may (1,000) was refused some. A copy of one in flight now takes no room and gets its
+  answer (`ResentStreamTest`). `LostStreamTest` met it once, in a full build.
+- **To know when tuning `keep`:** the five minutes a changefeed may be behind (`knowledge.feed.window`) hold the log as
+  well. A follower needs a copy only once it is past both.
+- **Not explained:** one suite, `CoveringTest`, took 35 s in one early run and never again. Another build was running on
+  the machine at the time, which is the likely cause but was not shown to be.
+- **For `vexelray-runtime` (G6, proposed):** a server restarts its shard three times in its life, and the count never goes
+  back. Every copy of the store uses one, so a server that runs for months can run out. With `--spawn.shard.in=same`
+  there is no child to restart, and a copy ends the server. A count that refills after a while of running well would do.

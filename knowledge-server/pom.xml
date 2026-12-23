@@ -113,6 +113,58 @@
                             </includes>
                         </configuration>
                     </execution>
+                    <!-- Slice 7 plan W5: the same suites as the daemons', each engine that of the leader of three
+                         replicas, linked in this JVM (ReplicaHost): every commit waits for two disks. -->
+                    <execution>
+                        <id>suites-on-three-replicas</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <knowledge.host>ReplicaHost</knowledge.host>
+                            </systemPropertyVariables>
+                            <dependenciesToScan>
+                                <dependency>dev.vexelray.knowledge:knowledge-testkit:test-jar:tests</dependency>
+                            </dependenciesToScan>
+                            <includes>
+                                <include>dev/vexelray/knowledge/testkit/AnomalyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/ClaimTest</include>
+                                <include>dev/vexelray/knowledge/testkit/PriorityHistoryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/BuildTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EdgeTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EmbeddingTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EmbedRaceTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EmbedWorkTest</include>
+                                <include>dev/vexelray/knowledge/testkit/CoveringTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EmbedderTest</include>
+                                <include>dev/vexelray/knowledge/testkit/UpgradeTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EngineTest</include>
+                                <include>dev/vexelray/knowledge/testkit/EntityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/FeedTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GraphFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GraphTest</include>
+                                <include>dev/vexelray/knowledge/testkit/GrantTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HierarchyTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HistoryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/HopTest</include>
+                                <include>dev/vexelray/knowledge/testkit/PrivilegeTest</include>
+                                <include>dev/vexelray/knowledge/testkit/AuditTest</include>
+                                <include>dev/vexelray/knowledge/testkit/IndexTest</include>
+                                <include>dev/vexelray/knowledge/testkit/IntegrityTest</include>
+                                <include>dev/vexelray/knowledge/testkit/QueryFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/QueryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/ReachTest</include>
+                                <include>dev/vexelray/knowledge/testkit/RegistrationTest</include>
+                                <include>dev/vexelray/knowledge/testkit/TypedTraversalTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorFuzzTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorIndexPluginTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorQueryTest</include>
+                                <include>dev/vexelray/knowledge/testkit/VectorTest</include>
+                            </includes>
+                        </configuration>
+                    </execution>
                     <!-- Slice 5 plan W2, §1 item 2: the same suites a third time, each engine a ClientEngine
                          linked in the JVM to a runtime holding the shard (ClientHost). Tests that force the
                          planner's choice or read the shard's counters need the engine in process, and are

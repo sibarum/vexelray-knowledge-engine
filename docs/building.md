@@ -48,6 +48,31 @@ unless `--knowledge.listen.plaintext=true` accepts that.
 `--spawn.shard.in=same` runs the shard in the server's JVM instead of a child process. Addresses are
 `tcp:<host>:<port>`, `uds:<path>` or `local:<name>` (in-VM).
 
+**As a cluster** (slice 7, being built: a client has to be given the address of the server whose replica leads). Each
+server runs one replica. While they are stopped, one directory is formed, copied to every machine, and each copy is given
+its number:
+
+```
+knowledge-server --replicas=form --knowledge.dir=data --members=1,2,3 --new      # without --new: from a store that exists
+knowledge-server --replicas=adopt --knowledge.dir=data --self=2                  # on each machine, with its own number
+```
+
+Each is then started with a key of 32 characters or more, the same in all of them, and the addresses of those with a
+lower number. This is the third:
+
+```
+knowledge-server --knowledge.dir=data --accept.clients.address=tcp:127.0.0.1:7403 \
+    --knowledge.replica.key.file=replicas.key --accept.peers.address=tcp:127.0.0.1:7503 \
+    --connect.below.addresses=tcp:127.0.0.1:7501,tcp:127.0.0.1:7502
+```
+
+The first admin is made as for one server, by giving any of them, or all, a `knowledge.auth.init.file`: the name on its
+first line, the password on its second.
+
+**To replace a disk,** stop every replica. Run `--replicas=show` on the directories that are left, and `form` on the one
+furthest along, with the others' lines as `--of=`. Copy and `adopt` as above. It says what is missing if it cannot be
+sure that nothing acknowledged is lost. A server whose directory was emptied refuses to start, and says this.
+
 **As a client:**
 
 ```java
@@ -88,7 +113,7 @@ The full table is [architecture.md §14](architecture.md#14-module-layout).
 
 | Module | Contents |
 |---|---|
-| `knowledge-shard-runtime` | The shard's step daemons, `Sessions`, `Feeds`, status |
+| `knowledge-shard-runtime` | The shard's step daemons, `Replicator`, `Sessions`, `Feeds`, status |
 | `knowledge-shard-replica` | The shard-replica runtime's entry |
 | `knowledge-wire` | The protocol's intrabuf records |
 | `knowledge-client` | The client runtime and `ClientEngine`; it names no server code |
@@ -100,7 +125,7 @@ The full table is [architecture.md §14](architecture.md#14-module-layout).
 | Module | Contents |
 |---|---|
 | `knowledge-embedded` | `KnowledgeEmbedded`: a server and its client in one JVM |
-| `knowledge-server` | The server runtime and its entry |
+| `knowledge-server` | The server runtime and its entry, and the tool that forms replicas |
 | `knowledge-workload` | The native binaries and their tests |
 | `knowledge-architecture` | Architecture guards: layering, no reflection, no threads in libraries, wire record compatibility |
 
@@ -118,8 +143,8 @@ The full table is [architecture.md §14](architecture.md#14-module-layout).
 | Lost links | Links cut at random under streams and transactions: every commit applied exactly once |
 | Native | The acceptance workload, the server and the client binaries, with empty reachability config; the crypto's known answers |
 
-The shared suites run three ways: on stepped objects, on daemons, and through a client over a link (in-VM, and one
-over loopback TCP).
+The shared suites run four ways: on stepped objects, on daemons, on three replicas, and through a client over a link
+(in-VM, and one over loopback TCP).
 
 ## Proofs
 

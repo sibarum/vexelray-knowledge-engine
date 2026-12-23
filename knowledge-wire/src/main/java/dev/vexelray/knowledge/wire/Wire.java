@@ -39,13 +39,23 @@ public final class Wire {
             Unembed.class, Vector.class, SpaceAt.class, Query.class, Explain.class, NextPage.class, CloseCursor.class, Commit.class,
             Abandon.class, Alter.class, Register.class, Describe.class, Ids.class, Subscribe.class, Unsubscribe.class,
             Stream.class, Reparent.class, Snapshot.class, Settle.class, Hello.class, Proof.class, Secure.class,
-            Inspect.class, ReadAudit.class, Priorities.class, EndPriority.class, TakeWork.class, AskCoverage.class);
+            Inspect.class, ReadAudit.class, Priorities.class, EndPriority.class, TakeWork.class, AskCoverage.class,
+            AskReplicas.class);
 
     /** What a server sends: replies, each naming its request, and feed records. FULL (C-15). */
     public static final List<Class<? extends Record>> DOWN = List.of(Challenge.class, Welcome.class, Done.class,
             Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class, Ended.class,
             Described.class, IdBlock.class, Streamed.class, Refused.class, Changes.class, Watermark.class, FeedLost.class,
-            Inspected.class, Audited.class, PriorityList.class, WorkList.class, CoverageFound.class);
+            Inspected.class, Audited.class, PriorityList.class, WorkList.class, CoverageFound.class,
+            ReplicaList.class);
+
+    /**
+     * What the replicas of a shard say to each other, both ways, on an end of their own (slice 7 plan N-14). FULL, so
+     * that they can be brought to another build one at a time.
+     */
+    public static final List<Class<? extends Record>> PEERS = List.of(PeerHello.class, PeerChallenge.class,
+            PeerProof.class, PeerAskVote.class, PeerVoted.class, PeerAppend.class, PeerAppended.class,
+            PeerStandNow.class, PeerOffer.class, PeerAskPiece.class, PeerPiece.class, PeerPing.class, PeerPong.class);
 
     private Wire() {
     }

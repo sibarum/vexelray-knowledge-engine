@@ -91,6 +91,9 @@ public interface Engine extends AutoCloseable {
      */
     dev.vexelray.knowledge.api.security.Security security();
 
+    /** The shard's replicas, for an administrator (slice 7). */
+    Replicas replicas();
+
     /** The table's definition now, if it exists. */
     Optional<TableDef> table(String name);
 

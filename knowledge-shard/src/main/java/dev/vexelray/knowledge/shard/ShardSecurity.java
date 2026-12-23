@@ -155,7 +155,7 @@ final class ShardSecurity implements Security {
         return shard.endPriority(id, role);
     }
 
-    private void admin(String what) {
+    void admin(String what) {
         if (!role.equals(Role.OWNER) && !shard.access(role).admin()) {
             throw shard.access(role).denied(what + ": it needs ADMIN");
         }

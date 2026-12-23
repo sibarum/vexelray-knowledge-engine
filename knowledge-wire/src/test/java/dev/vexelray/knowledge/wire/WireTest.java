@@ -77,6 +77,7 @@ final class WireTest {
         List<Class<?>> sampled = Samples.messages().stream().<Class<?>>map(Record::getClass).toList();
         List<Class<?>> listed = new ArrayList<>(Wire.UP);
         listed.addAll(Wire.DOWN);
+        listed.addAll(Wire.PEERS);
         assertEquals(listed, sampled);
     }
 
@@ -86,9 +87,11 @@ final class WireTest {
             assertEquals(Compat.BACKWARD, schema(c).compat(), c.getSimpleName());
             assertTrue(schema(c).name().equals("knowledge.wire." + c.getSimpleName()), schema(c).name());
         }
-        for (Class<?> c : Wire.DOWN) {
-            assertEquals(Compat.FULL, schema(c).compat(), c.getSimpleName());
-            assertTrue(schema(c).name().equals("knowledge.wire." + c.getSimpleName()), schema(c).name());
+        for (List<Class<? extends Record>> both : List.of(Wire.DOWN, Wire.PEERS)) {
+            for (Class<?> c : both) {
+                assertEquals(Compat.FULL, schema(c).compat(), c.getSimpleName());
+                assertTrue(schema(c).name().equals("knowledge.wire." + c.getSimpleName()), schema(c).name());
+            }
         }
     }
 
@@ -98,6 +101,7 @@ final class WireTest {
         Path classes = Path.of("target", "classes", "dev", "vexelray", "knowledge", "wire");
         Set<Class<?>> listed = new HashSet<>(Wire.UP);
         listed.addAll(Wire.DOWN);
+        listed.addAll(Wire.PEERS);
         int seen = 0;
         try (Stream<Path> files = Files.list(classes)) {
             for (Path f : files.filter(p -> p.toString().endsWith("Intrabuf.class")).toList()) {
@@ -111,7 +115,7 @@ final class WireTest {
                 seen++;
                 boolean crosses = Stream.of(record.getFields()).anyMatch(x -> x.getName().equals("TOPIC"));
                 if (crosses) {
-                    assertTrue(listed.contains(record), simple + " has a topic but is not in Wire.UP or Wire.DOWN");
+                    assertTrue(listed.contains(record), simple + " has a topic but is not in Wire.UP, DOWN or PEERS");
                 } else {
                     assertEquals(Compat.FULL, schema(record).compat(), simple + " is part of requests and replies");
                 }

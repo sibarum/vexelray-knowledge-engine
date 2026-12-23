@@ -89,6 +89,10 @@ public final class ShardStarter {
                                   @Setting(value = "knowledge.embed.inflight", def = "256") int embedInflight,
                                   @Setting(value = "knowledge.replica.lease", def = "3s") String replicaLease,
                                   @Setting(value = "knowledge.replica.batches", def = "8") int replicaBatches,
+                                  @Setting(value = "knowledge.replica.keep", def = "1073741824") long replicaKeep,
+                                  @Setting(value = "knowledge.replica.heartbeat", def = "100ms") String replicaHeartbeat,
+                                  @Setting(value = "knowledge.replica.election", def = "1s") String replicaElection,
+                                  @Setting(value = "knowledge.replica.slow", def = "100ms") String replicaSlow,
                                   All<IndexPlugin> indexes) {
         ShardSettings d = ShardSettings.defaults();
         LogConfig log = new LogConfig(logBytes, StoreConfig.DEFAULT.log().maxRecordBytes());
@@ -101,7 +105,9 @@ public final class ShardStarter {
                 new FeedSettings(Durations.micros(feedWindow), feedBuffer), auditSettings(auditRetention, auditPrivileges),
                 new PrioritySettings(priorityRows, priorityMax, Durations.micros(priorityAge)),
                 new EmbedSettings(embedPending, Durations.micros(embedLease), embedInflight),
-                new ReplicaSettings(Durations.micros(replicaLease), replicaBatches))
+                new ReplicaSettings(Durations.micros(replicaLease), replicaBatches, replicaKeep,
+                        Durations.parse(replicaHeartbeat).toMillis(), Durations.parse(replicaElection).toMillis(),
+                        2 * Durations.parse(replicaElection).toMillis(), Durations.parse(replicaSlow).toMillis()))
                 .withIndexes(indexes.list());
     }
 
@@ -131,11 +137,26 @@ public final class ShardStarter {
     }
 
     /**
-     * The shard in its files, opened and recovered here, before any daemon is built (R-8). Its opening wakes every
-     * step, before any daemon hears, so each daemon calls its step once as it starts.
+     * Holds the shard's directory while this runtime runs, against a second server and the tool that forms replicas
+     * (slice 7 plan §6.5). Files that are not in a directory of their own have nothing to hold.
      */
     @Provides
-    public Shard shard(FileIO files, ShardSettings settings, Wakeup wakeup) {
+    public StoreLock lock(FileIO files) {
+        try {
+            return new StoreLock(files instanceof DirectoryFileIO d ? d.lock() : () -> { });
+        } catch (IOException e) {
+            throw new UncheckedIOException("could not take the shard's directory", e);
+        }
+    }
+
+    /**
+     * The shard in its files, opened and recovered here, before any daemon is built (R-8). Its opening wakes every
+     * step, before any daemon hears, so each daemon calls its step once as it starts. A default: a runtime whose shard
+     * may be one of several replicas lists {@link ReplicaStarter}, which opens it as that.
+     */
+    @Provides
+    @Default
+    public Shard shard(FileIO files, ShardSettings settings, Wakeup wakeup, StoreLock lock) {
         try {
             return Shard.open(files, settings, wakeup);
         } catch (IOException e) {

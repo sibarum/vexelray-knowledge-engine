@@ -81,6 +81,11 @@ public final class Hosts {
         return HOST == null ? ShardEngine.open(io, settings, driver) : HOST.open(io, settings);
     }
 
+    /** Skips a test that opens the suite's files itself, where they are one of several replicas' (slice 7). */
+    public static void opensAlone() {
+        Assumptions.assumeTrue(!name().equals("ReplicaHost"), "opens a store by itself, which here is one of three");
+    }
+
     /**
      * An engine over {@code owner}'s shard acting as {@code role}, a role that may log in (M6): through the host, so a
      * suite checks grants over a link as it does in process. It is closed with {@code owner}.

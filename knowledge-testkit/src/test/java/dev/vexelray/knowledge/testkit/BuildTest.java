@@ -180,6 +180,7 @@ final class BuildTest {
 
     @Test
     void aBuildingIndexIsNotReadUntilItIsPublic() throws IOException {
+        Hosts.opensAlone();
         FaultyFileIO io = new FaultyFileIO();
         try (Engine setup = open(io)) {
             setup.ddl(Ddl.createTable(ITEM));
@@ -315,6 +316,7 @@ final class BuildTest {
     @Test
     void aCrashDuringABuildResumesItOrLeavesTheTableAsItWas() throws Exception {
         int resumed = 0;
+        Hosts.opensAlone();
         for (int seed = 0; seed < 16; seed++) {             // each reopen waits out max_offset
             Random r = new Random(seed);
             FaultyFileIO io = new FaultyFileIO();

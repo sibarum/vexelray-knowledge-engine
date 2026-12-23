@@ -426,6 +426,12 @@ final class ClusterTest {
                 List<PeerMessage> heard = List.copyOf(n.inbox);
                 n.inbox.clear();
                 boolean goesOn = n.shard.replicate(heard);
+                for (ReplicaEvent e : n.shard.replicaEvents()) {
+                    if (e instanceof ReplicaEvent.Leads l && Math.min(Math.min(l.noticing(), l.electing()),
+                            Math.min(l.applying(), Math.min(l.lease(), l.opening()))) < 0) {
+                        throw new AssertionError("a takeover in less than no time: " + l);
+                    }
+                }
                 if (!goesOn) {
                     tally.copies++;
                     long had = n.shard.store.appliedIndex();

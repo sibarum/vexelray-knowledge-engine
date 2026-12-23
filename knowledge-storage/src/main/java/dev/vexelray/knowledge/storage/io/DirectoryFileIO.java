@@ -1,9 +1,12 @@
 package dev.vexelray.knowledge.storage.io;
 
+import java.io.Closeable;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -39,6 +42,30 @@ public final class DirectoryFileIO implements FileIO {
     /** The directory. */
     public Path directory() {
         return dir;
+    }
+
+    /** The file {@link #lock} holds. */
+    public static final String LOCK = "LOCK";
+
+    /**
+     * Takes the directory for one user at a time, until what this returns is closed or the process ends: the server
+     * while it runs, or the tool that forms replicas, which must not change a store in use.
+     *
+     * @throws IOException if another has it
+     */
+    public Closeable lock() throws IOException {
+        FileChannel c = FileChannel.open(path(LOCK), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        FileLock lock;
+        try {
+            lock = c.tryLock();
+        } catch (OverlappingFileLockException e) {
+            lock = null;                        // held in this very process
+        }
+        if (lock == null) {
+            c.close();
+            throw new IOException("the directory " + dir + " is in use: a server is running on it");
+        }
+        return c;                               // which lets go of the lock as it closes
     }
 
     /** Whether {@link #syncDirectory()} forces the directory on this platform. */

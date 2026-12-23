@@ -329,6 +329,21 @@ public final class VersionStore implements Closeable {
         Manifest.read(io).withReplicas(replicas).write(io);
     }
 
+    /** Whether {@code io} holds no store: neither a manifest nor any log or segment. */
+    public static boolean isEmpty(FileIO io) throws IOException {
+        for (String name : io.list()) {
+            if (name.equals(Manifest.NAME) || LogFormat.segmentNumber(name) >= 0 || SegmentFile.number(name) > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The replicas the closed store in {@code io} is one of; {@code null} if it was never formed. */
+    public static Replicas replicas(FileIO io) throws IOException {
+        return Manifest.read(io).replicas();
+    }
+
     /** The replicas this store is one of; {@code null} if it was never formed. */
     public synchronized Replicas replicas() {
         return manifest.replicas();
@@ -533,6 +548,18 @@ public final class VersionStore implements Closeable {
             first = present.get(i);
         }
         return first;
+    }
+
+    /** How many bytes of log there are from the segment that has record {@code index} on. */
+    public long logBytesFrom(long index) throws IOException {
+        long from = segmentOf(index);
+        long total = 0;
+        for (long s : logSegments()) {
+            if (s >= from) {
+                total += io.size(LogFormat.segmentName(s));
+            }
+        }
+        return total;
     }
 
     /** Keeps the log from {@code segment} on for the other replicas, beside whatever else needs it. Never falls. */

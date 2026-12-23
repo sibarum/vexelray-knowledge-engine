@@ -324,6 +324,7 @@ public final class Sequencer {
     private final Claims claims = new Claims();
     /** Whether anyone holds claims: set under the lock, read without it, so that writes cost nothing while nobody does. */
     private volatile boolean claiming;
+    private volatile java.util.function.LongConsumer leaseWaits = millis -> { };
     /** Owners whose release is queued: their claims refuse nothing more before a commit is judged. */
     private final java.util.Set<Long> ending = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** Whether claims were released since the last batch was sent; the step's own. */
@@ -1158,6 +1159,11 @@ public final class Sequencer {
         }
     }
 
+    /** Tells {@code waits} of each read that waited for a lease, on its thread, and for how many milliseconds. */
+    void leaseWaits(java.util.function.LongConsumer waits) {
+        leaseWaits = waits;
+    }
+
     /** The end of the lease that reads are served under. */
     Timestamp lease() {
         return lease;
@@ -1223,6 +1229,7 @@ public final class Sequencer {
     private void await(CommitRequest.ReadItem item, Timestamp at, long timeout, TimeUnit unit)
             throws InterruptedException, TimeoutException {
         long nanos = unit.toNanos(timeout);
+        long unleased = 0;                      // how long only the lease was short
         lock.lock();
         try {
             if (at.isAfter(clock.current())) {
@@ -1238,13 +1245,19 @@ public final class Sequencer {
                             ? "the lease reaches only " + lease + ", and its renewal has not been committed"
                             : "the commits at or below " + at + " have not all been applied");
                 }
-                nanos = published.awaitNanos(nanos);
+                boolean tooShort = at.isAfter(lease);
+                long left = published.awaitNanos(nanos);
+                unleased += tooShort ? nanos - left : 0;
+                nanos = left;
             }
             if (item != null) {
                 record(item, at);
             }
         } finally {
             lock.unlock();
+            if (unleased > 0) {
+                leaseWaits.accept(unleased / 1_000_000);
+            }
         }
     }
 

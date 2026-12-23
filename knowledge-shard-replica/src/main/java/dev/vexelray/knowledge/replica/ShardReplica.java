@@ -1,8 +1,24 @@
 package dev.vexelray.knowledge.replica;
 
+import dev.vexelray.knowledge.runtime.ReplicaStarter;
+import dev.vexelray.knowledge.runtime.Replicator;
 import dev.vexelray.knowledge.runtime.SessionsStarter;
 import dev.vexelray.knowledge.runtime.ShardStarter;
+import dev.vexelray.knowledge.wire.PeerAppend;
+import dev.vexelray.knowledge.wire.PeerAppended;
+import dev.vexelray.knowledge.wire.PeerAskPiece;
+import dev.vexelray.knowledge.wire.PeerAskVote;
+import dev.vexelray.knowledge.wire.PeerChallenge;
+import dev.vexelray.knowledge.wire.PeerHello;
+import dev.vexelray.knowledge.wire.PeerOffer;
+import dev.vexelray.knowledge.wire.PeerPiece;
+import dev.vexelray.knowledge.wire.PeerPing;
+import dev.vexelray.knowledge.wire.PeerPong;
+import dev.vexelray.knowledge.wire.PeerProof;
+import dev.vexelray.knowledge.wire.PeerStandNow;
+import dev.vexelray.knowledge.wire.PeerVoted;
 import dev.vexelray.runtime.api.Accept;
+import dev.vexelray.runtime.api.Connect;
 import dev.vexelray.runtime.api.Spawn;
 import dev.vexelray.runtime.api.VexelRuntime;
 import dev.vexelray.runtime.host.Headless;
@@ -18,9 +34,21 @@ import dev.vexelray.runtime.host.Headless;
  * {@code clients}, listening at the setting {@code accept.clients.address} ({@code tcp:<host>:<port>},
  * {@code uds:<path>} or {@code local:<name>}). Given to the server, the setting reaches the shard it spawns. Without
  * it the end listens on loopback TCP at a port the system picks, and logs which.
+ *
+ * <p>Its shard may be one of several replicas (slice 7 plan §6.5), if its store was formed as one: {@link ReplicaStarter}.
+ * Then {@code accept.peers.address} is where the replicas with higher numbers reach it, {@code connect.below.addresses}
+ * are those of the ones with lower numbers, and {@code knowledge.replica.key.file} is the key they share.
  */
-@VexelRuntime(name = "shard", starters = {ShardStarter.class, SessionsStarter.class})
+@VexelRuntime(name = "shard", starters = {ShardStarter.class, ReplicaStarter.class, SessionsStarter.class})
 @Accept(name = "clients", over = Spawn.Over.TCP, outbox = 4096)
+@Accept(name = Replicator.PEERS, over = Spawn.Over.TCP, outbox = Replicator.OUTBOX)
+@Connect(name = Replicator.BELOW, to = Replicator.PEERS, many = true, required = false, outbox = Replicator.OUTBOX,
+        up = {PeerHello.class, PeerChallenge.class, PeerProof.class, PeerAskVote.class, PeerVoted.class,
+                PeerAppend.class, PeerAppended.class, PeerStandNow.class, PeerOffer.class, PeerAskPiece.class,
+                PeerPiece.class, PeerPing.class, PeerPong.class},
+        down = {PeerHello.class, PeerChallenge.class, PeerProof.class, PeerAskVote.class, PeerVoted.class,
+                PeerAppend.class, PeerAppended.class, PeerStandNow.class, PeerOffer.class, PeerAskPiece.class,
+                PeerPiece.class, PeerPing.class, PeerPong.class})
 public final class ShardReplica {
 
     private ShardReplica() {

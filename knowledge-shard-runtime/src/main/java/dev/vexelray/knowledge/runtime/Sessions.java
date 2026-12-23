@@ -5,6 +5,7 @@ import dev.vexelray.knowledge.api.CommitOptions;
 import dev.vexelray.knowledge.api.Ddl;
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.NotLeader;
 import dev.vexelray.knowledge.api.Id;
 import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.Row;
@@ -35,6 +36,9 @@ import dev.vexelray.knowledge.wire.TokenSpec;
 import dev.vexelray.knowledge.wire.Hello;
 import dev.vexelray.knowledge.wire.Priorities;
 import dev.vexelray.knowledge.wire.PriorityList;
+import dev.vexelray.knowledge.wire.AskReplicas;
+import dev.vexelray.knowledge.wire.ReplicaList;
+import dev.vexelray.knowledge.wire.ReplicaSpec;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
 import dev.vexelray.runtime.core.Timer;
@@ -104,7 +108,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -194,8 +198,11 @@ public final class Sessions {
         final Map<Long, ArrayDeque<Held>> held = new HashMap<>();
         /** Requests that wait for an embedding version's coverage, by their numbers. */
         final Map<Long, Covering> covering = new HashMap<>();
-        /** Micro-commits sent and not ended: counted down from the threads that end them. */
-        final AtomicInteger streaming = new AtomicInteger();
+        /**
+         * The micro-commits in flight by key, each with the ids of the copies heard since, which get its answer. Taken
+         * out from the threads that end them.
+         */
+        final Map<java.nio.ByteBuffer, List<Long>> streaming = new java.util.concurrent.ConcurrentHashMap<>();
     }
 
     /** An open cursor: what is still to send, as pages. */
@@ -220,6 +227,7 @@ public final class Sessions {
     private final PeerSender<Inspected> inspected;
     private final PeerSender<Audited> audited;
     private final PeerSender<PriorityList> priorities;
+    private final PeerSender<ReplicaList> replicas;
     private final Sender<RunPriority> priority;
     private final Sender<RunTake> takes;
     private final PeerSender<WorkList> works;
@@ -251,7 +259,9 @@ public final class Sessions {
                     @Local ShardVerifiers verifiers, @Local SecretEntropy entropy, @Local Auth auth,
                     @Local Timer timer, Sender<Wake> wakes, PeerSender<Audited> audited,
                     PeerSender<PriorityList> priorities, Sender<RunPriority> priority, Sender<RunTake> takes,
-                    PeerSender<WorkList> works, PeerSender<CoverageFound> coverages) {
+                    PeerSender<WorkList> works, PeerSender<CoverageFound> coverages,
+                    PeerSender<ReplicaList> replicas) {
+        this.replicas = replicas;
         this.takes = takes;
         this.works = works;
         this.coverages = coverages;
@@ -289,7 +299,15 @@ public final class Sessions {
 
     /** The session of {@code peer}, whatever its state: made on its first request. */
     private Session opened(Peer peer) {
-        return sessions.computeIfAbsent(peer, p -> new Session());
+        return sessions.computeIfAbsent(peer, p -> {
+            Session s = new Session();
+            if (p.end().equals(Replicator.PEERS)) {
+                // Every end carries every message, so what comes by the replicas' own is refused here (slice 7, N-14).
+                s.state = State.ENDED;
+                s.ended = "the end " + p.end() + " is for replicas; clients connect to the one named clients";
+            }
+            return s;
+        });
     }
 
     /**
@@ -340,7 +358,7 @@ public final class Sessions {
     @Started
     public void started() {
         SessionsStarter.mayListen(shard, auth);
-        if (!auth.initFile().isEmpty()) {
+        if (!auth.initFile().isEmpty() || !shard.leads()) {
             timer.after(java.time.Duration.ofMillis(1), AdminDue.TOPIC, new AdminDue(0));
         }
     }
@@ -348,15 +366,35 @@ public final class Sessions {
     @Subscribe(capacity = MAILBOX)
     public void adminDue(AdminDue d) {
         initAdmin();
+        if (!initDone) {
+            timer.after(java.time.Duration.ofMillis(500), AdminDue.TOPIC, d);
+        }
     }
 
     private void initAdmin() {
-        if (!initDone) {
-            initDone = true;
-            if (!auth.initFile().isEmpty()) {
-                SessionsStarter.initAdmin(shard, java.nio.file.Path.of(auth.initFile()), entropy, auth.iterations(),
-                        auth.consume());
+        if (initDone) {
+            return;
+        }
+        java.nio.file.Path file = auth.initFile().isEmpty() ? null : java.nio.file.Path.of(auth.initFile());
+        if (!shard.leads()) {
+            // Another replica makes it, or this one once it leads. The password is not left lying about meanwhile.
+            if (file != null && java.nio.file.Files.exists(file) && SessionsStarter.knowsAdmin(shard)) {
+                SessionsStarter.consume(file, auth.consume());
             }
+            return;
+        }
+        try {
+            if (file != null && (java.nio.file.Files.exists(file) || !SessionsStarter.knowsAdmin(shard))) {
+                SessionsStarter.initAdmin(shard, file, entropy, auth.iterations(), auth.consume());
+            } else {
+                String nobody = SessionsStarter.nobodyMayLogIn(shard, auth);
+                if (nobody != null) {
+                    LOG.error(nobody);
+                }
+            }
+            initDone = true;
+        } catch (NotLeader e) {
+            // It lost the lead meanwhile. The next leader, or this one again, sees to it.
         }
     }
 
@@ -365,6 +403,11 @@ public final class Sessions {
     public void listening(Listening l) {
         ends.put(l.end(), l.address());
     }
+
+    /** What a client is told by a replica that follows (slice 7): who may log in is only read where the lead is. */
+    static final String NOT_LEADING = "this replica does not lead the shard; connect to the one that does";
+
+    private static final sibarum.probe.Log LOG = sibarum.probe.Log.of("knowledge.sessions");
 
     /** What every failed login is answered with, whatever failed (A-19). */
     static final String FAILED = "authentication failed";
@@ -383,10 +426,12 @@ public final class Sessions {
      * its link once the refusal is written (A-8, G4). The session is forgotten when the link's end is heard.
      */
     private void refuseLogin(Peer from, Session s, long id, String why) {
-        String claimed = s.name == null ? "" : s.name.substring(s.name.indexOf(':') + 1);
-        shard.audit().record(claimed.isEmpty() ? "?" : claimed, null,
-                dev.vexelray.knowledge.api.security.SecurityEvent.LOGIN_REFUSED,
-                (s.name == null ? "" : mechanism(s) + ": ") + why);
+        if (shard.leads()) {                    // a replica that follows writes nothing, and would keep it for ever
+            String claimed = s.name == null ? "" : s.name.substring(s.name.indexOf(':') + 1);
+            shard.audit().record(claimed.isEmpty() ? "?" : claimed, null,
+                    dev.vexelray.knowledge.api.security.SecurityEvent.LOGIN_REFUSED,
+                    (s.name == null ? "" : mechanism(s) + ": ") + why);
+        }
         s.state = State.ENDED;
         s.waiting.clear();
         s.exchange = null;
@@ -429,6 +474,10 @@ public final class Sessions {
                 logins.remove(from);
             }
             refuseLogin(from, s, h.id());
+            return;
+        }
+        if (!shard.leads()) {
+            refuseLogin(from, s, h.id(), NOT_LEADING);
             return;
         }
         if (h.mechanism().equals(OWNER)) {
@@ -902,7 +951,9 @@ public final class Sessions {
      * A micro-commit (C-10): its writes applied to a transaction at the engine's snapshot now, or at the snapshot it
      * carries if the shard has applied it ({@link Shard#beginApplied}), each a write of its whole row, a delete or a
      * vector, and committed by its key, its outcome sent when it ends. One past the session's limit in flight is refused (C-12).
-     * The key is the client's, so a resend after a lost link is answered with the first outcome.
+     * The key is the client's, so a resend after a lost link is answered with the first outcome. One that comes while the
+     * first is in flight takes no room: a client that sends all it has again as its link is back may have the first
+     * copies held for that link too.
      */
     @Subscribe(capacity = MAILBOX)
     public void stream(Stream s, Peer from) {
@@ -918,8 +969,15 @@ public final class Sessions {
             if (s.writes().isEmpty()) {
                 throw new EngineException("a micro-commit of no writes");
             }
+            java.nio.ByteBuffer key = java.nio.ByteBuffer.wrap(s.key());
+            if (session.streaming.computeIfPresent(key, (k, copies) -> {
+                copies.add(s.id());
+                return copies;
+            }) != null) {
+                return;
+            }
             int most = streamInflight(session);
-            if (session.streaming.get() >= most) {
+            if (session.streaming.size() >= most) {
                 throw new EngineException("more than " + most + " micro-commits in flight in this session"
                         + " (its role's stream.inflight, or knowledge.stream.inflight)");
             }
@@ -938,15 +996,25 @@ public final class Sessions {
             }
             Txn committing = t;
             t = null;
-            session.streaming.incrementAndGet();
-            committing.commitAsync(CommitOptions.idempotencyKey(s.key())).whenComplete((o, x) -> {
-                session.streaming.decrementAndGet();
+            session.streaming.put(key, new ArrayList<>());
+            CompletableFuture<Outcome> outcome;
+            try {
+                outcome = committing.commitAsync(CommitOptions.idempotencyKey(s.key()));
+            } catch (RuntimeException e) {
+                session.streaming.remove(key);          // this one is refused below; no copy was heard meanwhile
+                throw e;
+            }
+            outcome.whenComplete((o, x) -> {
+                List<Long> copies = session.streaming.remove(key);
                 if (x != null) {
                     Throwable cause = x instanceof java.util.concurrent.CompletionException && x.getCause() != null
                             ? x.getCause() : x;
                     refused.send(from, Specs.refused(s.id(), cause));
+                    copies.forEach(id -> refused.send(from, Specs.refused(id, cause)));
                 } else {
                     streamed.send(from, new Streamed(s.id(), s.key(), Specs.outcome(o)));
+                    Outcome again = o instanceof Outcome.Duplicate ? o : new Outcome.Duplicate(o);
+                    copies.forEach(id -> streamed.send(from, new Streamed(id, s.key(), Specs.outcome(again))));
                 }
             });
         } catch (RuntimeException e) {
@@ -1464,6 +1532,16 @@ public final class Sessions {
         }
         answer(from, p.id(), priorities, () -> new PriorityList(p.id(), engine(from).security().priorities().stream()
                 .map(SecuritySpecs::priority).toList(), false));
+    }
+
+    /** How the shard's replicas stand, which needs ADMIN (slice 7). */
+    @Subscribe(capacity = MAILBOX)
+    public void replicas(AskReplicas r, Peer from) {
+        if (later(from, () -> replicas(r, from))) {
+            return;
+        }
+        answer(from, r.id(), replicas, () -> new ReplicaList(r.id(), engine(from).replicas().list().stream()
+                .map(ReplicaSpec::of).toList()));
     }
 
     /** Ends a priority transaction, whoever's it is, which needs ADMIN (slice 6). */

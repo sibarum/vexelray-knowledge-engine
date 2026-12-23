@@ -632,9 +632,13 @@ final class ClaimTest {
         clock.advance(1);
         try (Txn p = prior.begin(priority(Claim.table("person")))) {
             assertThrows(AccessDenied.class, () -> prior.security().priorities());
+            assertThrows(AccessDenied.class, () -> prior.replicas().list());
             assertThrows(AccessDenied.class, () -> prior.security().endPriority(1));
             p.update("person", ada, person("Ada", "ada@x", null));
             Engine boss = Hosts.as(e, "boss");
+            var replicas = boss.replicas().list();          // as many as the host runs (slice 7)
+            assertEquals(1, replicas.stream().filter(dev.vexelray.knowledge.api.ReplicaInfo::leads).count());
+            assertTrue(replicas.getFirst().records() > 0, replicas.toString());
             PriorityInfo i = boss.security().priorities().getFirst();
             assertEquals("prior", i.role());
             assertEquals(2, i.rows(), "the rows in the table");

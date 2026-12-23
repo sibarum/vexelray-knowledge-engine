@@ -22,12 +22,14 @@ import dev.vexelray.knowledge.storage.store.VersionStore;
 import dev.vexelray.knowledge.storage.store.Vote;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
@@ -85,6 +87,7 @@ class Replica implements Log {
     private final Host host;
     private final LongSupplier millis;
     private final int self;
+    private final List<Integer> members;
     private final boolean alone;
     /** What a shard with one replica served before it opened. */
     private final Timestamp servedAlone;
@@ -115,6 +118,26 @@ class Replica implements Log {
     private volatile boolean copied;
     private final Map<Integer, Sending> sending = new HashMap<>();
     private long copies;
+
+    // For the events.
+    /** The most kept for whoever collects them; the oldest go first. */
+    private static final int EVENTS = 1_000;
+    /** Guarded by itself. */
+    private final ArrayDeque<ReplicaEvent> events = new ArrayDeque<>();
+    /** Guarded by this: the leader known, the last one there was, when it was last heard and given up, and why. */
+    private int known;
+    private int before;
+    private long heardAt;
+    private boolean heardAny;
+    private long lostAt;
+    private String lostWhy = "it had just started";
+    /** Guarded by this: whose message led to what is being done; 0 for nobody's. */
+    private int hearing;
+    /** The step's own: when it was elected, had applied what it inherited, and was given the lead. */
+    private long electedAt;
+    private long inheritedAt;
+    private long begunAt;
+    private final AtomicLong slowestForce = new AtomicLong();
 
     /** A copy on its way to a follower. */
     private static final class Sending {
@@ -147,12 +170,14 @@ class Replica implements Log {
         this.servedAlone = served;
         Replicas r = store.replicas();
         this.self = r == null ? 1 : r.self();
-        List<Integer> members = r == null ? List.of(1) : r.members();
+        this.members = r == null ? List.of(1) : r.members();
         this.alone = members.size() == 1;
         ReplicaSettings s = settings.replica();
         Settings core = new Settings(s.heartbeatMillis(), s.electionMinMillis(), s.electionMaxMillis(),
                 Settings.DEFAULT.messageBytes(), Settings.DEFAULT.window());
         this.patience = 5 * s.electionMaxMillis();
+        this.heardAt = millis.getAsLong();
+        this.lostAt = heardAt;
         Vote vote = store.vote();
         Terms terms;
         if (alone) {
@@ -192,6 +217,70 @@ class Replica implements Log {
     /** The last record in the log. */
     synchronized long last() {
         return raft.last();
+    }
+
+    /** Where it stands. */
+    synchronized Replication replication() {
+        List<Replication.Follower> followers = new ArrayList<>();
+        long now = millis.getAsLong();
+        for (Raft.Follower f : raft.followers()) {
+            followers.add(new Replication.Follower(f.id(), f.match(), Math.max(0, now - f.heard()), f.needsCopy()));
+        }
+        Leading l = leading;
+        return new Replication(self, members, l != null && l.over == null, raft.role() == Role.LEADER, raft.term(),
+                raft.leader(), raft.last(), store.appliedIndex(), followers);
+    }
+
+    /** What happened since this was last asked, the first first. None are kept for one that is alone. */
+    List<ReplicaEvent> events() {
+        synchronized (events) {
+            List<ReplicaEvent> all = List.copyOf(events);
+            events.clear();
+            return all;
+        }
+    }
+
+    void event(ReplicaEvent e) {
+        if (alone) {
+            return;
+        }
+        synchronized (events) {
+            if (events.size() == EVENTS) {
+                events.removeFirst();
+            }
+            events.addLast(e);
+        }
+    }
+
+    /** The longest force of the log since this was last asked, in microseconds. */
+    long slowestForce() {
+        return slowestForce.getAndSet(0);
+    }
+
+    private long forced(long nanos) {
+        slowestForce.accumulateAndGet(nanos / 1_000, Math::max);
+        return nanos / 1_000_000;
+    }
+
+    /** Guarded by this: what a change means to whoever watches. */
+    private void changed(Output.Change c) {
+        long now = millis.getAsLong();
+        if (known != 0 && c.leader() != known) {
+            before = known;
+            lostAt = now;
+            lostWhy = c.why() == null ? "it leads no more" : c.why();
+            if (known == self) {
+                heardAt = now;
+                heardAny = true;
+            }
+        }
+        if (c.role() == Role.CANDIDATE) {
+            event(new ReplicaEvent.Stood(self, c.term(), heardAny ? now - heardAt : -1));
+        }
+        if (c.leader() != known && c.leader() != 0 && c.leader() != self) {
+            event(new ReplicaEvent.Follows(c.leader(), c.term()));
+        }
+        known = c.leader();
     }
 
     /** Whether a copy of the leader's store has taken this one's place: the shard is to be closed and opened again. */
@@ -265,7 +354,15 @@ class Replica implements Log {
     /** One input for the core, and all it asks for but the force, which may wait for more. */
     private void take(Input in) throws IOException {
         synchronized (this) {
+            Message heard = in instanceof Input.Heard(Message m) ? m : null;
+            if (heard instanceof Message.AskVote a && !a.trial() && a.term() > raft.term()) {
+                event(new ReplicaEvent.Stood(a.from(), a.term(), heardAny ? millis.getAsLong() - heardAt : -1));
+            }
             Output o = raft.step(millis.getAsLong(), in);
+            if (heard instanceof Message.Append && raft.leader() == heard.from()) {
+                heardAt = millis.getAsLong();
+                heardAny = true;
+            }
             if (o.write() != null) {
                 while (forcing) {
                     try {
@@ -277,7 +374,9 @@ class Replica implements Log {
                 }
                 unforced = o.write().number();
             }
+            hearing = heard == null ? 0 : heard.from();
             done(o);
+            hearing = 0;
             if (raft.role() != Role.LEADER || raft.term() != elected) {
                 elected = 0;
             }
@@ -295,10 +394,13 @@ class Replica implements Log {
         if (o.ballot() != null) {
             store.vote(new Vote(o.ballot().term(), o.ballot().to()));
         }
+        if (o.change() != null) {
+            changed(o.change());
+        }
         Leading l = leading;
         if (l != null && l.over == null) {
             if (raft.role() == Role.LEADER && raft.term() == l.term) {
-                l.committed = raft.committed();
+                l.committed(raft.committed());
             } else {
                 l.over = o.change() == null || o.change().why() == null ? "another replica may lead" : o.change().why();
             }
@@ -335,7 +437,9 @@ class Replica implements Log {
         while (unforced != 0) {
             long number = unforced;
             unforced = 0;
+            long from = System.nanoTime();
             store.force();
+            forced(System.nanoTime() - from);
             take(new Input.Forced(number));
         }
     }
@@ -346,6 +450,7 @@ class Replica implements Log {
         if (l != null && l.over != null) {
             host.follow(l.over);
             leading = null;
+            event(new ReplicaEvent.Stopped(l.term, l.over));
         }
     }
 
@@ -353,6 +458,10 @@ class Replica implements Log {
     private void apply() throws IOException {
         if (leading != null) {
             if (leading.committed > leading.told) {
+                if (begunAt != 0) {
+                    leads(leading.term);
+                    begunAt = 0;
+                }
                 leading.told = leading.committed;
                 host.committed();
             }
@@ -375,6 +484,9 @@ class Replica implements Log {
      */
     private void elected() throws IOException {
         elected = raft.term();
+        electedAt = millis.getAsLong();
+        inheritedAt = 0;
+        begunAt = 0;
         mark = raft.last();
         if (!alone) {
             Output o = raft.step(millis.getAsLong(), new Input.Propose(List.of(new Input.Item(LogFormat.LEASE,
@@ -401,9 +513,24 @@ class Replica implements Log {
         return alone ? servedAlone : store.lease();
     }
 
+    /** Says how it came to lead, now that its first batch is committed. */
+    private void leads(long term) {
+        long now = millis.getAsLong();
+        synchronized (this) {
+            event(new ReplicaEvent.Leads(term, before, lostWhy, lostAt - heardAt, electedAt - lostAt,
+                    inheritedAt - electedAt, begunAt - inheritedAt, now - begunAt));
+        }
+    }
+
     /** Begins to lead, if it was elected and nothing stands in the way any more. */
     private void begin() throws IOException {
-        if (elected == 0 || !inherited() || settings.clock().nowMicros() < clearAt()) {
+        if (elected == 0 || !inherited()) {
+            return;
+        }
+        if (inheritedAt == 0) {
+            inheritedAt = millis.getAsLong();
+        }
+        if (settings.clock().nowMicros() < clearAt()) {
             return;
         }
         Leading l;
@@ -415,7 +542,12 @@ class Replica implements Log {
             leading = l;
             elected = 0;
         }
+        begunAt = alone ? 0 : millis.getAsLong();
         host.lead(l, served());
+    }
+
+    /** A batch sent: its last record, and when. */
+    private record Sent(long last, long at) {
     }
 
     private final class Leading implements Lead {
@@ -426,6 +558,10 @@ class Replica implements Log {
         volatile String over;
         /** Up to where the shard was told; the step's. */
         long told;
+        /** Guarded by the replica: what was sent and is not committed. */
+        final ArrayDeque<Sent> sent = new ArrayDeque<>();
+        /** Guarded by the replica: how long the last force took. */
+        long forced;
 
         Leading() {
             synchronized (Replica.this) {
@@ -433,6 +569,20 @@ class Replica implements Log {
                 last = raft.last();
                 committed = raft.committed();
                 told = committed;
+            }
+        }
+
+        /** Guarded by the replica: up to where records are committed. */
+        void committed(long to) {
+            if (to == committed) {
+                return;
+            }
+            committed = to;
+            long now = alone ? 0 : millis.getAsLong();
+            for (Sent s; (s = sent.peekFirst()) != null && s.last <= to; sent.removeFirst()) {
+                if (now - s.at >= settings.replica().slowMillis()) {
+                    event(new ReplicaEvent.SlowBatch(now - s.at, hearing, forced));
+                }
             }
         }
 
@@ -458,14 +608,20 @@ class Replica implements Log {
                 }
                 Output o = raft.step(millis.getAsLong(), new Input.Propose(items));
                 last = o.write().from() + items.size() - 1;
+                if (!alone) {
+                    sent.addLast(new Sent(last, millis.getAsLong()));
+                }
                 at = done(o);
                 number = o.write().number();
                 forcing = true;
             }
+            long from = System.nanoTime();
             try {
                 store.force();
             } finally {
+                long took = forced(System.nanoTime() - from);
                 synchronized (Replica.this) {
+                    forced = took;
                     forcing = false;
                     Replica.this.notifyAll();
                 }
@@ -576,6 +732,7 @@ class Replica implements Log {
                 copies = Math.max(copies + 1, settings.clock().nowMicros());
                 s = new Sending(copies, out, now);
                 sending.put(to, s);
+                event(new ReplicaEvent.Copying(to, sum(out.sizes())));
             }
             if (!s.asked && now - s.offeredAt >= ASK_AGAIN_MILLIS) {
                 s.offeredAt = now;
@@ -648,9 +805,14 @@ class Replica implements Log {
         try {
             copyIn.finish();
             copied = true;
+            event(new ReplicaEvent.Copied(offer.from(), sum(offer.sizes())));
         } catch (StoreCorruptedException e) {
             dropCopy();                             // another is offered
         }
+    }
+
+    private static long sum(List<Long> sizes) {
+        return sizes.stream().mapToLong(Long::longValue).sum();
     }
 
     private void ask() {

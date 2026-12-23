@@ -97,6 +97,31 @@ final class LeadTest {
         });
     }
 
+    /**
+     * While a batch is being applied, the newest commit is in the store and reads at it are not let through yet. The
+     * shard's own watermark must not say more than that: a micro-commit validated at it would be refused.
+     */
+    @Test
+    void whatIsToldAsAppliedIsNeverAboveWhatMayBeRead() throws IOException {
+        try (Shard s = open()) {
+            assertTrue(run(s, () -> s.ddl(Ddl.createTable(NOTE))).committed());
+            Sequencer q = s.leader().sequencer;
+            List<Timestamp> told = new ArrayList<>();
+            q.applied((records, positions) -> {
+                s.applied(records, positions);
+                Timestamp at = s.watermark();
+                told.add(at);
+                assertFalse(at.isAfter(q.appliedWatermark()), at + " is above " + q.appliedWatermark());
+                s.beginApplied(at).close();
+            });
+            for (int i = 0; i < 5; i++) {
+                insert(s, "t" + i);
+            }
+            assertTrue(told.size() >= 5);
+            assertFalse(s.watermark().isBefore(s.leader().sequencer.settledTo()), "and it is no lower afterwards");
+        }
+    }
+
     @Test
     void aReadAboveTheLeaseWaitsForItsRenewal() throws IOException {
         try (Shard s = open()) {
@@ -116,6 +141,20 @@ final class LeadTest {
             assertFalse(q.lease().isBefore(now.plusMicros(LEASE)));
             assertEquals(q.lease(), s.store.lease());
         }
+    }
+
+    /** Whoever still waits when the shard closes is answered then, not once it has waited for 30 s (slice 7 W5). */
+    @Test
+    void closingAnswersWhatIsStillQueued() throws Exception {
+        Shard s = open();
+        Sequencer q = s.leader().sequencer;
+        var queued = q.release(77);
+        assertFalse(queued.isDone(), "nobody steps it");
+        s.close();
+        var e = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> queued.get(0, java.util.concurrent.TimeUnit.MILLISECONDS));
+        assertTrue(e.getCause() instanceof dev.vexelray.knowledge.api.NotLeader n && !n.inDoubt(), e.toString());
+        assertTrue(q.release(78).isCompletedExceptionally(), "and so is whoever comes after");
     }
 
     @Test

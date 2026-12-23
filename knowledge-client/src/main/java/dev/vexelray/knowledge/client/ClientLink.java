@@ -15,6 +15,8 @@ import dev.vexelray.knowledge.wire.Audited;
 import dev.vexelray.knowledge.wire.Secure;
 import dev.vexelray.knowledge.wire.Priorities;
 import dev.vexelray.knowledge.wire.PriorityList;
+import dev.vexelray.knowledge.wire.AskReplicas;
+import dev.vexelray.knowledge.wire.ReplicaList;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
 import dev.vexelray.knowledge.wire.Abandon;
@@ -147,6 +149,7 @@ public final class ClientLink {
     private final Sender<ReadAudit> readAudit;
     private final Sender<Ids> ids;
     private final Sender<Priorities> priorities;
+    private final Sender<AskReplicas> askReplicas;
     private final Sender<EndPriority> endPriority;
     private final Sender<TakeWork> takeWork;
     private final Sender<AskCoverage> askCoverage;
@@ -207,7 +210,8 @@ public final class ClientLink {
                       Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe, Sender<Unsubscribe> unsubscribe,
                       Sender<Hello> hello, Sender<Proof> proof, Sender<Secure> secure, Sender<Inspect> inspect,
                       Sender<ReadAudit> readAudit, Sender<Priorities> priorities, Sender<EndPriority> endPriority,
-                      Sender<TakeWork> takeWork, Sender<AskCoverage> askCoverage) {
+                      Sender<TakeWork> takeWork, Sender<AskCoverage> askCoverage, Sender<AskReplicas> askReplicas) {
+        this.askReplicas = askReplicas;
         this.takeWork = takeWork;
         this.askCoverage = askCoverage;
         this.priorities = priorities;
@@ -461,6 +465,7 @@ public final class ClientLink {
             case Inspect i -> "link lost before the server answered";
             case ReadAudit r -> "link lost before the server answered";
             case Priorities p -> "link lost before the server answered";
+            case AskReplicas r -> "link lost before the server answered";
             case EndPriority e -> "link lost: whether the priority transaction was ended is unknown";
             case Ids i -> "link lost before the server answered";
             case TakeWork t -> "link lost before the server answered";
@@ -523,6 +528,7 @@ public final class ClientLink {
             case Inspect r -> inspect.send(r);
             case ReadAudit r -> readAudit.send(r);
             case Priorities r -> priorities.send(r);
+            case AskReplicas r -> askReplicas.send(r);
             case EndPriority r -> endPriority.send(r);
             case TakeWork r -> takeWork.send(r);
             case AskCoverage r -> askCoverage.send(r);
@@ -648,6 +654,11 @@ public final class ClientLink {
 
     @Subscribe(capacity = MAILBOX)
     public void audited(Audited r) {
+        complete(r.id(), r);
+    }
+
+    @Subscribe(capacity = MAILBOX)
+    public void replicaList(ReplicaList r) {
         complete(r.id(), r);
     }
 
