@@ -105,7 +105,8 @@ final class QueryLaneTest {
     @Test
     void aSessionLostWhileItsQueryRunsHasItsTransactionClosedWhenTheQueryEnds() throws Exception {
         String at = ClientHost.address("local");
-        ClientHost.Linked linked = ClientHost.open(new DirectoryFileIO(dir), ShardSettings.defaults(), at, at);
+        ClientHost.Linked linked = ClientHost.open(new DirectoryFileIO(dir), ShardSettings.defaults(), at, at,
+                "--knowledge.session.resume=0s");           // or it would be kept for its client for 30 s
         ClientRuntimeWiring other = new ClientRuntimeWiring();
         Runtimes.Running running = Runtimes.of(other).launch("--connect.server.address=" + at);
         assertTrue(running.started());

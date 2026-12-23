@@ -1,7 +1,7 @@
 # Slice 7: replication
 
 Status: **ruled 2026-12-22.** The author ruled on N-3, N-4 and N-7, asked for N-10, N-13 and N-19, and accepted the rest
-as recommended. W0 to W6 are done (§13).
+as recommended. W0 to W7 are done (§13).
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -232,7 +232,7 @@ also Raft's own rule, that a leader commits a record of its term before it count
 - **Handing over on purpose** (`transfer`), for a planned restart: the leader stops deciding, commits a last lease that
   ends at the highest timestamp it served, and tells the most advanced follower to stand. Nobody then waits out a lease.
   *Found in W1:* the proof has a new leader wait out every earlier lease, so a last, shorter one does not yet release
-  it. W7 extends the proof to it, or hands over at the cost of the lease.
+  it. *Built in W7* at the cost of the lease, with no last one: the proof stands as it is (§13).
 
 ### 6.3 The log and the store (`knowledge-storage`)
 
@@ -468,7 +468,8 @@ them.
   left open.
 - **Three replicas do three times the work:** every one flushes, merges and builds vector indexes.
 - **A long pause looks like a death.** A stopped process may lead no longer when it wakes. The lease makes that
-  safe, but on a loaded machine elections could come too often. The 1 to 2 s is a guess, to be tuned in W7.
+  safe, but on a loaded machine elections could come too often. The 1 to 2 s was a guess; W7's failovers gave no reason
+  to change it (§13).
 - **Two replicas are worse than one:** a majority of two is both, so either failing stops writes. The tool says so when
   asked to form two.
 - **Between a lost disk and the next planned stop there is no spare.** Of three, two are left, and losing one more stops
@@ -737,3 +738,49 @@ are in architecture.md.
 - **A test corrected:** `FormTest` took one copy of the store to be always enough. With its log of 32 KiB the leader can
   drop more before the first is in use, and sends another.
 - **Until W7,** a client whose server becomes a follower is refused at its next login, and does not look for the leader.
+
+### W7: finding the leader, handing over, real processes (done 2026-12-23)
+
+- **Only the leader's port is open.** `clients` is declared closed, and a daemon of its own, `ClientPort`, opens it when
+  the replica begins to lead and closes it when it ceases to. A single node opens it as it starts. Closing it writes
+  what was answered, then ends the sessions, so a commit on its way is told that it is in doubt before the link goes.
+- **A client is given every address,** split on commas. The runtime's connect end tries them in turn. Between two rounds
+  it waits at most 250 ms here (`connect.server.backoff`), not its own 5 s.
+- **A client that comes just as the port closes** is refused as `not leader`, not as a failed login, which would be for
+  good. It goes on looking.
+- **A call that has waited 5 s for a server** is logged by the client (`knowledge.client`), with where it looked, and
+  again every 30 s; and so is the login that ends it.
+- **`Replicas.handOver(to)`** needs `ADMIN`. With 0 it takes the replica furthest along. It is refused, with nothing
+  changed, if that one is silent for longer than the shortest election time, needs a copy, or is not there. Its record
+  in `$audit` (`lead handed over`) is committed first. The old leader then decides nothing more. If the new one has not
+  taken the lead within the longest election time, the old one leads again, in the same term.
+- **Handing over costs the lease,** for the author to confirm: up to 3 s and `max_offset`, as after a crash, less the
+  time to notice and elect. A last, shorter lease would save it, and needs the proof extended first. Nor does a server
+  that is told to stop hand over by itself.
+- **Measured** by `FailoverTest`, with the defaults, three servers and their shards as six processes on one machine:
+
+  | The leader is | Writes accepted again after | And |
+  |---|---|---|
+  | Killed, ten times | 2.5 to 4.1 s | About 17,000 commits and micro-commits acknowledged, all there, each once |
+  | Cut off, writes on their way | 2.8 to 4.0 s | It acknowledged nothing later than 1 ms after the cut. Its port closed after 2.1 to 2.4 s |
+  | Cut off, nothing on its way | 2.9 to 3.8 s | It answered reads for 2.0 s, until its lease ended |
+  | Suspended for some seconds | 2.4 s | When it went on, its port closed and its clients were at the new leader within 0.7 s |
+
+- **The election time stays 1 to 2 s.** Noticing and electing happen while the old lease runs out, so a shorter one
+  would gain little. The lease is what a failover waits for.
+- **Reads at a cut-off leader usually stop at once,** not at the end of its lease: one waits for the commits on their way
+  below its snapshot, and these no longer end.
+- **A leader that stands still and never goes on** keeps its clients until they notice that the link is silent, 30 s (G4).
+  New clients find the new leader at once. A shorter limit is the runtime's to give.
+- **Shown by:**
+  - `FailoverTest`: items 4 and 5. Each reader at the old leader checks that it reads no less than was acknowledged
+    anywhere before it asked;
+  - `HandOverTest`: the lead handed round with a client going along, each refusal, the client's log line, and a login at
+    one that has ceased to lead;
+  - `ClusterTest`, which now hands over at random, a third of the time to one that is cut off then: 3,000 clusters, 3,510
+    times told to, of which 171 led on;
+  - `FormTest`: a follower's port refuses, and a client with all three addresses finds the leader.
+- **A test corrected:** since W6 `QueryLaneTest` waited 30 s for a session that is kept for 30 s, and failed about half the
+  time. It now has its sessions end with their link.
+- **Planted faults,** each turning a test red: the lease not waited out, the port open always, `not leader` taken for a
+  failed login, a silent replica handed to, and leading again while still handing over.

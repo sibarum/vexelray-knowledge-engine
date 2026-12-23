@@ -97,6 +97,7 @@ public final class Requests {
             Map.entry(Priorities.class, "ADMIN (slice 6)"),
             Map.entry(EndPriority.class, "ADMIN (slice 6)"),
             Map.entry(dev.vexelray.knowledge.wire.AskReplicas.class, "ADMIN (slice 7)"),
+            Map.entry(dev.vexelray.knowledge.wire.HandOver.class, "ADMIN (slice 7)"),
             Map.entry(TakeWork.class, "EMBED or UPDATE on the version's tables, SELECT on its sources, and row security"
                     + " (slice 6, P-12)"),
             Map.entry(AskCoverage.class, "what taking work needs (slice 6)"));

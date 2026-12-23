@@ -17,7 +17,7 @@ import dev.vexelray.knowledge.time.SecretEntropy;
 import dev.vexelray.knowledge.txn.Shard;
 import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.runtime.link.LinkState;
-import dev.vexelray.runtime.link.Listening;
+
 import dev.vexelray.runtime.link.Runtimes;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,7 +51,7 @@ final class LoginTest {
     void open() throws Exception {
         admin = ClientHost.open(new DirectoryFileIO(dir), ShardSettings.defaults(), "tcp:127.0.0.1:0",
                 "tcp:127.0.0.1:0");
-        at = admin.serverRuntime().await(Listening.TOPIC, 1, Duration.ofSeconds(30)).getLast().address();
+        at = ClientHost.listening(admin.serverRuntime());
     }
 
     @AfterEach

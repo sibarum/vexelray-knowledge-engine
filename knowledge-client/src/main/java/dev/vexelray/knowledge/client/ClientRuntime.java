@@ -26,6 +26,7 @@ import dev.vexelray.knowledge.wire.Described;
 import dev.vexelray.knowledge.wire.Done;
 import dev.vexelray.knowledge.wire.Embed;
 import dev.vexelray.knowledge.wire.EndPriority;
+import dev.vexelray.knowledge.wire.HandOver;
 import dev.vexelray.knowledge.wire.Ended;
 import dev.vexelray.knowledge.wire.Explain;
 import dev.vexelray.knowledge.wire.FeedLost;
@@ -78,7 +79,7 @@ import dev.vexelray.runtime.api.VexelRuntime;
                 ScanIndex.class, ScanUnder.class, Query.class, NextPage.class, CloseCursor.class, Explain.class,
                 Alter.class, Register.class, Describe.class, Ids.class, Settle.class, Stream.class, Subscribe.class,
                 Unsubscribe.class, Priorities.class, EndPriority.class, TakeWork.class, AskCoverage.class,
-                AskReplicas.class, Received.class, Leave.class},
+                AskReplicas.class, Received.class, Leave.class, HandOver.class},
         down = {Challenge.class, Welcome.class, Inspected.class, Audited.class, Done.class, Began.class, Got.class, Inserted.class, Page.class, Planned.class, VectorFound.class,
                 Ended.class, Described.class, IdBlock.class, Streamed.class, Refused.class, Changes.class, Watermark.class,
                 FeedLost.class, PriorityList.class, WorkList.class, CoverageFound.class,

@@ -58,6 +58,7 @@ import dev.vexelray.knowledge.wire.Described;
 import dev.vexelray.knowledge.wire.Done;
 import dev.vexelray.knowledge.wire.Embed;
 import dev.vexelray.knowledge.wire.EndPriority;
+import dev.vexelray.knowledge.wire.HandOver;
 import dev.vexelray.knowledge.wire.Ended;
 import dev.vexelray.knowledge.wire.Explain;
 import dev.vexelray.knowledge.wire.Get;
@@ -403,7 +404,6 @@ public final class Sessions {
      */
     @Started
     public void started() {
-        SessionsStarter.mayListen(shard, auth);
         if (!auth.initFile().isEmpty() || !shard.leads()) {
             timer.after(java.time.Duration.ofMillis(1), AdminDue.TOPIC, new AdminDue(0));
         }
@@ -444,11 +444,17 @@ public final class Sessions {
         }
     }
 
-    /** Where an accept end listens: an in-VM end ({@code local:}) lets the owner log in without credentials. */
+    /**
+     * Where an accept end listens: an in-VM end ({@code local:}) lets the owner log in without credentials. One that is
+     * closed keeps its address: it listens there when it opens again, and a client may come before this is heard.
+     */
     @Subscribe(capacity = MAILBOX)
     public void listening(Listening l) {
-        ends.put(l.end(), l.address());
+        if (!l.address().isEmpty()) {
+            ends.put(l.end(), l.address());
+        }
     }
+
 
     /** What a client is told by a replica that follows (slice 7): who may log in is only read where the lead is. */
     static final String NOT_LEADING = "this replica does not lead the shard; connect to the one that does";
@@ -471,8 +477,11 @@ public final class Sessions {
      * Ends the session for {@code why}, {@link #FAILED} for any failed proof, so it tells a guesser nothing; and closes
      * its link once the refusal is written (A-8, G4). The session is forgotten when the link's end is heard.
      */
-    private void refuseLogin(Peer from, Session s, long id, String why) {
-        if (shard.leads()) {                    // a replica that follows writes nothing, and would keep it for ever
+    private void refuseLogin(Peer from, Session s, long id, String because) {
+        // Whatever failed, on a replica that does not lead that is why: it may not read who may log in.
+        boolean leads = shard.leads();
+        String why = leads ? because : NOT_LEADING;
+        if (leads) {                            // a replica that follows writes nothing, and would keep it for ever
             String claimed = s.name == null ? "" : s.name.substring(s.name.indexOf(':') + 1);
             shard.audit().record(claimed.isEmpty() ? "?" : claimed, null,
                     dev.vexelray.knowledge.api.security.SecurityEvent.LOGIN_REFUSED,
@@ -482,7 +491,7 @@ public final class Sessions {
         s.waiting.clear();
         s.exchange = null;
         s.ended = "the session ended: " + why;
-        refused.send(from, new Refused(id, Specs.REFUSED, why, null));
+        refused.send(from, new Refused(id, leads ? Specs.REFUSED : Specs.NOT_LEADER, why, null));
         refused.close(from);
     }
 
@@ -544,8 +553,8 @@ public final class Sessions {
             return;
         }
         if (h.mechanism().equals(OWNER)) {
-            String at = ends.get(from.end());
-            if (at == null || !at.startsWith("local:")) {
+            String at = ends.getOrDefault(from.end(), auth.accept());
+            if (!at.startsWith("local:")) {
                 refuseLogin(from, s, h.id());
                 return;
             }
@@ -1768,7 +1777,18 @@ public final class Sessions {
             return;
         }
         answer(from, r.id(), replicas, () -> new ReplicaList(r.id(), engine(from).replicas().list().stream()
-                .map(ReplicaSpec::of).toList()));
+                .map(ReplicaSpec::of).toList(), 0));
+    }
+
+    /** Hands the lead over, which needs ADMIN. Its answer goes out before the port closes: the close is heard after it. */
+    @Subscribe(capacity = MAILBOX)
+    public void handOver(HandOver h, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, h.id(), () -> handOver(h, from))) {
+            return;
+        }
+        answer(from, h.id(), replicas, () -> new ReplicaList(h.id(), List.of(),
+                engine(from).replicas().handOver(h.to())));
     }
 
     /** Ends a priority transaction, whoever's it is, which needs ADMIN (slice 6). */

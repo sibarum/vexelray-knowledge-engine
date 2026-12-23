@@ -40,7 +40,7 @@ public final class Wire {
             Abandon.class, Alter.class, Register.class, Describe.class, Ids.class, Subscribe.class, Unsubscribe.class,
             Stream.class, Reparent.class, Snapshot.class, Settle.class, Hello.class, Proof.class, Secure.class,
             Inspect.class, ReadAudit.class, Priorities.class, EndPriority.class, TakeWork.class, AskCoverage.class,
-            AskReplicas.class, Received.class, Leave.class);
+            AskReplicas.class, Received.class, Leave.class, HandOver.class);
 
     /** What a server sends: replies, each naming its request, and feed records. FULL (C-15). */
     public static final List<Class<? extends Record>> DOWN = List.of(Challenge.class, Welcome.class, Done.class,

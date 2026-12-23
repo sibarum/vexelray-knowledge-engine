@@ -53,9 +53,8 @@ session with its link). Until then the session holds what it had open: claims, s
 `sessions.max`. A proxy in front must pass TCP through and allow a link to be idle for more than 10 s, since both ends
 send something every 10 s. If it does not, the log says that links drop often, and after how long idle.
 
-**As a cluster** (slice 7, being built: a client has to be given the address of the server whose replica leads). Each
-server runs one replica. While they are stopped, one directory is formed, copied to every machine, and each copy is given
-its number:
+**As a cluster** (slice 7, being built: followers do not answer reads yet). Each server runs one replica. While
+they are stopped, one directory is formed, copied to every machine, and each copy is given its number:
 
 ```
 knowledge-server --replicas=form --knowledge.dir=data --members=1,2,3 --new      # without --new: from a store that exists
@@ -73,6 +72,18 @@ knowledge-server --knowledge.dir=data --accept.clients.address=tcp:127.0.0.1:740
 
 The first admin is made as for one server, by giving any of them, or all, a `knowledge.auth.init.file`: the name on its
 first line, the password on its second.
+
+Only the server whose replica leads accepts clients. Give a client every address, split on commas: it tries them in turn
+until one accepts, now and whenever it loses its link. When a leader is lost, calls wait for a few seconds until another
+one leads. What was open on the old one is lost, and `Engine.run` begins it again.
+
+```java
+KnowledgeClient.connect("tcp:a:7400,tcp:b:7400,tcp:c:7400", Credentials.password("admin", password))
+```
+
+**To restart the server that leads,** first hand its lead over, as a role with `ADMIN`:
+`engine.replicas().handOver(0)` gives it to the replica furthest along, or to the one whose number is given.
+`engine.replicas().list()` says which leads, and how far behind the others are.
 
 **To replace a disk,** stop every replica. Run `--replicas=show` on the directories that are left, and `form` on the one
 furthest along, with the others' lines as `--of=`. Copy and `adopt` as above. It says what is missing if it cannot be

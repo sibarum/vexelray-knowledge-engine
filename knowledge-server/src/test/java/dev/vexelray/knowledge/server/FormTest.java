@@ -346,9 +346,15 @@ final class FormTest {
                         assertEquals(3, e.replicas().list().size());
                     }
                 } else {
-                    String why = said(assertThrows(RuntimeException.class, () -> KnowledgeClient.connect(at, ada).close()));
-                    assertTrue(why.contains("does not lead the shard"), why);
+                    // The port of one that follows is closed (N-13).
+                    assertThrows(java.net.ConnectException.class, () -> new java.net.Socket("127.0.0.1", ports[n]).close());
                 }
+            }
+            // Given them all, a client finds the one that leads by itself.
+            String all = String.join(",", Replicas3.MEMBERS.stream().map(n -> "tcp:127.0.0.1:" + ports[n]).toList());
+            try (Engine e = KnowledgeClient.connect(all, Credentials.password("ada",
+                    "correct horse battery".toCharArray()))) {
+                assertEquals(3, e.replicas().list().size());
             }
         }
         // One that has its admin in the store needs no file to start with.

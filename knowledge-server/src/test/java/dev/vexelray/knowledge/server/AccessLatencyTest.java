@@ -23,14 +23,13 @@ import dev.vexelray.knowledge.shard.ShardEngine;
 import dev.vexelray.knowledge.storage.io.DirectoryFileIO;
 import dev.vexelray.knowledge.time.SecretEntropy;
 import dev.vexelray.knowledge.txn.ShardSettings;
-import dev.vexelray.runtime.link.Listening;
+
 import dev.vexelray.runtime.link.Runtimes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -211,7 +210,7 @@ final class AccessLatencyTest {
         String at = ClientHost.address("tcp");
         ClientHost.Linked admin = ClientHost.open(new DirectoryFileIO(dir), ShardSettings.defaults(), at, at);
         try {
-            at = admin.serverRuntime().await(Listening.TOPIC, 1, Duration.ofSeconds(30)).getLast().address();
+            at = ClientHost.listening(admin.serverRuntime());
             SecretEntropy entropy = SecretEntropy.seeded(29);
             ok(admin.engine(), new SecurityChange.CreateRole(Role.user("slow")));
             ok(admin.engine(), new SecurityChange.CreateRole(Role.user("quick")));

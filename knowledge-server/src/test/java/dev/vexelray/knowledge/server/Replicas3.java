@@ -105,6 +105,11 @@ final class Replicas3 implements AutoCloseable {
         VersionStore.form(first, new Replicas(forming, MEMBERS, 1));
     }
 
+    /** Where clients find whichever of them leads. */
+    String clients() {
+        return String.join(",", MEMBERS.stream().map(n -> "local:" + name + "-clients-" + n).toList());
+    }
+
     String address(int n) {
         return "local:" + name + "-" + n;
     }
@@ -135,7 +140,8 @@ final class Replicas3 implements AutoCloseable {
                 args.add(a);
             }
             Runtimes.Running r = Runtimes.of(wiring).hearing(LinkState.TOPIC, ShardStatus.TOPIC,
-                    Peers.to(Replicator.PEERS, Refused.TOPIC), Peers.to("clients", PeerPong.TOPIC),
+                    Peers.to(Replicator.PEERS, Refused.TOPIC), Peers.to("clients", Refused.TOPIC),
+                    Peers.to("clients", PeerPong.TOPIC),
                     Peers.to("clients", PeerChallenge.TOPIC)).launch(
                     args.toArray(String[]::new));
             if (r.started()) {

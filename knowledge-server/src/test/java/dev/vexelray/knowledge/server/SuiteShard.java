@@ -34,7 +34,7 @@ import dev.vexelray.runtime.api.VexelRuntime;
  */
 @VexelRuntime(name = "suite-shard", starters = {ShardStarter.class, ReplicaStarter.class, SuiteStarter.class,
         SessionsStarter.class})
-@Accept(name = "clients", outbox = 4096)
+@Accept(name = "clients", outbox = 4096, open = false)
 @Accept(name = Replicator.PEERS, over = Spawn.Over.TCP, outbox = Replicator.OUTBOX)
 @Connect(name = Replicator.BELOW, to = Replicator.PEERS, many = true, required = false, outbox = Replicator.OUTBOX,
         up = {PeerHello.class, PeerChallenge.class, PeerProof.class, PeerAskVote.class, PeerVoted.class,

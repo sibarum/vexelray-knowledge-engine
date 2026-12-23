@@ -50,6 +50,8 @@ public final class SecurityAudit implements Sequencer.SystemWriter {
     /** What {@link #take} gave and is not yet known to be applied. A key is taken again only after that. */
     private final TreeMap<byte[], byte[]> taken = new TreeMap<>(Arrays::compareUnsigned);
     private int sequence;
+    /** How often its leader has stopped. */
+    private int stops;
 
     SecurityAudit(VersionStore store, Hlc hlc, SecurityAuditSettings settings) {
         this.store = store;
@@ -73,6 +75,38 @@ public final class SecurityAudit implements Sequencer.SystemWriter {
             queued.put(w.key(), w.value());
         }
         wake.run();
+    }
+
+    /**
+     * Records an event, and waits until it is committed and applied.
+     *
+     * @return whether it was, within {@code millis} and by this leader; if not it may be yet
+     */
+    boolean keep(String role, String event, String detail, long millis) {
+        CommitRecord.Write w = row(role, null, event, detail);
+        long until = System.nanoTime() + millis * 1_000_000;
+        int began;
+        synchronized (this) {
+            queued.put(w.key(), w.value());
+            began = stops;
+        }
+        wake.run();
+        synchronized (this) {
+            while (queued.containsKey(w.key()) || taken.containsKey(w.key())) {
+                long left = (until - System.nanoTime()) / 1_000_000;
+                if (left <= 0 || stops != began) {
+                    queued.remove(w.key());         // it did not come to what it records
+                    return false;
+                }
+                try {
+                    wait(left);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
     /** The row of an event now, for a commit to write with what it records. */
@@ -239,6 +273,7 @@ public final class SecurityAudit implements Sequencer.SystemWriter {
         for (CommitRecord.Write w : rows) {
             taken.remove(w.key());
         }
+        notifyAll();
     }
 
     /**
@@ -252,6 +287,8 @@ public final class SecurityAudit implements Sequencer.SystemWriter {
             }
         }
         taken.clear();
+        stops++;
+        notifyAll();
     }
 
     // ---- rows ----

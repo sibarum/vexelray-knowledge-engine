@@ -40,7 +40,7 @@ import dev.vexelray.runtime.host.Headless;
  * are those of the ones with lower numbers, and {@code knowledge.replica.key.file} is the key they share.
  */
 @VexelRuntime(name = "shard", starters = {ShardStarter.class, ReplicaStarter.class, SessionsStarter.class})
-@Accept(name = "clients", over = Spawn.Over.TCP, outbox = 4096)
+@Accept(name = "clients", over = Spawn.Over.TCP, outbox = 4096, open = false)
 @Accept(name = Replicator.PEERS, over = Spawn.Over.TCP, outbox = Replicator.OUTBOX)
 @Connect(name = Replicator.BELOW, to = Replicator.PEERS, many = true, required = false, outbox = Replicator.OUTBOX,
         up = {PeerHello.class, PeerChallenge.class, PeerProof.class, PeerAskVote.class, PeerVoted.class,

@@ -264,8 +264,19 @@ public final class ClientEngine implements Engine {
 
     @Override
     public dev.vexelray.knowledge.api.Replicas replicas() {
-        return () -> link.ask(ReplicaList.class, within, id -> new AskReplicas(id, within)).replicas().stream()
-                .map(ReplicaSpec::info).toList();
+        return new dev.vexelray.knowledge.api.Replicas() {
+            @Override
+            public java.util.List<dev.vexelray.knowledge.api.ReplicaInfo> list() {
+                return link.ask(ReplicaList.class, within, id -> new AskReplicas(id, within)).replicas().stream()
+                        .map(ReplicaSpec::info).toList();
+            }
+
+            @Override
+            public int handOver(int to) {
+                return link.ask(ReplicaList.class, within,
+                        id -> new dev.vexelray.knowledge.wire.HandOver(id, within, to)).next();
+            }
+        };
     }
 
     @Override

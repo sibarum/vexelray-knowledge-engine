@@ -99,12 +99,14 @@ final class ClusterTest {
         long crashes;
         long copies;
         long refused;
+        long handed;
+        long resumed;
 
         @Override
         public String toString() {
             return acknowledged + " commits acknowledged, " + doubted + " in doubt, " + found
                     + " of them found by their key, " + conflicts + " conflicts, " + reads + " reads, " + leads
-                    + " times a replica led, " + crashes + " crashes, " + copies + " copies put in place, " + refused
+                    + " times a replica led, " + handed + " told to hand over, of which " + resumed + " led on, " + crashes + " crashes, " + copies + " copies put in place, " + refused
                     + " refused without doubt";
         }
     }
@@ -198,6 +200,8 @@ final class ClusterTest {
 
     /** One replica and its host. */
     static final class Node {
+        /** The term in which it was told to hand over, and may lead again; 0 if none. */
+        long handedIn;
         final int id;
         FaultyFileIO io;
         final long offset;
@@ -288,6 +292,7 @@ final class ClusterTest {
             n.inbox.clear();
             n.woken.clear();
             n.led = false;
+            n.handedIn = 0;
             n.shard = Shard.openReplica(n.io, own, n.woken::add, (store, host) ->
                     new Replica(store, own, m -> net.send(time, m.from(), m.to(), m), late(n, host), Timestamp.ZERO,
                             () -> time, seed) {
@@ -496,7 +501,10 @@ final class ClusterTest {
             if (leads && !n.led) {
                 tally.leads++;
                 Integer before = leaders.putIfAbsent(n.shard.replica.term(), n.id);
-                if (before != null) {
+                long term = n.shard.replica.term();
+                if (before != null && before == n.id && n.handedIn == term) {
+                    tally.resumed++;            // the one it handed over to did not take the lead
+                } else if (before != null) {
                     throw new Violation("replicas " + before + " and " + n.id + " led term " + n.shard.replica.term());
                 }
             }
@@ -534,8 +542,28 @@ final class ClusterTest {
                 case 1, 2 -> n.io.crashAfter(1 + r.nextInt(8));      // in the midst of what it writes next
                 case 3, 4 -> n.pausedUntil = time + r.nextInt(2_000);
                 case 5, 6, 7 -> n.stuckUntil = time + r.nextInt(2_000);
+                case 8, 9 -> nodes.values().stream().filter(l -> l.shard != null && l.shard.leads()
+                        && l.pausedUntil <= time).findFirst().ifPresent(this::handOver);
                 default -> { }
             }
+        }
+
+        /** An administrator has the leader hand over, to one that may be gone before it has all there is. */
+        private void handOver(Node n) {
+            guarded(n, () -> {
+                int to;
+                try {
+                    to = n.shard.replica.mayTake(0);
+                    n.shard.replica.handOver(to, "an administrator");
+                } catch (dev.vexelray.knowledge.api.EngineException e) {
+                    return;                 // none can take it, or its lead is over already
+                }
+                n.handedIn = n.shard.replica.term();
+                tally.handed++;
+                if (r.nextInt(3) == 0) {
+                    net.part(members, Set.of(to));          // it is never told, or never heard: this one leads again
+                }
+            });
         }
 
         private void crash(Node n) {
@@ -803,7 +831,7 @@ final class ClusterTest {
         if (one == null && seeds >= 100) {
             assertTrue(tally.acknowledged > 50 * seeds && tally.leads > 3 * seeds && tally.crashes > 3 * seeds
                     && tally.copies > seeds / 4 && tally.found > seeds / 20 && tally.conflicts > seeds
-                    && tally.doubted > seeds / 2, tally.toString());
+                    && tally.doubted > seeds / 2 && tally.handed > seeds / 2 && tally.resumed > seeds / 40, tally.toString());
         }
     }
 

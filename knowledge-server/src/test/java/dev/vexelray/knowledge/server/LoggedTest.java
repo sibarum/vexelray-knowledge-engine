@@ -8,6 +8,7 @@ import dev.vexelray.knowledge.time.PhysicalClock;
 import dev.vexelray.knowledge.txn.ReplicaSettings;
 import dev.vexelray.knowledge.txn.ShardSettings;
 import dev.vexelray.knowledge.runtime.Replicator;
+import dev.vexelray.knowledge.wire.Hello;
 import dev.vexelray.knowledge.wire.Ids;
 import dev.vexelray.knowledge.wire.PeerAppended;
 import dev.vexelray.knowledge.wire.PeerAskVote;
@@ -16,6 +17,7 @@ import dev.vexelray.knowledge.wire.PeerHello;
 import dev.vexelray.knowledge.wire.PeerPing;
 import dev.vexelray.knowledge.wire.PeerPong;
 import dev.vexelray.knowledge.wire.Refused;
+import dev.vexelray.knowledge.wire.Specs;
 import dev.vexelray.runtime.link.Peer;
 import dev.vexelray.runtime.link.Peered;
 import dev.vexelray.runtime.link.Peers;
@@ -316,10 +318,15 @@ final class LoggedTest {
             Refused refused = to.host().await(Peers.to(Replicator.PEERS, Refused.TOPIC),
                     m -> ((Peered<?>) m).peer().equals(stranger), Duration.ofSeconds(5)).message();
             assertTrue(refused.toString().contains("is for replicas"), refused.toString());
-            // Nor is a client served by a replica that follows, which says so.
-            RuntimeException follows = assertThrows(RuntimeException.class,
-                    () -> KnowledgeClient.connect("local:" + r.name + "-clients-2").close());
-            assertTrue(FormTest.said(follows).contains("does not lead the shard"), FormTest.said(follows));
+            // Nor is a client served by a replica that follows, should one come as its port closes: it is told so.
+            dev.vexelray.runtime.link.Runtimes.Running second = r.running.get(2).host();
+            Peer late = new Peer("clients", 9, "client");
+            second.publish(Peers.from("clients", Hello.TOPIC), new Peered<>(late,
+                    new Hello(6, 1_000, "OWNER", "", new byte[0])));
+            Refused follows = second.await(Peers.to("clients", Refused.TOPIC),
+                    m -> ((Peered<?>) m).peer().equals(late), Duration.ofSeconds(5)).message();
+            assertEquals(Specs.NOT_LEADER, follows.kind());
+            assertTrue(follows.message().contains("does not lead the shard"), follows.message());
             KnowledgeClient.connect("local:" + r.name + "-clients-1").close();
             r.put("two");
             assertEquals(term, r.shard(1).replication().term(), "the forged messages were not heard");

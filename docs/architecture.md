@@ -700,10 +700,17 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 - **A follower's read is asked for:** `TxnOptions.stale(within)`, read-only, still at or above the client's floor
   (N-12). Everything else goes to the leader.
 
-**Built so far** (slice 7, W6): a cluster of servers runs, one replica of the shard in each, formed and repaired by the
+**Built so far** (slice 7, W7): a cluster of servers runs, one replica of the shard in each, formed and repaired by the
 server's own program while stopped ([building.md](building.md)). They elect, take over and copy their stores, over links
 of their own on which each side proves a shared key. The log says what every wait and failover was due to, and
-`Engine.replicas()` lists them. A client has to be given the leader's address: a follower refuses it.
+`Engine.replicas()` lists them.
+
+- **Only the leader's port for clients is open,** so whatever finds the port that accepts finds the leader: a client given
+  every address, which tries them in turn, or a plain TCP proxy.
+- **A lost leader costs a pause of 2.5 to 4.1 s,** measured over ten kills with the defaults on one machine. Most of it is
+  waiting out the old leader's lease.
+- **An `ADMIN` can hand the lead over** before a planned restart (`Replicas.handOver`), which is recorded in `$audit`. The
+  new leader still waits out the old one's lease.
 
 A shard commits through the replication core. The sequencer sends a batch and goes on, with up to 8 out
 (`knowledge.replica.batches`), each decided against those before it. An answer of any kind waits for every batch sent
@@ -1278,7 +1285,7 @@ with its own plan in `docs/plans/`:
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21, built by 2026-12-22 (§5.5, §6.4, §7.3 and §12.2, *As built in slice 6*). It closes the MVP. No bound is set on embedding (its P-16) |
 
 **Slice 7** is M8, replication: [slice-7-replication.md](plans/slice-7-replication.md), ruled 2026-12-22, built up to
-three servers that replicate and fail over, and sessions that outlive a link (W6).
+three servers that replicate and fail over, sessions that outlive a link, and clients that find the leader (W7).
 
 **The MVP is built (2026-12-22).** Of what §6 and §7 design for one node, it closes without these, none of which has a
 slice:
@@ -1596,7 +1603,8 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     that an ordinary TCP proxy finds it; a session kept for 30 s after its link drops; and every wait that replication
     causes logged with its cause. *Rejected:* changing the replicas while running, replicating open transactions,
     acknowledging on the leader's disk alone. *Open:* bounds on commit latency and stream throughput with three
-    replicas, once measured.
+    replicas, once measured; and whether handing over should save the wait for the old lease, which it does not as
+    built (W7) and which needs a proof first.
 
 ---
 

@@ -33,7 +33,7 @@ import java.util.Arrays;
  * session is ({@link Logins}). The entry that lists it declares the end, {@code @Accept(name = "clients")}, listening
  * at the setting {@code accept.clients.address}.
  */
-@Configuration(daemons = {Sessions.class, Feeds.class}, jobs = {QueryJob.class, PriorityJob.class, TakeJob.class})
+@Configuration(daemons = {Sessions.class, Feeds.class, ClientPort.class}, jobs = {QueryJob.class, PriorityJob.class, TakeJob.class})
 public final class SessionsStarter {
 
     public SessionsStarter() {
@@ -78,7 +78,7 @@ public final class SessionsStarter {
     /**
      * Refuses to start, saying why, a server that would accept clients that must log in with no role able to (A-11),
      * or listen in clear beyond this machine without {@code knowledge.listen.plaintext=true} (G1). Called from
-     * {@link Sessions}' start hook, once the shard's daemons run, so a refusal stops them in order.
+     * {@link ClientPort}'s start hook, once the shard's daemons run, so a refusal stops them in order.
      */
     static void mayListen(Shard shard, Auth auth) {
         String accept = auth.accept();

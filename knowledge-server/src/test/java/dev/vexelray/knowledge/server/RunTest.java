@@ -42,29 +42,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 final class RunTest {
 
-    static final TableDef ITEM = TableDef.builder("item").column("n", ColumnType.INT4).notNull()
-            .uniqueIndex("item_n", "n").build();
+    static final TableDef ITEM = TableDef.builder("counter").column("n", ColumnType.INT4).notNull()
+            .uniqueIndex("counter_n", "n").build();
 
     @TempDir
     Path dir;
 
     static Id counter(Engine e) {
         assertTrue(e.ddl(Ddl.createTable(ITEM)).committed());
-        return e.run(RunOptions.snapshot(), t -> t.insert("item", Row.of(0)));
+        return e.run(RunOptions.snapshot(), t -> t.insert("counter", Row.of(0)));
     }
 
     static int up(Txn t, Id counter) {
-        int n = (Integer) t.get("item", counter).orElseThrow().get(0) + 1;
-        t.update("item", counter, Row.of(n));
+        int n = (Integer) t.get("counter", counter).orElseThrow().get(0) + 1;
+        t.update("counter", counter, Row.of(n));
         return n;
     }
 
     static int value(Engine e, Id counter) {
-        return e.run(RunOptions.snapshot(), t -> (Integer) t.get("item", counter).orElseThrow().get(0));
+        return e.run(RunOptions.snapshot(), t -> (Integer) t.get("counter", counter).orElseThrow().get(0));
     }
 
     /** Threads that count until told to stop. */
-    private static final class Counting {
+    static final class Counting {
         final AtomicInteger done = new AtomicInteger();
         final AtomicInteger runs = new AtomicInteger();
         final AtomicBoolean stop = new AtomicBoolean();
@@ -195,7 +195,7 @@ final class RunTest {
             AtomicInteger runs = new AtomicInteger();
             WriteRefused twice = assertThrows(WriteRefused.class, () -> e.run(RunOptions.snapshot(), t -> {
                 runs.incrementAndGet();
-                return t.insert("item", Row.of(0));
+                return t.insert("counter", Row.of(0));
             }));
             assertTrue(twice.outcome() instanceof Outcome.ConstraintViolated, twice.toString());
             assertEquals(1, runs.get());
@@ -209,7 +209,7 @@ final class RunTest {
 
             // Claimed for longer than it may try.
             runs.set(0);
-            try (Txn p = e.begin(TxnOptions.snapshot().withPriority(Claim.table("item")))) {
+            try (Txn p = e.begin(TxnOptions.snapshot().withPriority(Claim.table("counter")))) {
                 long from = System.nanoTime();
                 EngineException late = assertThrows(EngineException.class,
                         () -> e.run(RunOptions.snapshot().within(Duration.ofMillis(300)), t -> {

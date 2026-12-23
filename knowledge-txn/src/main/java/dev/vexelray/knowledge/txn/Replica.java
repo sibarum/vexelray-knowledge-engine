@@ -1,5 +1,6 @@
 package dev.vexelray.knowledge.txn;
 
+import dev.vexelray.knowledge.api.EngineException;
 import dev.vexelray.knowledge.api.NotLeader;
 import dev.vexelray.knowledge.api.Timestamp;
 import dev.vexelray.knowledge.raft.Ballot;
@@ -283,6 +284,63 @@ class Replica implements Log {
         known = c.leader();
     }
 
+    /**
+     * The replica that would take the lead if asked to (slice 7, W7): {@code to}, or with 0 the one furthest along of
+     * those that answer.
+     *
+     * @throws EngineException if it could not take it, since it is not there, silent or too far behind
+     */
+    synchronized int mayTake(int to) {
+        if (alone) {
+            throw new EngineException("the lead was not handed over: this shard has one replica");
+        }
+        if (to == self) {
+            throw new EngineException("the lead was not handed over: replica " + self + " has it");
+        }
+        long now = millis.getAsLong();
+        long quiet = settings.replica().electionMinMillis();
+        Raft.Follower best = null;
+        String not = null;
+        for (Raft.Follower f : raft.followers()) {
+            if (to != 0 && f.id() != to) {
+                continue;
+            }
+            if (now - f.heard() >= quiet) {
+                not = "replica " + f.id() + " has not answered for " + (now - f.heard()) + " ms";
+            } else if (f.needsCopy()) {
+                not = "replica " + f.id() + " is too far behind for the log, and is being sent a copy of the store";
+            } else if (best == null || f.match() > best.match()) {
+                best = f;
+            }
+        }
+        if (best == null) {
+            throw new EngineException("the lead was not handed over: "
+                    + (not == null ? "there is no replica " + to : not));
+        }
+        return best.id();
+    }
+
+    /**
+     * Hands the lead over to replica {@code to}, once that has all there is: this one decides nothing more. The new
+     * leader waits out this one's lease, as after any change of leader. If {@code to} does not take the lead within the
+     * longest election time, this one leads again.
+     */
+    void handOver(int to, String by) throws IOException {
+        synchronized (this) {
+            Leading l = leading;
+            if (l == null || l.over != null || !raft.accepts()) {
+                throw new NotLeader("this replica does not lead the shard", false);
+            }
+            done(raft.step(millis.getAsLong(), new Input.HandOver(to)));
+            l.over = "it hands the lead over to replica " + to + ", as " + by + " asked";
+            before = self;
+            lostAt = millis.getAsLong();
+            heardAt = lostAt;
+            heardAny = true;
+            lostWhy = l.over;
+        }
+    }
+
     /** Whether a copy of the leader's store has taken this one's place: the shard is to be closed and opened again. */
     boolean copied() {
         return copied;
@@ -381,7 +439,7 @@ class Replica implements Log {
                 elected = 0;
             }
             Leading l = leading;
-            if (raft.role() == Role.LEADER && elected == 0 && (l == null || l.over != null)) {
+            if (raft.accepts() && elected == 0 && (l == null || l.over != null)) {
                 elected();
             }
         }

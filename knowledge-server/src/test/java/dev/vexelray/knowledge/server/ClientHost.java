@@ -136,6 +136,16 @@ public final class ClientHost implements Hosts.Host {
         };
     }
 
+    /** Where the port for clients of {@code s} listens, once it does: it says first that it does not (slice 7, W7). */
+    static String listening(Runtimes.Running s) {
+        for (int n = 1; ; n++) {
+            Listening l = s.await(Listening.TOPIC, n, java.time.Duration.ofSeconds(30)).get(n - 1);
+            if (l.end().equals("clients") && !l.address().isEmpty()) {
+                return l.address();
+            }
+        }
+    }
+
     /** A new address over {@code over}, nobody's yet. */
     static String address(String over) {
         String name = "knowledge-suite-" + ProcessHandle.current().pid() + "-" + NEXT.incrementAndGet();
@@ -182,7 +192,7 @@ public final class ClientHost implements Hosts.Host {
             throw new IOException("the suite's shard runtime did not start: status " + s.status(Runtimes.CLOSE));
         }
         if (connect.equals(accept)) {
-            connect = s.await(Listening.TOPIC, 1, java.time.Duration.ofSeconds(30)).getLast().address();
+            connect = listening(s);
         }
         ClientRuntimeWiring client = new ClientRuntimeWiring();
         Runtimes.Running c = Runtimes.of(client).launch("--connect.server.address=" + connect);

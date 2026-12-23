@@ -186,9 +186,22 @@ public final class ShardEngine implements Engine {
 
     @Override
     public dev.vexelray.knowledge.api.Replicas replicas() {
-        return () -> {
-            new ShardSecurity(shard, role, this::used).admin("list the replicas");
-            return replicas(shard.replication());
+        return new dev.vexelray.knowledge.api.Replicas() {
+            @Override
+            public List<dev.vexelray.knowledge.api.ReplicaInfo> list() {
+                admin("list the replicas");
+                return replicas(shard.replication());
+            }
+
+            @Override
+            public int handOver(int to) {
+                admin("hand over the lead");
+                return shard.handOver(to, role);
+            }
+
+            private void admin(String what) {
+                new ShardSecurity(shard, role, ShardEngine.this::used).admin(what);
+            }
         };
     }
 

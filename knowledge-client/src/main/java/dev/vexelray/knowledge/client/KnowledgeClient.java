@@ -27,13 +27,21 @@ public final class KnowledgeClient {
     static final Duration START = Duration.ofSeconds(60);
 
     private static final String ADDRESS = "connect.server.address";
+    /**
+     * The longest wait between two rounds of the addresses. Short, as a new leader opens its port seconds after the last
+     * one is lost, and no client should then be waiting for its next try.
+     */
+    private static final String BACKOFF = "connect.server.backoff";
+    private static final String BACKOFF_DEFAULT = "250ms";
 
     private KnowledgeClient() {
     }
 
     /**
      * The engine at {@code address}: {@code tcp:<host>:<port>}, {@code uds:<path>}, or {@code local:<name>} for a
-     * server in this JVM.
+     * server in this JVM. For a shard with several replicas, all their addresses, split on commas
+     * ({@code tcp:a:7400,tcp:b:7400,tcp:c:7400}): only the one that leads accepts, and they are tried in turn until one
+     * does, now and whenever the link is lost. Behind a proxy that finds the one that accepts, the proxy's address alone.
      *
      * @throws EngineException if no server answers there, or it refuses this client's protocol
      */
@@ -75,6 +83,9 @@ public final class KnowledgeClient {
         }
         List<String> args = new ArrayList<>(List.of("--" + ADDRESS + "=" + address));
         settings.forEach((key, value) -> args.add("--" + key + "=" + value));
+        if (!settings.containsKey(BACKOFF)) {
+            args.add("--" + BACKOFF + "=" + BACKOFF_DEFAULT);
+        }
         ClientRuntimeWiring wiring = new ClientRuntimeWiring();
         Background client;
         try {

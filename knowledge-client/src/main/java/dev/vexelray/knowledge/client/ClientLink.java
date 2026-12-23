@@ -35,6 +35,7 @@ import dev.vexelray.knowledge.wire.Described;
 import dev.vexelray.knowledge.wire.Done;
 import dev.vexelray.knowledge.wire.Embed;
 import dev.vexelray.knowledge.wire.EndPriority;
+import dev.vexelray.knowledge.wire.HandOver;
 import dev.vexelray.knowledge.wire.Ended;
 import dev.vexelray.knowledge.wire.Changes;
 import dev.vexelray.knowledge.wire.Explain;
@@ -74,7 +75,10 @@ import dev.vexelray.knowledge.wire.CoverageFound;
 import dev.vexelray.knowledge.wire.TakeWork;
 import dev.vexelray.knowledge.wire.WorkList;
 import dev.vexelray.runtime.api.Daemon;
+import dev.vexelray.runtime.api.Local;
+import dev.vexelray.runtime.api.Setting;
 import dev.vexelray.runtime.api.Subscribe;
+import dev.vexelray.runtime.core.Timer;
 import dev.vexelray.runtime.link.LinkState;
 import sibarum.atchung.Sender;
 
@@ -163,6 +167,9 @@ public final class ClientLink {
     private final Sender<Priorities> priorities;
     private final Sender<AskReplicas> askReplicas;
     private final Sender<EndPriority> endPriority;
+    private final Sender<HandOver> handOver;
+    private final Timer timer;
+    private final String addresses;
     private final Sender<TakeWork> takeWork;
     private final Sender<AskCoverage> askCoverage;
     private final Sender<Received> received;
@@ -253,7 +260,11 @@ public final class ClientLink {
                       Sender<Hello> hello, Sender<Proof> proof, Sender<Secure> secure, Sender<Inspect> inspect,
                       Sender<ReadAudit> readAudit, Sender<Priorities> priorities, Sender<EndPriority> endPriority,
                       Sender<TakeWork> takeWork, Sender<AskCoverage> askCoverage, Sender<AskReplicas> askReplicas,
-                      Sender<Received> received, Sender<Leave> leave) {
+                      Sender<Received> received, Sender<Leave> leave, Sender<HandOver> handOver,
+                      @Local Timer timer, @Setting(value = "connect.server.address", def = "") String addresses) {
+        this.handOver = handOver;
+        this.timer = timer;
+        this.addresses = addresses;
         this.received = received;
         this.leave = leave;
         this.askReplicas = askReplicas;
@@ -407,6 +418,16 @@ public final class ClientLink {
         }
         if (w.resumed()) {
             resumed.incrementAndGet();
+        }
+        long was = 0;
+        synchronized (lock) {
+            if (said) {
+                said = false;
+                was = (System.nanoTime() - awaySince) / 1_000_000;
+            }
+        }
+        if (was != 0) {
+            LOG.info("logged in again, " + was + " ms after the link was lost");
         }
         again.forEach(Runnable::run);
         sendWaiting();
@@ -615,6 +636,7 @@ public final class ClientLink {
             case Priorities r -> priorities.send(r);
             case AskReplicas r -> askReplicas.send(r);
             case EndPriority r -> endPriority.send(r);
+            case HandOver r -> handOver.send(r);
             case TakeWork r -> takeWork.send(r);
             case AskCoverage r -> askCoverage.send(r);
             default -> throw new IllegalArgumentException("not a request this client sends: " + request);
@@ -839,6 +861,9 @@ public final class ClientLink {
     public void refused(Refused r) {
         synchronized (lock) {
             if (r.id() == helloId || r.id() == proofId || r.id() == droppedHello || r.id() == droppedProof) {
+                if (Specs.NOT_LEADER.equals(r.kind())) {
+                    return;     // it has just ceased to lead, and closes the link: the next address, or this one again
+                }
                 failLogin("authentication failed: " + r.message());
                 return;
             }
@@ -900,11 +925,64 @@ public final class ClientLink {
         }
     }
 
+    /** How long a call may wait for a server before that is said, and until it is said again. */
+    private static final java.time.Duration WAITS = java.time.Duration.ofSeconds(5);
+    private static final java.time.Duration WAITS_ON = java.time.Duration.ofSeconds(30);
+
+    private static final sibarum.probe.Log LOG = sibarum.probe.Log.of("knowledge.client");
+
+    /** When it was last logged in, and whether a {@link Waited} is due. */
+    private long awaySince;                                          // guarded by lock
+    private boolean watching;                                        // guarded by lock
+    private boolean said;                                            // guarded by lock
+
+    /** Not logged in from now on: has it seen to that this is said if calls wait long. Called with the lock held. */
+    private void away() {
+        if (!watching) {
+            watching = true;
+            awaySince = System.nanoTime();
+            timer.after(WAITS, Waited.TOPIC, new Waited(0));
+        }
+    }
+
+    /** Says which calls wait for a server that can be asked, for how long, and where one is looked for. */
+    @Subscribe
+    public void waited(Waited w) {
+        String line = null;
+        synchronized (lock) {
+            if (in || lost != null) {
+                watching = false;
+                return;
+            }
+            long now = System.nanoTime();
+            // The first may have been made long before the link was lost.
+            long oldest = waiting.isEmpty() ? 0
+                    : (now - Math.max(awaySince, waiting.firstEntry().getValue().made)) / 1_000_000;
+            java.time.Duration next = waiting.isEmpty() ? WAITS : WAITS.minusMillis(oldest);
+            if (oldest >= WAITS.toMillis()) {
+                next = WAITS_ON;
+                line = waiting.size() + (waiting.size() == 1 ? " call waits" : " calls wait") + " for a server, the first"
+                        + " for " + oldest + " ms: " + (connected
+                        ? "one has accepted the connection, and has not answered the login"
+                        : "none has accepted a connection for " + (now - awaySince) / 1_000_000 + " ms at "
+                        + addresses.replace(",", " or ") + ", tried in turn. Of several replicas only the one that leads"
+                        + " accepts: the servers' logs say which does, or why none can")
+                        + ". Each call fails " + ClientEngine.WITHIN_MILLIS / 1_000 + " s after it was made";
+                said = true;
+            }
+            timer.after(next, Waited.TOPIC, new Waited(w.times() + 1));
+        }
+        if (line != null) {
+            LOG.warn(line);
+        }
+    }
+
     /** What has no answer is to be sent again. What was asked of the feeds is not: they ended with the link. */
     private void dropped() {
         List<Waiting> failed = new ArrayList<>();
         synchronized (lock) {
             connected = false;
+            away();
             forgetLogin();
             waiting.values().removeIf(w -> {
                 w.out = false;
@@ -984,7 +1062,7 @@ public final class ClientLink {
     /** Whether asking {@code request}, which belongs to no session, twice may do something twice. */
     private static boolean changes(Record request) {
         return request instanceof Alter || request instanceof Register || request instanceof Secure
-                || request instanceof EndPriority;
+                || request instanceof EndPriority || request instanceof HandOver;
     }
 
     private static String unknown(Record request) {
@@ -992,6 +1070,7 @@ public final class ClientLink {
             case Alter a -> "schema change was applied";
             case Register r -> "registration was applied";
             case Secure s -> "security change was applied";
+            case HandOver h -> "lead was handed over";
             default -> "priority transaction was ended";
         } + " is unknown";
     }

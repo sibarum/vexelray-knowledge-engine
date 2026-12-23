@@ -289,6 +289,36 @@ public final class Shard implements AutoCloseable {
         return replica.events();
     }
 
+    /**
+     * Hands the lead over (slice 7, W7), for a planned restart of this replica: to {@code to}, or with 0 to the one
+     * furthest along. Recorded in the audit first, and committed. From then on this replica decides nothing; the new
+     * leader serves once this one's lease is over.
+     *
+     * @param by the role that asked
+     * @return the replica that is to lead
+     * @throws EngineException if none can take the lead; this one leads on
+     */
+    public int handOver(int to, String by) {
+        leader();
+        int next = replica.mayTake(to);
+        Replication r = replica.replication();
+        if (!audit.keep(by, dev.vexelray.knowledge.api.security.SecurityEvent.LEAD_HANDED_OVER, "from replica "
+                + r.self() + ", in term " + r.term() + ", to replica " + next, HAND_OVER_MILLIS)) {
+            leader();
+            throw new EngineException("the lead was not handed over: its record in the audit was not committed within "
+                    + HAND_OVER_MILLIS + " ms");
+        }
+        try {
+            replica.handOver(next, by);
+        } catch (IOException e) {
+            throw new EngineException("the lead was not handed over: " + e.getMessage(), e);
+        }
+        return next;
+    }
+
+    /** How long a handing over waits for its record in the audit to be committed. */
+    private static final long HAND_OVER_MILLIS = 5_000;
+
     /** How many bytes of log there are from record {@code index} on: what a replica that far has still to be sent. */
     public long logBytesFrom(long index) throws IOException {
         return store.logBytesFrom(index);
