@@ -24,11 +24,12 @@ throughout, and switched on afterwards.
 
 ## Next: distribution
 
-M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Some of its decisions are ruled; the rest wait for the author.
+M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Its decisions are ruled and its proof is
+done; nothing else is built.
 
 | # | Milestone | What |
 |---|---|---|
-| **M8** | Replication | Raft per shard, quorum commits, follower reads by watermark, closed timestamps trailing and leading |
+| **M8** | Replication | Raft per shard, quorum commits, failover, follower reads by watermark, trailing closed timestamps, sessions that outlive a dropped link |
 | **M9** | Horizontal | Placement units and their directory, ownership handoff, the gateway, scatter-gather, cross-shard commits, `SERIALIZABLE` across shards |
 | **M10** | Vertical | Index nodes fed from the log, routing and planner hints |
 | **M11** | External auth | LDAP, Active Directory, OIDC/SAML single sign-on, PAM |

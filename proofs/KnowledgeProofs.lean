@@ -14,3 +14,4 @@ import KnowledgeProofs.Backfill
 import KnowledgeProofs.Feed
 import KnowledgeProofs.Claims
 import KnowledgeProofs.Coverage
+import KnowledgeProofs.Failover

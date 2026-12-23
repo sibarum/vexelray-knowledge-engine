@@ -210,6 +210,29 @@ owner's timestamp cache; the closed timestamp protects them. An owner with a lea
 a new owner whose clock is behind stamps its first commit at its own `clock + λ + 1`, beneath a read a copy served
 under the old owner's promise.
 
+### A leader that is lost
+
+`KnowledgeProofs/Failover.lean` models a replicated shard (slice 7). There is a leader for each term, with a log and a
+clock of its own. The next one takes over without the old one's help, and the old one is never told: it goes on serving.
+A leader commits a **lease** to the log and serves nothing above it, and its successor commits nothing until its own
+clock is `maxOffset` past every earlier leader's lease.
+
+**Raft is taken as given.** The steps allow what Raft guarantees: only the latest leader adds to what is committed, and
+a new leader's log is a prefix of an earlier leader's that holds everything committed. Neither is proved here.
+
+**Commit timestamps rise along the log across leaders** (`log_rises`), **no read is changed by a later leader's commit**
+(`reads_stay`), whether a leader served it, a replaced one, or a follower beneath a closed timestamp, **and no commit is
+applied twice** (`commit_once`). None of these needs a bound on clocks.
+
+**A read sees every commit made before it began** (`acked_seen_after`), at whichever leader, if the two leaders' clocks
+are within `maxOffset`. A replaced leader cannot miss one, because by the time its successor commits its lease has run
+out.
+
+**Both rules are needed.** Without the lease, a new leader with a slow clock commits beneath a read the old one served
+(`no_lease_breaks_read`). If it decides before a record of its own term is committed, it applies a resent commit twice
+(`early_decide_twice`). `failover_goes_through` runs one failover that keeps them, so the theorems are not about
+nothing.
+
 ### Partial copies and per-unit leads
 
 `KnowledgeProofs/Partial.lean` models one shard holding several units, as architecture.md §11.1 has it: one
@@ -337,8 +360,10 @@ version is by then covered beyond `T`. So waiting for coverage has to come befor
 
 - One node only in the commit model. `Moving.lean` combines copies and handoff for one unit, but leaves out
   owner-side reads and idempotency (`Handoff.lean` has those) and commit wait (`Copies.lean` has it).
-  `Partial.lean` has one shard with fixed units, no handoff. No cross-shard commits, no durability quorums, and
+  `Partial.lean` has one shard with fixed units, no handoff. No cross-shard commits, and
   commits still in flight at the old owner when it closes are not modelled.
+- Raft: `Failover.lean` takes its guarantees as what the steps allow. Nor does it show that a leader is ever elected, or
+  model conflicts, claims, or the expiry of idempotency keys.
 - Clock synchronisation is linked to the protocol models by reading, not by one proof. The commit model takes
   timestamps and the deadline check as given; `Copies.lean` takes the `maxOffset` bound as given, and
   `Expiry.lean` shows, in the real-valued clock model, that a copy's freshness check provides it.
@@ -373,6 +398,7 @@ version is by then covered beyond `T`. So waiting for coverage has to come befor
 | `KnowledgeProofs/Expiry.lean` | a copy's freshness check under drift: it gives `Copies.lean`'s offset bound; owner and copy agree on expiry; a cut-off copy stops; commit wait in real time; what the lead must cover |
 | `KnowledgeProofs/Handoff.lean` | moving a unit between owners: log order and reads survive any number of handoffs, no commit is decided twice; the handoff timestamp must not fall, and idempotency keys must move |
 | `KnowledgeProofs/Moving.lean` | copies and handoff together: copies' reads survive any number of handoffs; the handoff timestamp must cover the owner's closed timestamp |
+| `KnowledgeProofs/Failover.lean` | a replicated shard whose leader is lost and replaced: log order, reads and single application survive any number of leaders; a lease in the log, and a record of the new leader's own, are both needed. Raft is taken as given |
 | `KnowledgeProofs/Partial.lean` | one shard of several units with copies of some of them and a lead per unit: partial copies' reads are exact and compose into snapshots; per-unit timestamp order; mixed leads break whole-log order; the HLC refuses leading stamps |
 | `KnowledgeProofs/References.lean` | rows and references over the log: with slice 2's guards, references never dangle at any timestamp; a delete without its range guard leaves one dangling |
 | `KnowledgeProofs/Backfill.lean` | an index built while writers run, backfilled below the watermark: exact from publication on, reads stable; publishing before the backfill misses rows |

@@ -1,7 +1,7 @@
 # Slice 7: replication
 
-Status: **draft, 2026-12-22,** revised that day to the author's rulings on N-3, N-4 and N-7 and their asks on N-10 and
-proxies. The other decisions in §4 are recommendations still; nothing is built.
+Status: **ruled 2026-12-22.** The author ruled on N-3, N-4 and N-7, asked for N-10, N-13 and N-19, and accepted the rest
+as recommended. W0 is done (§13); nothing else is built.
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -133,16 +133,15 @@ The earlier slices' rules hold unchanged. In addition:
 
 ## 4. Decisions for this slice
 
-**Ruled:** N-3, N-4 and N-7 (the author, 2026-12-22). N-10, N-13 and N-19 are new or rewritten to what the author asked
-for. The right-hand column of every row not marked *Ruled* is what I recommend. Those that change architecture.md are
-carried into it in W0.
+**All ruled** (the author, 2026-12-22): N-3, N-4 and N-7 in their own words, the rest as recommended. They are carried
+into architecture.md (§8, §11, §17 Q34).
 
-| | Question | Recommended |
+| | Question | Ruled |
 |---|---|---|
 | **N-1** | What the slice holds. | **All of §2 in one slice,** with followers' reads last (W9), so they can be cut without touching the rest. |
 | **N-2** | The protocol, and who writes it. §15 says Raft. | **Raft as published, written here** (`knowledge-raft`), so that it follows the engine's rules. With two usual additions: a replica asks whether it could win before it raises the term, and a leader that hears from no majority steps down. *Rejected:* an existing Java implementation, which brings threads, reflection and its own log. |
 | **N-3** | How much is proved. | **Ruled (2026-12-22): Raft is not proved again.** Its safety is established, and our use of it is ordinary. What is ours alone is proved: a commit protocol whose leader changes, with N-4's lease (§6.1). That is small, and builds on `Handoff.lean`. The Java core is checked by the simulated cluster, not against a model. |
-| **N-4** | How a new leader stays above everything the old one served (finding 1). | **Ruled (2026-12-22): a lease that is a timestamp, in the log, of 3 s,** with logging that says where the time went and what to change (N-19). The leader commits a record saying "I serve and stamp nothing above *E*", with *E* 3 s ahead (`knowledge.replica.lease`), and renews it as it is used. A new leader finds the last *E* in its log, stamps everything above it, and starts once its own clock is past *E* + `max_offset`. This is the proved handoff rule (§11.1.4) with *H* = *E*. Snapshots are then exact whatever the clocks do. |
+| **N-4** | How a new leader stays above everything the old one served (finding 1). | **Ruled (2026-12-22): a lease that is a timestamp, in the log, of 3 s,** with logging that says where the time went and what to change (N-19). The leader commits a record saying "I serve nothing above *E*", with *E* 3 s ahead (`knowledge.replica.lease`), and renews it as it is used. A new leader finds the last *E* in its log, and commits nothing until its own clock is past *E* + `max_offset`. *Found by the proof (W0):* *E* need bound only reads and closed timestamps, not commit stamps, so a commit never waits for a renewal. Snapshots are then exact whatever the clocks do. |
 | **N-5** | How a log drops records that were never committed (finding 2). | **It appends, and the later record wins.** Each record carries its term and its index. A record at index *i* replaces everything written before it at *i* and above. Sealed segments still never change. Recovery applies what is known committed and holds the rest until the leader says. This is log format 2 and manifest format 3; today's formats are still read. *Rejected:* truncating, which would have to reopen sealed segments. |
 | **N-6** | When a commit is acknowledged. §8 has levels. | **When a majority has forced it to disk.** One level. The leader sends a batch before its own force, so the two run side by side. An asynchronous commit still means not waiting for the answer. *Rejected for now:* acknowledging on the leader's force alone, which loses acknowledged commits in a failover. |
 | **N-7** | How a cluster is formed, and how a machine is replaced (finding 4). | **Ruled (2026-12-22): offline,** as a tool run while the database is stopped. The set of replicas is fixed while it runs. A replica whose directory is empty, or belongs to another forming, refuses to start and says what to do. One of three lost for good leaves the other two serving, so the downtime can be chosen. The tool is §6.5. |
@@ -159,7 +158,7 @@ carried into it in W0.
 | **N-18** | Bounds. | **Item 4's 5 s, item 8's 1.1.** Commit latency and stream throughput with three replicas are measured in W10 and then bounded by the author. Three replicas on one machine share its disk, so those numbers say little about three machines, and the plan says so beside them. |
 | **N-19** | What is logged when replication is slow or changes hands (asked for with N-4). | **Every change and every wait worth noticing, with its cause, its cost and the setting that bears on it** (§6.8). Libraries report events as values; the daemon logs them, through the same `Log` the runtime uses. Repeats are counted, not repeated. *Replicas* shows the same facts on demand. |
 
-**Two to look at:**
+**Two that change what is there today:**
 
 - **N-10** (b) changes what slices 5 and 6 decided: a lost link no longer ends a transaction at once. A client that is
   gone for good holds its claims for 30 s longer.
@@ -193,7 +192,8 @@ a replica's messages. The handler checks which end its peer came by (§9).
 ### 6.1 The proofs (`proofs/`)
 
 **`Failover.lean`,** and nothing else (N-3). The commit protocol run by a succession of leaders over one log. It takes
-from Raft, unproved here, that a committed record is in every later leader's log. N-4's lease is *H* in `Handoff.lean`:
+from Raft, unproved here, that a committed record is in every later leader's log, and that only the latest leader adds
+to what is committed. A replaced leader is never told, and goes on acting in the model:
 
 | Theorem | It says |
 |---|---|
@@ -210,6 +210,16 @@ from Raft, unproved here, that a committed record is in every later leader's log
 
 So a new leader's first record is its own lease, and its sequencer opens once that is committed and applied. That is
 also Raft's own rule, that a leader commits a record of its term before it counts earlier ones as committed.
+
+**What the model asks of the code,** beyond N-4's row. W3 and W4 build to these:
+
+- **The leases to wait out are all those of earlier terms in the new leader's log,** committed or not.
+- **A new leader's clock starts at or above the highest commit stamp in its log,** as recovery does today.
+- **A leader serves a read only under a lease it knows to be committed,** and with none of its own batches in flight at
+  or below it.
+- **A closed timestamp carries the length of the leader's log when it was made.** A follower serves beneath it only once
+  it has applied that much.
+- **A leader that has not opened refuses reads too,** not only commits.
 
 ### 6.2 The replication core (`knowledge-raft`)
 
@@ -339,7 +349,7 @@ the `Supervisor`'s lines.
 | When | The line says | And suggests |
 |---|---|---|
 | **A failover** | Who leads now, in which term, why the last stopped, and where the time went: noticing, electing, waiting out the lease, applying, opening | The largest part's setting: `election`, `lease`, or what made applying slow |
-| **A lease wait** | A read or commit waited for a renewal, for how long | Often: a slow disk or follower, or a lease too short for them |
+| **A lease wait** | A read waited for a renewal, for how long | Often: a slow disk or follower, or a lease too short for them |
 | **A slow majority** | Batches wait over 100 ms (`knowledge.replica.slow`); which replica is slow, and whether it is its disk or the network | That machine's disk or link |
 | **A follower falling behind** | How far, in records and time, and whether it is gaining | Before it passes `keep`, that a copy of the segments is coming |
 | **Too many elections** | Three in a minute, with who asked and why | If the leader was only paused, a longer `election`; the pause is measured and given |
@@ -471,3 +481,12 @@ them.
 **M9** spreads the data: placement units and their directory, several shards, the gateway, ownership handoff,
 cross-shard commits and leading closed timestamps. It builds on this slice's lease, which is the handoff rule applied
 to a whole shard, and on its copies, which M9 filters to some units.
+
+---
+
+## 13. As built
+
+**W0 (2026-12-22).** `Failover.lean` proves §6.1's four theorems and both counterexamples, with a run of one failover
+that keeps the rules. `lake build` succeeds with no `sorry`, and `AxiomCheck` finds only the three standard axioms. The
+model relaxed one rule, that the lease bounds commit stamps (N-4), and fixed what §6.1 lists for the code. The rulings
+are in architecture.md.

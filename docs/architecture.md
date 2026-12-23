@@ -682,6 +682,17 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
 - A transaction or cursor open on a lost link fails with `link lost`. The server abandons the session's open
   transactions once the link is down.
 
+**Decided for slice 7, not built** (2026-12-22; [slice-7-replication.md](plans/slice-7-replication.md) §4):
+
+- **One durability level:** a commit is acknowledged when a majority of its shard's replicas have forced it to disk
+  (N-6). A single node is a majority of one, so nothing changes there.
+- **A dropped link no longer ends a session** (N-10). The leader keeps it, with its open transactions, claims and
+  cursors, for 30 s, and a client back by then carries on. A transaction still ends when the leader itself is lost.
+- **`Engine.run(options, work)`** runs a transaction again after a conflict, a restart or a failover, and never one that
+  may have committed.
+- **A follower's read is asked for:** `TxnOptions.stale(within)`, read-only, still at or above the client's floor
+  (N-12). Everything else goes to the leader.
+
 ---
 
 ## 9. Storage engine (per shard)
@@ -770,8 +781,8 @@ hooks, portability rules, spawning) is specified in `vexelray-runtime`'s `docs/p
   it (a `Wake` state keyed by step, sent by the libraries through `Wakeup`), so an idle shard calls no step. A step
   that reports more work wakes its daemon again for the next frame instead of looping. The compactor and the vector
   step also tick on the runtime's `Timer` (every 10 s), because their horizon and checkpoint age move with time, not
-  with writes. The five daemons share one `Shard`, as the testkit's driver threads do, until M8 splits them by
-  messages. Slice 6 added a sixth, coverage.
+  with writes. The five daemons share one `Shard`, as the testkit's driver threads do, and go on sharing it in M8, since
+  replication is between runtimes (slice 7, N-16). Slice 6 added a sixth, coverage.
 - **The sequencer's frame is 100 µs**, measured on Windows against `LocalDriver` with every commit forced to the log:
   a lone commit's median 1.87–1.96 ms on daemons against 1.87–1.90 ms (at most 0.08 ms more), and a 16-thread storm
   at 92–120% of `LocalDriver`'s throughput. A 1 ms frame cost 0.13–0.32 ms a commit and up to a quarter of a storm.
@@ -908,6 +919,10 @@ can be written beneath them. The closed timestamp's offset from the owner's cloc
 - **The offset comes from declarations.** Read-mostly reference data leads, write-heavy data trails, and an SLA that
   asks for present-time local reads is what sets a lead (§11.1.3).
 
+**In M8 only trailing ones are built,** one for the whole shard (slice 7, N-11). Leading ones need placement units, and
+come with them in M9: with one unit a shard, every commit would pay the lead. A closed timestamp is sent with the place
+in the log it was made at, and a follower serves beneath it only once it has applied that far.
+
 #### 11.1.2 Placement: from declarations, then from use
 
 Placement uses four sources, in the order they become known:
@@ -954,6 +969,11 @@ Placement decisions are commits to the directory, so they are in the log, and a 
 with its placement.
 
 #### 11.1.4 Moving ownership
+
+*A leader lost, rather than handing over,* is slice 7's case (N-4). It cannot say up to where it served. So it commits a
+**lease** to the log, 3 s ahead, and serves nothing above it. Its successor finds the lease in its own log, and commits
+nothing until its clock is `max_offset` past it. Proved (§16.1, `Failover.lean`). The rest of this section is about a
+planned move.
 
 Moving a unit from owner A to owner B: A closes the unit at a handoff timestamp *H* and stops accepting commits on
 it. *H* is at or above every commit in the unit's log, every read A served on the unit, **the unit's previous
@@ -1200,7 +1220,7 @@ enforces it. Modules fall into three layers, and only the top two ever depend on
 | `knowledge-query` / `knowledge-exec` | Analyser, planner, `EXPLAIN`; executor, fetch plans, audit records, later scatter-gather. The plan IR and the typed query builder are in `knowledge-api`. | Slice 2 on |
 | `knowledge-processor` | The annotation processor: entity codecs, catalog definitions, metamodel, schemas. Compile time only. | Slice 2 |
 | `knowledge-auth` | The authenticator SPI, SCRAM-SHA-256 and tokens at both ends, verifiers. No server code, so the client uses it. Roles, grants and row security are in `knowledge-txn`, beside the catalog. | M6 |
-| `knowledge-raft` | Log replication. | Later |
+| `knowledge-raft` | Raft as published: elections and log replication. No thread, clock, file or link of its own. | Slice 7 |
 
 **Daemons and wire** (depend on `vexelray-runtime`): `knowledge-shard-runtime` (the step and status daemons,
 `ShardStarter`, `Wake`, `ShardStatus`; slice R), `knowledge-shard-replica` (the shard-replica runtime's entry; slice
@@ -1235,8 +1255,8 @@ with its own plan in `docs/plans/`:
 | **M6** | M6: built-in authentication, roles, grants, row security, the engine privileges, a stored security audit (its A-1). Before slice 6, which needs its `COMMIT_PRIORITY` | [slice-M6-auth.md](plans/slice-M6-auth.md); ruled 2026-12-20, built by 2026-12-21 (§1, §4.4, §5.3, §12, §13, *As built in M6*). Its latency bound (A-21) was set 2026-12-21: a policy costs at most 1.5 times its absence |
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21, built by 2026-12-22 (§5.5, §6.4, §7.3 and §12.2, *As built in slice 6*). It closes the MVP. No bound is set on embedding (its P-16) |
 
-**Slice 7** is M8, replication: [slice-7-replication.md](plans/slice-7-replication.md), drafted 2026-12-22, its
-decisions ruled in part.
+**Slice 7** is M8, replication: [slice-7-replication.md](plans/slice-7-replication.md), ruled 2026-12-22, its
+proof done and nothing else built.
 
 **The MVP is built (2026-12-22).** Of what §6 and §7 design for one node, it closes without these, none of which has a
 slice:
@@ -1256,8 +1276,8 @@ slice:
 | **M5** | Vectors | Vector sets with embedding keys and instructions, coefficients, scoring modes, flat index, then HNSW with re-scoring and filtering. Recall measured against flat. Several embedding versions per semantic index, synchronous versions, default switch (§5.5). |
 | **M6** | Auth | Built-in authentication, roles, grants, row-level security across queries, graph and vector; engine privileges. |
 | **M7** | Server | Wire protocol, Java client, streamed micro-commits with changefeeds, priority transactions. Asynchronous embedding versions: embedders, backfill, coverage watermark (§5.5). |
-| **M8** | Replication | Raft per shard, quorum commits, follower reads by watermark, closed timestamps trailing and leading (§11.1.1). |
-| **M9** | Horizontal | Placement units and the directory, ownership handoff, scatter-gather, cross-shard commits, placement from declarations and use (§11.1), distributed `SERIALIZABLE`. |
+| **M8** | Replication | Raft per shard, quorum commits, failover, follower reads by watermark, trailing closed timestamps (§11.1.1). Sessions that outlive a dropped link. Clusters behind a TCP proxy, formed and repaired offline. |
+| **M9** | Horizontal | Leading closed timestamps (§11.1.1). Placement units and the directory, ownership handoff, scatter-gather, cross-shard commits, placement from declarations and use (§11.1), distributed `SERIALIZABLE`. |
 | **M10** | Vertical | Index nodes, log-fed remote indexes, routing and hints. |
 | **M11** | External auth | LDAP, AD, SSO, PAM. |
 
@@ -1330,6 +1350,13 @@ timestamp (`forget_closed_breaks_read`), are fixed in §11.1.4.
   (`late_vector_unseen`). Two limits: the model takes a digest to be the sources themselves, so a collision is outside
   the proof, and it follows one commit at a time, where the tracker follows batches. That difference hid a fault the
   full build found (slice 6 §6.6).
+- **Slice 7's proof target, before its W1:** *Done.* A shard whose leader is lost and replaced, without its help and
+  perhaps without its knowledge (`Failover.lean`). Raft itself is taken as given, not proved again (its N-3, ruled by
+  the author). With a lease in the log, commit timestamps still rise along it (`log_rises`), and no read by any leader
+  or follower is changed by a later leader's commit, whatever the clocks (`reads_stay`). A commit resent to a new leader
+  is applied once (`commit_once`). With clocks within `max_offset`, a read at a leader sees every commit made before it
+  began (`acked_seen_after`). Without the lease a read is changed (`no_lease_breaks_read`), and a leader that decides
+  before a record of its own is committed applies a resent commit twice (`early_decide_twice`).
 - **The model is an oracle.** Its definitions are computable, so the Java sequencer and anomaly tests run the same
   histories through both and compare, with claims, releases and guards among them.
 - **Deadlock is refused, not timed out.** Daemons can only deadlock through a cycle of blocking asks; the runtime's
@@ -1370,7 +1397,8 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
    single-owner, is guessed from the schema, declared queries and SLAs, then follows recorded use, and is limited
    by "never worse than a single shard" as §11.1.3 makes it checkable. *Open:* the cost model and margins for
    adopting a placement; how SLAs are declared; how small a placement unit may get before the directory costs more
-   than it saves; how hub copies in a graph are chosen.
+   than it saves; how hub copies in a graph are chosen. *Decided for slice 7 (2026-12-22):* replication comes first,
+   for a whole shard (Q34).
 8. **Untrusted clients and streaming.** May untrusted clients use streamed micro-commits, and with what limits?
    *Decided for slice 5 (2026-12-06, its C-12):* yes, with server timestamps only, and at most
    `knowledge.stream.inflight` (1,000) micro-commits per session without an outcome. Every session is untrusted
@@ -1513,7 +1541,10 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     `createToken`, crosses it once, since the client makes it. With `StoredKey` and one
     observed login an eavesdropper could log in, so until links are encrypted the loopback rule below is what protects
     it. The server listens on UDS and loopback TCP, and refuses any other TCP address unless
-    `knowledge.listen.plaintext=true`. *Open, for elektro-Q:* TLS or AEAD on TCP, and then whether the engine
+    `knowledge.listen.plaintext=true`. *Decided for slice 7 (2026-12-22, its N-14):* links between replicas follow
+    the same rule, and need it more, since they carry the whole database. Behind a proxy on the server's own machine
+    the server listens on loopback and passes the rule, though the way from the client to the proxy is in clear.
+    *Open, for elektro-Q:* TLS or AEAD on TCP, and then whether the engine
     requires it beyond loopback.
 29. **Who may create a table (§12.2).** M6's A-4 makes a table's creator its owner, but nothing says who may create
     one. The engine has no schemas to grant `CREATE` on, and a member of an admin role holds `ADMIN`. So if only
@@ -1537,6 +1568,13 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     slice 6 W7 (2026-12-22), by reading the code.* *Open:* end it at X, which would cut off long reads; keep it from
     holding back cleanup past the cap on R and fail its reads with "snapshot too old", as §7.4 designs; or only show
     open transactions to an admin.
+34. **Replicating a shard (§8, §11).** *Decided for slice 7 (2026-12-22, its N-1 to N-19), not built:* Raft as
+    published, written here; a 3 s lease in the log; one durability level, a majority; the set of replicas fixed while
+    the database runs, and formed or repaired by a tool while it is stopped; the client port open on the leader only, so
+    that an ordinary TCP proxy finds it; a session kept for 30 s after its link drops; and every wait that replication
+    causes logged with its cause. *Rejected:* changing the replicas while running, replicating open transactions,
+    acknowledging on the leader's disk alone. *Open:* bounds on commit latency and stream throughput with three
+    replicas, once measured.
 
 ---
 
