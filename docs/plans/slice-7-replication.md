@@ -1,7 +1,7 @@
 # Slice 7: replication
 
 Status: **ruled 2026-12-22.** The author ruled on N-3, N-4 and N-7, asked for N-10, N-13 and N-19, and accepted the rest
-as recommended. W0 to W5 are done (§13).
+as recommended. W0 to W6 are done (§13).
 This is M8 in [architecture.md](../architecture.md) §15: what is built, the decisions it needs, the order to build it
 in, and how each step is shown to be done.
 
@@ -694,3 +694,46 @@ are in architecture.md.
 - **For `vexelray-runtime` (G6, proposed):** a server restarts its shard three times in its life, and the count never goes
   back. Every copy of the store uses one, so a server that runs for months can run out. With `--spawn.shard.in=same`
   there is no child to restart, and a copy ends the server. A count that refills after a while of running well would do.
+
+### W6: sessions that outlive a link (done 2026-12-23)
+
+- **A dropped link is a pause.** Transactions, priority ones too, their claims, cursors, queries, streams and schema
+  changes go on once the client is back within 30 s (`knowledge.session.resume`; `0s` ends a session with its link, as
+  before). It serves a single node as well as a cluster.
+- **How.** `Hello` names the session, or asks for a name; `Welcome` gives the name and says whether the session goes on.
+  The client sends again every request it has no answer to, in order and under its number, before anything new. The
+  server runs each number once (`Replies`), and keeps each reply until `Received` says that it came. `Leave` ends a
+  session at once.
+- **What waits at the client's end while the link is down** reaches the server before the login. It is left out there,
+  and sent again by the client, or it would be done before what the drop had lost.
+- **The name is 16 random bytes,** of use only to someone who logs in as the same role. It crosses in clear until links
+  are encrypted (G3).
+- **Bounds, provisional:** 16,384 replies or 128 MiB kept for one session. The client says what it has had every 64
+  replies or 64 KiB, so only one that never does meets them. Its session then ends with its link.
+- **A session that is gone** (a restart, another leader, 30 s away) is what a lost link used to be: `SessionLost` for what
+  was open, a commit's answer settled by its key, a micro-commit sent again. A `begin` caught by it is simply asked
+  again. A schema or security change that had been sent fails as `OutcomeUnknown`.
+- **`Engine.run`** is in `Attempts`, for every engine. It waits 2 ms, then twice as long each time up to half a second,
+  for 60 s unless told otherwise. `Engine.settle(key)` is public as well: what became of a commit, or that it is not
+  applied and never will be.
+- **A silent link and an ordinary transaction.** Noticing takes 30 s, and a write must commit within 30 s of its
+  snapshot (δ). So such a transaction is kept, but is too late to commit; `run` begins it again. Priority transactions
+  and reads go on.
+- **The log** warns when links drop three times in a minute, says how long they had been idle, and names an idle limit
+  in between if that is always about the same. It also says when a session ended for want of its client, and what was
+  open in it.
+- **Shown by:**
+  - `ResumeTest`: item 12, with 80 cuts spread over every byte of a transaction, each way, for ordinary and priority ones;
+    a client gone for too long; one that closes; a link that dies silently (given up after 30.3 s);
+  - `SessionTest`: the protocol, message by message; `RepliesTest` and `LinkLogTest`;
+  - `RunTest`: four threads counting up one row through conflicts, 20 lost sessions and five restarts of the server, and
+    ending at the number of runs that returned; `AttemptsTest`: each way that a commit can end;
+  - `LostStreamTest`, both ways; `LostLinkTest`, `PriorityLinkTest` and `CoverageLinkTest` with `0s`, for lost sessions.
+- **Planted faults:** a request done again, any role given the session, early requests kept, a session that never ends,
+  `Leave` ignored, nothing sent again, and a commit in doubt run again. Each turns a test red. Sending again in the
+  wrong order does not: only inserts are sent without waiting for the one before, and their order means nothing.
+- **An older fault, found by `SessionTest`:** a role changed at the moment the first admin was being made
+  (`knowledge.auth.init.file`) could end the server with status 70. The admin is now tried again.
+- **A test corrected:** `FormTest` took one copy of the store to be always enough. With its log of 32 KiB the leader can
+  drop more before the first is in use, and sends another.
+- **Until W7,** a client whose server becomes a follower is refused at its next login, and does not look for the leader.

@@ -169,8 +169,10 @@ compactor, index builder, vector step, coverage) is a daemon parked until work w
 | Client | `KnowledgeClient.connect("tcp:host:port", credentials)` (or `uds:<path>`): the same `Engine` interface as embedded |
 
 An application cannot tell a client from the engine in process, except by latency. Over the client a read costs about
-0.04 ms more in-VM and 0.07 ms more over loopback TCP. A lost link loses nothing: the client settles each commit whose
-outcome it missed by its idempotency key, so every commit applies at most once and the caller learns which. Design:
+0.04 ms more in-VM and 0.07 ms more over loopback TCP. A link that drops is a pause: the server keeps the session for
+30 s, and open transactions, cursors and streams go on where they were. If the server itself is restarted, the client
+settles each commit whose outcome it missed by its idempotency key, so every commit applies at most once and the caller
+learns which. `Engine.run` retries a whole transaction after a conflict or a restart. Design:
 [architecture.md §11.0, §13](architecture.md#13-deployment-modes-and-interfaces). Built in
 [slice R](plans/slice-R-runtime.md) and [slice 5](plans/slice-5-server.md).
 

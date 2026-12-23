@@ -739,6 +739,11 @@ public final class Shard implements AutoCloseable {
         return new Transaction(this, leading, TxnOptions.snapshot(), snapshot, role, null).refusedAtCommit();
     }
 
+    /** What {@link #priorities} lists {@code t} as, or -1 if it is no priority transaction. */
+    public static long priority(Txn t) {
+        return t instanceof Transaction x ? x.priority() : -1;
+    }
+
     /** The open priority transactions, the first to begin first. */
     public List<dev.vexelray.knowledge.api.security.PriorityInfo> priorities() {
         return leader().priorities.list();
@@ -1539,6 +1544,11 @@ public final class Shard implements AutoCloseable {
                 ? Optional.of(d.original()) : Optional.<Outcome>empty());
     }
 
+    /** {@link #settle(byte[], String)}, waited for. */
+    public Optional<Outcome> settled(byte[] key, String role) {
+        return waited(settle(key, role));
+    }
+
     /**
      * {@code count} new IDs for rows of {@code table}, allocated now as an insert allocates one (slice 5 plan C-11): a
      * block a client takes its inserts and new references from. One not used is a gap, as an abort's is.
@@ -1813,6 +1823,10 @@ public final class Shard implements AutoCloseable {
     }
 
     Outcome await(java.util.concurrent.CompletableFuture<Outcome> outcome) {
+        return waited(outcome);
+    }
+
+    private <T> T waited(java.util.concurrent.CompletableFuture<T> outcome) {
         try {
             return outcome.get(settings.waitMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {

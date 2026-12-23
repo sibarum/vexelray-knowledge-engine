@@ -31,8 +31,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Priority transactions and their session (slice 6 plan §1 item 4, §6.8): a lost link ends one and frees its claims,
- * wherever it was cut, and what a client sends for one while a call of it is on the job pool is handled in its turn.
+ * Priority transactions and their session (slice 6 plan §1 item 4, §6.8): a session that ends, here with its link, ends
+ * one and frees its claims, wherever it was cut, and what a client sends for one while a call of it is on the job pool
+ * is handled in its turn.
  */
 final class PriorityLinkTest {
 
@@ -81,7 +82,7 @@ final class PriorityLinkTest {
         int cutWhileOpen = 0;
         try (Relay relay = new Relay(port)) {
             ClientHost.Linked l = ClientHost.open(new DirectoryFileIO(dir), ShardSettings.defaults(),
-                    "tcp:127.0.0.1:" + port, relay.address());
+                    "tcp:127.0.0.1:" + port, relay.address(), "--knowledge.session.resume=0s");
             Shard shard = l.server().shard();
             try (ClientEngine e = l.engine()) {
                 assertTrue(e.ddl(Ddl.createTable(ITEM)).committed());

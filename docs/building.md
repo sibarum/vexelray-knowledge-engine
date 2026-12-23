@@ -48,6 +48,11 @@ unless `--knowledge.listen.plaintext=true` accepts that.
 `--spawn.shard.in=same` runs the shard in the server's JVM instead of a child process. Addresses are
 `tcp:<host>:<port>`, `uds:<path>` or `local:<name>` (in-VM).
 
+**A client whose link drops** has 30 s to come back to its session (`--knowledge.session.resume=30s`; `0s` ends each
+session with its link). Until then the session holds what it had open: claims, snapshots, and its place among its role's
+`sessions.max`. A proxy in front must pass TCP through and allow a link to be idle for more than 10 s, since both ends
+send something every 10 s. If it does not, the log says that links drop often, and after how long idle.
+
 **As a cluster** (slice 7, being built: a client has to be given the address of the server whose replica leads). Each
 server runs one replica. While they are stopped, one directory is formed, copied to every machine, and each copy is given
 its number:
@@ -140,7 +145,7 @@ The full table is [architecture.md §14](architecture.md#14-module-layout).
 | Query, graph and vector fuzzers | Every plan against a naive evaluator; HNSW for visibility and recall |
 | Recall | Every approximate vector index against flat search |
 | Feed checker | Changefeeds against the log: every change once, in order, watermarks final |
-| Lost links | Links cut at random under streams and transactions: every commit applied exactly once |
+| Lost links | Links cut at any byte under streams, transactions and cursors: all go on, and nothing is done twice. The same with sessions that end with their link: every commit applied exactly once |
 | Native | The acceptance workload, the server and the client binaries, with empty reachability config; the crypto's known answers |
 
 The shared suites run four ways: on stepped objects, on daemons, on three replicas, and through a client over a link

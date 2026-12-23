@@ -59,7 +59,7 @@ final class ResentStreamTest {
         try {
             Shard shard = wiring.shard();
             assertTrue(shard.ddl(Ddl.createTable(ITEM)).committed());
-            r.publish(Peers.from("clients", Hello.TOPIC), new Peered<>(CLIENT, new Hello(1, 30_000, "OWNER", "")));
+            r.publish(Peers.from("clients", Hello.TOPIC), new Peered<>(CLIENT, new Hello(1, 30_000, "OWNER", "", null)));
             r.await(Peers.to("clients", Welcome.TOPIC), 1, Duration.ofSeconds(10));
 
             disk.forceMillis = 30_000;                  // until it is told to be quick, nothing is answered

@@ -468,11 +468,20 @@ public final class Specs {
     /** {@link Refused}'s kind for a write or claims refused by a claim or a conflict (slice 6): {@code WriteRefused}. */
     public static final String WRITE_REFUSED = "write refused";
 
+    /** {@link Refused}'s kind from a replica that does not lead, or leads no more (slice 7): {@code NotLeader}. */
+    public static final String NOT_LEADER = "not leader";
+
+    /** The same, of a commit that may yet be committed: {@code NotLeader.inDoubt}. */
+    public static final String IN_DOUBT = "in doubt";
+
     /** The refusal of request {@code id}, which failed with {@code e}: its kind and its text. */
     public static Refused refused(long id, Throwable e) {
         String message = e.getMessage() == null ? e.toString() : e.getMessage();
         if (e instanceof WriteRefused w) {
             return new Refused(id, WRITE_REFUSED, message, outcome(w.outcome()));
+        }
+        if (e instanceof dev.vexelray.knowledge.api.NotLeader n) {
+            return new Refused(id, n.inDoubt() ? IN_DOUBT : NOT_LEADER, message, null);
         }
         return new Refused(id, e instanceof QueryTooLarge ? TOO_LARGE
                 : e instanceof dev.vexelray.knowledge.api.security.AccessDenied ? DENIED : REFUSED, message, null);
@@ -485,6 +494,9 @@ public final class Specs {
             case DENIED -> new dev.vexelray.knowledge.api.security.AccessDenied(r.message());
             case WRITE_REFUSED -> r.outcome() == null ? new EngineException(r.message())
                     : new WriteRefused(outcome(r.outcome()));
+            case NOT_LEADER -> new dev.vexelray.knowledge.api.NotLeader(r.message(), false);
+            case IN_DOUBT -> new dev.vexelray.knowledge.api.NotLeader(r.message(), true);
+            case NOT_APPLIED -> new dev.vexelray.knowledge.api.SessionLost(r.message());
             default -> new EngineException(r.message());
         };
     }

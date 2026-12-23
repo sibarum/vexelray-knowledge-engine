@@ -9,7 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Who each linked client logged in as (M6 plan G3): written by {@link Sessions} when a session logs in, before it is
  * told, and read by {@link Feeds}, which hears the same peers. A client subscribes only after its {@code Welcome}, so
- * the write is seen by then. Removed when the session ends.
+ * the write is seen by then. Removed when its link ends, even if the session goes on by another: feeds end with a link.
  */
 public final class Logins {
 
@@ -30,17 +30,6 @@ public final class Logins {
     }
 
     /** The login of {@code peer}, or null if it has not logged in, or its session has ended. */
-    /** How many sessions are logged in as {@code role} (A-18's {@code sessions.max}). */
-    public int count(String role) {
-        int n = 0;
-        for (Login l : byPeer.values()) {
-            if (l.role().equals(role)) {
-                n++;
-            }
-        }
-        return n;
-    }
-
     public Login get(Peer peer) {
         return byPeer.get(peer);
     }

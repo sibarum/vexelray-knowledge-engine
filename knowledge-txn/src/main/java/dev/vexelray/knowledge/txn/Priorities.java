@@ -508,7 +508,7 @@ final class Priorities {
             synchronized (p) {
                 snapshot = p.snapshot;
             }
-            out.add(new PriorityInfo(p.id, p.role, p.begun, snapshot, p.rows, p.bytes));
+            out.add(new PriorityInfo(p.id, p.role, p.begun, snapshot, p.rows, p.bytes, false));
         }
         return out;
     }

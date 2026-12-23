@@ -32,7 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * Slice 5 plan §1 item 4, for interactive transactions (W3, C-6): a client's link to its server is cut ten times, at
+ * Slice 5 plan §1 item 4, for interactive transactions (W3, C-6), with a server that ends each session with its link
+ * ({@code knowledge.session.resume=0s}; {@link ResumeTest} has the others): a client's link to its server is cut ten times, at
  * random points, under transactions from several threads at once, through a {@link Relay} on loopback TCP. The client
  * reconnects as a new session each time, and settles every commit whose outcome a cut took by its idempotency key.
  *
@@ -86,7 +87,7 @@ final class LostLinkTest {
         Map<Integer, String> unknown = new ConcurrentHashMap<>();
         try (Relay relay = new Relay(port)) {
             ClientHost.Linked l = ClientHost.open(new DirectoryFileIO(dir), ShardSettings.defaults(),
-                    "tcp:127.0.0.1:" + port, relay.address());
+                    "tcp:127.0.0.1:" + port, relay.address(), "--knowledge.session.resume=0s");
             try (ClientEngine e = l.engine()) {
                 assertTrue(e.ddl(Ddl.createTable(ITEM)).committed());
                 AtomicInteger next = new AtomicInteger();

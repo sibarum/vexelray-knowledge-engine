@@ -494,7 +494,7 @@ claims, and only then (§7.3).
   nothing. The server refuses a late commit (`DeadlineExceeded`), which is what safety needs; the client learns so only
   then.
 - **An open transaction holds back cleanup for as long as it is open,** past X too. The horizon is the oldest open
-  snapshot, and nothing ends a normal transaction whose deadline has passed. A lost link abandons its session's, but
+  snapshot, and nothing ends a normal transaction whose deadline has passed. A client gone abandons its session's, but
   one that a live client forgets, or that runs in process, stays. §17 Q33.
 
 ### 6.4 Conflict detection and ranking
@@ -583,9 +583,9 @@ A bidirectional stream on one session:
 - **In flight:** at most `knowledge.stream.inflight` (1,000) micro-commits per session without an outcome (§17 Q8).
   The client holds itself to the limit, and `send` waits for one to end.
 - **New IDs** come from the session's blocks (§17 Q18), so a stream needs no round trip to name a new row.
-- **A lost link** resends each micro-commit still without an outcome, whole and under its key. The server applies it
-  once, whichever copy the sequencer decides first, and a resend answered as a duplicate gives the caller the first
-  outcome.
+- **A link that drops** is resumed, as below. If the session itself is lost, each micro-commit still without an outcome
+  is sent again, whole and under its key. The server applies it once, whichever copy the sequencer decides first, and a
+  resend answered as a duplicate gives the caller the first outcome.
 - **Throughput,** 10,000 one-row commits, default settings on a real directory, four runs on Windows:
 
   | | Commits/s |
@@ -633,8 +633,9 @@ does not raise a role's normal commits in rank. It is **pessimistic**, so nothin
 - **The budget,** by default: 100,000 rows (`knowledge.priority.rows`, where a table or subtree counts the rows in it),
   16 MiB of writes (one log record, as for any commit), 4 open at once (`knowledge.priority.max`) and an hour
   (`knowledge.priority.age`). 16 MiB is little for a migration: 100,000 rows of more than about 160 bytes do not fit.
-- **What ends one:** its commit, its close, its age, its budget, a lost link, or an admin (`Security.endPriority`).
-  `Security.priorities()` shows an admin the open ones, with role, age, snapshot, rows and bytes. Each one's beginning
+- **What ends one:** its commit, its close, its age, its budget, its session's end, or an admin (`Security.endPriority`).
+  `Security.priorities()` shows an admin the open ones, with role, age, snapshot, rows and bytes, and whether the client
+  is away. Each one's beginning
   and end is recorded in `$audit`. A crash ends them all, since claims are only in memory.
 - **What it costs others:** nothing measurable without claims. A lone commit takes 1.00 of what it did before, and
   10,000 micro-commits 0.96. A write that needs a claim of its own takes about 1.5 ms, against 0.05 ms over a link when
@@ -673,27 +674,33 @@ are retained for **R**, with a hard cap; a query older than that fails with a "s
   changes and its feeds. It is sent with each `begin`, and the server refuses a snapshot below it. A transaction
   begun at a trusted snapshot carries none. Proved in the model (`read_your_writes`, `Feed.lean`), so M8's copies
   keep it.
-- **An outcome lost with its link** (slice 5, C-6). Every commit through the client carries an idempotency key: the
+- **A dropped link does not end a session** (slice 7, N-10, W6). The server keeps it for 30 s
+  (`knowledge.session.resume`), with its open transactions, claims and cursors. The client reconnects, logs in as the
+  same role, names its session and is given it back. It sends again every request without an answer, in order and under
+  its number. The server does those it had not heard, and repeats its reply to the others, which it keeps until the
+  client says they came. So nothing is done twice, and a call only waits. A client that closes ends its session at once.
+- **An outcome lost with its session** (slice 5, C-6): the server was restarted, another leads, or the client was away
+  for too long. Every commit through the client carries an idempotency key: the
   caller's, or one the client makes. An interactive transaction lived in the session the link was, so its commit
   cannot be sent again. The client asks the server to settle its key instead: the sequencer answers with the first
   outcome if the key was decided, and otherwise records the key as not applied, so a copy still on its way applies
   nothing. Either way the commit applies at most once and the caller learns which. The commit protocol is unchanged.
   A commit sent longer ago than the key window (5 min) fails as unknown.
-- A transaction or cursor open on a lost link fails with `link lost`. The server abandons the session's open
-  transactions once the link is down.
+- **A transaction or cursor of a lost session** fails with `SessionLost`: nothing of it was applied.
+- **`Engine.run(options, work)`** runs a transaction and commits it, and begins again after a conflict, a lost session, a
+  lost leader or a deadline, for 60 s by default. It never runs one again that may have committed: it settles the key
+  first (`Engine.settle`), and throws `OutcomeUnknown` if nobody can say. An embedded engine has it too.
+- **A link that dies silently** is noticed after 30 s, by both ends. A normal transaction must commit a write within 30 s
+  of its snapshot (δ, §6.3), so it is then too late, and `run` begins it again. A priority one goes on.
 
 **Decided for slice 7, not built** (2026-12-22; [slice-7-replication.md](plans/slice-7-replication.md) §4):
 
 - **One durability level:** a commit is acknowledged when a majority of its shard's replicas have forced it to disk
   (N-6). A single node is a majority of one, so nothing changes there.
-- **A dropped link no longer ends a session** (N-10). The leader keeps it, with its open transactions, claims and
-  cursors, for 30 s, and a client back by then carries on. A transaction still ends when the leader itself is lost.
-- **`Engine.run(options, work)`** runs a transaction again after a conflict, a restart or a failover, and never one that
-  may have committed.
 - **A follower's read is asked for:** `TxnOptions.stale(within)`, read-only, still at or above the client's floor
   (N-12). Everything else goes to the leader.
 
-**Built so far** (slice 7, W5): a cluster of servers runs, one replica of the shard in each, formed and repaired by the
+**Built so far** (slice 7, W6): a cluster of servers runs, one replica of the shard in each, formed and repaired by the
 server's own program while stopped ([building.md](building.md)). They elect, take over and copy their stores, over links
 of their own on which each side proves a shared key. The log says what every wait and failover was due to, and
 `Engine.replicas()` lists them. A client has to be given the leader's address: a follower refuses it.
@@ -1271,7 +1278,7 @@ with its own plan in `docs/plans/`:
 | **6** | M7's second half: priority transactions, asynchronous embedding versions; after M6 (slice 5, C-1) | [slice-6-priority-and-embedders.md](plans/slice-6-priority-and-embedders.md); ruled 2026-12-21, built by 2026-12-22 (§5.5, §6.4, §7.3 and §12.2, *As built in slice 6*). It closes the MVP. No bound is set on embedding (its P-16) |
 
 **Slice 7** is M8, replication: [slice-7-replication.md](plans/slice-7-replication.md), ruled 2026-12-22, built up to
-three servers that replicate and fail over (W5).
+three servers that replicate and fail over, and sessions that outlive a link (W6).
 
 **The MVP is built (2026-12-22).** Of what §6 and §7 design for one node, it closes without these, none of which has a
 slice:
@@ -1578,7 +1585,7 @@ Questions marked *provisional* have a default that slice 1 builds on and that is
     `$audit`. *Left open by M6 (2026-12-21):* query `AuditRecord`s do not carry the role yet, and a login to an
     embedded engine with credentials is not recorded.
 33. **Transactions left open (§6.3, §7.4).** An open transaction keeps every version its snapshot can read, on every
-    table, for as long as it is open. A priority transaction has its age, and a lost link abandons its session's, but
+    table, for as long as it is open. A priority transaction has its age, and a client gone abandons its session's, but
     nothing ends a normal one that a live client forgot, though past X it can no longer commit a write. *Found by
     slice 6 W7 (2026-12-22), by reading the code.* *Open:* end it at X, which would cut off long reads; keep it from
     holding back cleanup past the cap on R and fail its reads with "snapshot too old", as §7.4 designs; or only show

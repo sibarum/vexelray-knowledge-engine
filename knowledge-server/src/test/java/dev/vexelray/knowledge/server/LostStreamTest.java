@@ -75,7 +75,16 @@ final class LostStreamTest {
     }
 
     @Test
-    void aCutStreamLosesNothingAndAppliesEveryCommitOnce() throws Exception {
+    void aCutStreamGoesOnInItsSession() throws Exception {
+        aCutStreamLosesNothingAndAppliesEveryCommitOnce(true);
+    }
+
+    @Test
+    void aStreamWhoseSessionEndsWithItsLinkIsSentAgain() throws Exception {
+        aCutStreamLosesNothingAndAppliesEveryCommitOnce(false);
+    }
+
+    private void aCutStreamLosesNothingAndAppliesEveryCommitOnce(boolean kept) throws Exception {
         System.out.println("[lost streams] seed " + SEED);
         Random random = new Random(SEED);
         int port = ClientHost.freePort();
@@ -83,7 +92,7 @@ final class LostStreamTest {
         Map<Integer, String> failed = new ConcurrentHashMap<>();
         try (Relay relay = new Relay(port)) {
             ClientHost.Linked l = ClientHost.open(new DirectoryFileIO(dir), ShardSettings.defaults(),
-                    "tcp:127.0.0.1:" + port, relay.address());
+                    "tcp:127.0.0.1:" + port, relay.address(), "--knowledge.session.resume=" + (kept ? "30s" : "0s"));
             try (ClientEngine e = l.engine(); CommitStream stream = e.stream()) {
                 assertTrue(e.ddl(Ddl.createTable(ITEM)).committed());
                 AtomicInteger next = new AtomicInteger();
@@ -198,7 +207,12 @@ final class LostStreamTest {
                 assertTrue(link.resubscribed() >= CUTS, "the feed was taken up again after each cut");
                 assertEquals(CUTS + 1, relay.accepted(), "a new session after each cut");
                 assertTrue(counts.getOrDefault(Fate.COMMITTED, 0) > 0, "some committed");
-                assertTrue(link.resends() > 0, "a cut caught a micro-commit on its way at least once");
+                if (kept) {
+                    assertEquals(CUTS, link.resumed(), "its session was given back after each cut");
+                    assertEquals(0, link.resends(), "so none was a new request");
+                } else {
+                    assertTrue(link.resends() > 0, "a cut caught a micro-commit on its way at least once");
+                }
 
                 until = System.nanoTime() + 10_000_000_000L;
                 while (l.server().shard().openTransactions() > 0 && System.nanoTime() < until) {

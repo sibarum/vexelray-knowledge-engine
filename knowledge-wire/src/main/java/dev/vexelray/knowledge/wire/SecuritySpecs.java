@@ -84,12 +84,13 @@ public final class SecuritySpecs {
     }
 
     public static PrioritySpec priority(PriorityInfo p) {
-        return new PrioritySpec(p.id(), p.role(), Specs.stamp(p.begun()), Specs.stamp(p.snapshot()), p.rows(), p.bytes());
+        return new PrioritySpec(p.id(), p.role(), Specs.stamp(p.begun()), Specs.stamp(p.snapshot()), p.rows(), p.bytes(),
+                p.away());
     }
 
     public static PriorityInfo priority(PrioritySpec p) {
         return new PriorityInfo(p.priority(), p.role(), Specs.timestamp(p.begun()), Specs.timestamp(p.snapshot()),
-                p.rows(), p.bytes());
+                p.rows(), p.bytes(), p.away());
     }
 
     /** {@code change} as a request. */

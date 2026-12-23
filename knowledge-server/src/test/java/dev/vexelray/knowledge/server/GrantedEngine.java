@@ -137,6 +137,16 @@ final class GrantedEngine implements Engine {
     }
 
     @Override
+    public <T> T run(dev.vexelray.knowledge.api.RunOptions options, java.util.function.Function<Txn, T> work) {
+        return user.run(options, work);
+    }
+
+    @Override
+    public Optional<Outcome> settle(byte[] key) {
+        return user.settle(key);
+    }
+
+    @Override
     public CommitStream stream() {
         return user.stream();
     }

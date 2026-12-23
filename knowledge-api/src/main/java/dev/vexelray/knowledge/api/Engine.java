@@ -68,6 +68,46 @@ public interface Engine extends AutoCloseable {
     Txn begin(TxnOptions options);
 
     /**
+     * Runs {@code work} in a transaction and commits it, and does so again from the beginning if it could not commit for
+     * a reason that may pass: a conflict, another's claim, its deadline, a session the server lost, or a change of
+     * leader. It waits a little before each, longer each time, until {@link RunOptions#within} is over.
+     *
+     * <p>It never runs one again that may have committed: if a commit's answer is lost it finds out how that ended, and
+     * throws {@link OutcomeUnknown} if it cannot. So the writes of {@code work} are applied once if this returns, and
+     * not at all if it throws anything else.
+     *
+     * <p>{@code work} may be run several times, so what it does outside the engine must bear that. It neither commits nor
+     * closes its transaction. What it throws ends it, uncommitted, and is thrown from here, unless it is a refusal of
+     * the engine's that may pass.
+     *
+     * <pre>{@code
+     * int left = engine.run(RunOptions.snapshot(), t -> {
+     *     int n = (Integer) t.get("stock", id).orElseThrow().get(0);
+     *     t.update("stock", id, Row.of(n - 1));
+     *     return n - 1;
+     * });
+     * }</pre>
+     *
+     * @return what {@code work} returned the time it committed
+     * @throws WriteRefused    if it was refused for a reason that will not pass, such as a constraint
+     * @throws OutcomeUnknown  if it may or may not have been applied
+     * @throws EngineException if it had not committed in time; nothing was applied
+     */
+    <T> T run(RunOptions options, java.util.function.Function<Txn, T> work);
+
+    /**
+     * How the commit under the idempotency key {@code key} ended. If none was decided, the key is now decided as not
+     * applied: a commit under it still on its way applies nothing. For a commit whose answer was lost.
+     *
+     * <p>A key is remembered for a while only, 10 minutes by default, and one forgotten looks like one never used. So
+     * do not settle a commit sent longer ago than that. Nor does a commit that wrote nothing leave its key.
+     *
+     * @return the outcome, or empty if it was not applied and never will be
+     * @throws EngineException if the key is empty
+     */
+    Optional<Outcome> settle(byte[] key);
+
+    /**
      * A stream of micro-commits (architecture.md §7.2): independent write sets committed without waiting for each
      * outcome. Close it when done.
      *

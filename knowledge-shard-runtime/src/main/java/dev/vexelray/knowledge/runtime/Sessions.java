@@ -66,10 +66,12 @@ import dev.vexelray.knowledge.wire.IdBlock;
 import dev.vexelray.knowledge.wire.Ids;
 import dev.vexelray.knowledge.wire.Insert;
 import dev.vexelray.knowledge.wire.Inserted;
+import dev.vexelray.knowledge.wire.Leave;
 import dev.vexelray.knowledge.wire.NextPage;
 import dev.vexelray.knowledge.wire.Page;
 import dev.vexelray.knowledge.wire.Planned;
 import dev.vexelray.knowledge.wire.Query;
+import dev.vexelray.knowledge.wire.Received;
 import dev.vexelray.knowledge.wire.Refused;
 import dev.vexelray.knowledge.wire.Register;
 import dev.vexelray.knowledge.wire.Reparent;
@@ -94,6 +96,7 @@ import dev.vexelray.knowledge.wire.WriteSpec;
 import dev.vexelray.runtime.api.Daemon;
 import dev.vexelray.runtime.api.Local;
 import dev.vexelray.runtime.api.Started;
+import dev.vexelray.runtime.api.Stopping;
 import dev.vexelray.runtime.api.Subscribe;
 import dev.vexelray.runtime.link.LinkState;
 import dev.vexelray.runtime.link.Peer;
@@ -115,8 +118,16 @@ import java.util.function.Supplier;
 
 /**
  * The server's sessions (slice 5 plan §6.2, C-2): one per client linked to an accept end, holding its open
- * transactions and cursors, and answering each request to the client that asked alone. A session is its link: it
- * opens with the first request from a peer, and ends when the peer is lost or the end closes, abandoning what it held.
+ * transactions and cursors, and answering each request to the client that asked alone. It opens with the first request
+ * from a peer.
+ *
+ * <p><b>A session outlives its link</b> (slice 7 plan N-10, §6.6), if its client asked for that as it logged in. It is
+ * kept for {@link SessionLimits#resume} after the link drops, with what is open in it, and goes on working on what it had
+ * heard. A client that logs in again as the same role and names it goes on with it by the new link, even while the server
+ * still takes the old one for good, and sends every request it has no reply to again; {@link Replies} sees to it that none
+ * is done twice. Otherwise the session ends, abandoning what it held, as it does at once if the client leaves
+ * ({@link Leave}) or this end closes. It is known here by the peer it began with, its <i>home</i>, whatever link it goes
+ * by: every handler asks for that first. Feeds are not kept ({@link Feeds}).
  *
  * <p>Requests for one session are handled in arrival order on this daemon's thread, so a {@code Txn} is touched by one
  * thread at a time. A commit does not hold the thread: its outcome is sent when its future completes, from the thread
@@ -180,6 +191,22 @@ public final class Sessions {
         String name;
         /** Who it logged in as, once {@code IN}. */
         Logins.Login login;
+        /** What its client names it by to take it up again, or null if it ends with its link. */
+        java.nio.ByteBuffer named;
+        /** What its login asked for: null, or the name of a session, or an empty one for a new name. */
+        byte[] asked;
+        /** How its replies go. */
+        final Replies replies;
+        /** When its last request was heard, and when its link dropped, if it did, by {@code System.nanoTime}. */
+        long heardAt = System.nanoTime();
+        long droppedAt;
+        /** How often its link has dropped. */
+        long drops;
+
+        Session(Peer home) {
+            replies = new Replies(home);
+        }
+
         /** The answer to its proof, held until the throttle lets it go. */
         Runnable proven;
         /** Why it ended, once {@code ENDED}. */
@@ -236,7 +263,15 @@ public final class Sessions {
     private final PeerSender<Refused> refused;
     private final PeerSender<Streamed> streamed;
     private final SessionLimits limits;
-    private final Map<Peer, Session> sessions = new HashMap<>();
+    /** Each session by its home. Read from the threads that end commits, too. */
+    private final Map<Peer, Session> sessions = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The home of each session that goes by another link than its first, by that link's peer. */
+    private final Map<Peer, Peer> homes = new HashMap<>();
+    /** The home of each session that outlives its link, by the name its client has. */
+    private final Map<java.nio.ByteBuffer, Peer> names = new HashMap<>();
+    private final LinkLog links;
+    /** Set as a request that was held is run, since it has been heard already. */
+    private boolean again;
     private final Sender<RunQuery> queries;
     private final PeerSender<Challenge> challenges;
     private final PeerSender<Welcome> welcomes;
@@ -293,14 +328,28 @@ public final class Sessions {
         this.refused = refused;
         this.streamed = streamed;
         this.limits = limits;
+        this.links = new LinkLog(limits.resume().toMillis());
     }
 
     // ---- sessions ----
 
-    /** The session of {@code peer}, whatever its state: made on its first request. */
+    /** What the session that {@code peer} is a link of is known by; {@code peer} itself for its first. */
+    private Peer home(Peer peer) {
+        return homes.getOrDefault(peer, peer);
+    }
+
+    /** Answers request {@code id} of the session whose home is {@code home}, by whichever link it goes by now. */
+    private <T> void reply(Peer home, PeerSender<T> by, long id, T message) {
+        Session s = sessions.get(home);
+        if (s != null) {
+            s.replies.send(by, id, message);
+        }
+    }
+
+    /** The session of {@code peer}, a home, whatever its state: made on its first request. */
     private Session opened(Peer peer) {
         return sessions.computeIfAbsent(peer, p -> {
-            Session s = new Session();
+            Session s = new Session(p);
             if (p.end().equals(Replicator.PEERS)) {
                 // Every end carries every message, so what comes by the replicas' own is refused here (slice 7, N-14).
                 s.state = State.ENDED;
@@ -323,10 +372,7 @@ public final class Sessions {
             case IN -> {
                 Logins.Login l = s.login;
                 if (!l.role().equals(Role.OWNER) && !verifiers.live(l.role(), l.token())) {
-                    end(s);
-                    s.state = State.ENDED;
-                    s.ended = "the session ended: its role was dropped or locked, or its token revoked or expired";
-                    logins.remove(peer);
+                    ended(s, "the session ended: its role was dropped or locked, or its token revoked or expired");
                     throw new EngineException(s.ended);
                 }
                 return s;
@@ -440,6 +486,17 @@ public final class Sessions {
         refused.close(from);
     }
 
+    /** Ends {@code s} for {@code why}, which each request after is refused with, for as long as its link is there. */
+    private void ended(Session s, String why) {
+        Peer at = s.replies.at();
+        if (at != null) {
+            logins.remove(at);
+        }
+        end(s);
+        s.state = State.ENDED;
+        s.ended = why;
+    }
+
     /**
      * Why {@code role} may not open one more session, or null: it has its {@code sessions.max} open, the tightest of
      * its own and its roles' (A-18). Said only once its proof has passed, so it tells a guesser nothing.
@@ -449,7 +506,9 @@ public final class Sessions {
             return null;
         }
         int max = shard.access(role).sessionsMax();
-        return max > 0 && logins.count(role) >= max
+        // One whose client is away counts: it holds what it had open.
+        return max > 0 && sessions.values().stream().filter(s -> s.state == State.IN && s.login.role().equals(role))
+                .count() >= max
                 ? "role " + role + " has " + max + " sessions open, its most (sessions.max)" : null;
     }
 
@@ -467,7 +526,7 @@ public final class Sessions {
     @Subscribe(capacity = MAILBOX)
     public void hello(Hello h, Peer from) {
         initAdmin();
-        Session s = opened(from);
+        Session s = opened(home(from));
         if (s.state != State.NEW) {
             if (s.state == State.IN || s.state == State.CHALLENGED) {
                 end(s);
@@ -475,6 +534,10 @@ public final class Sessions {
             }
             refuseLogin(from, s, h.id());
             return;
+        }
+        if (h.session() != null) {
+            s.asked = h.session();
+            s.waiting.clear();              // it sends them again once it is welcomed, in order with those it lost
         }
         if (!shard.leads()) {
             refuseLogin(from, s, h.id(), NOT_LEADING);
@@ -486,9 +549,7 @@ public final class Sessions {
                 refuseLogin(from, s, h.id());
                 return;
             }
-            in(from, s, new Logins.Login(Role.OWNER, null, base().as(Role.OWNER)), OWNER);
-            welcomes.send(from, new Welcome(h.id(), Role.OWNER, ""));
-            drain(s);
+            in(from, s, new Logins.Login(Role.OWNER, null, base().as(Role.OWNER)), OWNER, h.id(), "");
             return;
         }
         try {
@@ -515,7 +576,7 @@ public final class Sessions {
      */
     @Subscribe(capacity = MAILBOX)
     public void proof(Proof p, Peer from) {
-        Session s = opened(from);
+        Session s = opened(home(from));
         if (s.state != State.CHALLENGED || s.proven != null) {
             if (s.state == State.IN) {
                 end(s);
@@ -531,16 +592,8 @@ public final class Sessions {
         if (ok.isPresent()) {
             throttle.succeeded(s.name);
             ScramServer.Success yes = ok.get();
-            s.proven = () -> {
-                String full = full(yes.role());
-                if (full != null) {
-                    refuseLogin(from, s, p.id(), full);
-                    return;
-                }
-                in(from, s, new Logins.Login(yes.role(), yes.token(), base().as(yes.role())), mechanism(s));
-                welcomes.send(from, new Welcome(p.id(), yes.role(), yes.serverFinal()));
-                drain(s);
-            };
+            s.proven = () -> in(from, s, new Logins.Login(yes.role(), yes.token(), base().as(yes.role())),
+                    mechanism(s), p.id(), yes.serverFinal());
         } else {
             throttle.failed(s.name, due);
             s.proven = () -> refuseLogin(from, s, p.id());
@@ -569,28 +622,87 @@ public final class Sessions {
         }
     }
 
-    private void in(Peer from, Session s, Logins.Login login, String mechanism) {
+    /**
+     * {@code from} has proved who it is, in {@code s}, and is welcomed: to the session it asked to go on with, if that is
+     * its role's and still there, or else to this new one, if its role may have one more.
+     */
+    private void in(Peer from, Session s, Logins.Login login, String mechanism, long id, String serverFinal) {
+        Peer home = s.asked == null || s.asked.length == 0 ? null : names.get(java.nio.ByteBuffer.wrap(s.asked));
+        Session before = home == null ? null : sessions.get(home);
+        if (before != null && before.state == State.IN && before.login.role().equals(login.role())
+                && before.replies.keeps()) {
+            goOn(from, home, before, login, mechanism, id, serverFinal);
+            return;
+        }
+        String full = full(login.role());
+        if (full != null) {
+            refuseLogin(from, s, id, full);
+            return;
+        }
         shard.audit().record(login.role(), null, dev.vexelray.knowledge.api.security.SecurityEvent.LOGIN, mechanism);
         s.login = login;
         s.state = State.IN;
+        byte[] name = null;
+        if (s.asked != null && !limits.resume().isZero()) {
+            name = entropy.bytes(16);
+            s.named = java.nio.ByteBuffer.wrap(name);
+            names.put(s.named, from);
+            s.replies.keep();
+        }
         logins.put(from, login);
         wakes.send(Feeds.FEEDS);            // what its feeds waited for may run now
+        welcomes.send(from, new Welcome(id, login.role(), serverFinal, name, false));
+        drain(s);
+    }
+
+    /** The session {@code s} goes on by the link {@code from}; the one before it, if it is still there, is closed. */
+    private void goOn(Peer from, Peer home, Session s, Logins.Login login, String mechanism, long id,
+                      String serverFinal) {
+        shard.audit().record(login.role(), null, dev.vexelray.knowledge.api.security.SecurityEvent.LOGIN,
+                mechanism + ", going on with its session");
+        long now = System.nanoTime();
+        Peer old = s.replies.at();
+        if (old != null) {
+            dropped(s, now);
+            logins.remove(old);
+            refused.close(old);
+        }
+        sessions.remove(from);              // it was made for this login alone
+        homes.put(from, home);
+        s.login = login;
+        logins.put(from, login);
+        links.back(now / 1_000_000, (s.droppedAt - s.heardAt) / 1_000_000, (now - s.droppedAt) / 1_000_000);
+        welcomes.send(from, new Welcome(id, login.role(), serverFinal, s.named.array(), true));
+        s.replies.at(from);                 // after the welcome, so nothing is answered before it
+        wakes.send(Feeds.FEEDS);
+    }
+
+    /** The link of {@code s} is gone, or taken for gone. */
+    private static void dropped(Session s, long now) {
+        s.replies.at(null);
+        s.droppedAt = now;
+        s.drops++;
     }
 
     /**
      * Whether {@code from} has not logged in yet, in which case {@code request} waits for it to (A-8: nothing runs
      * before a login). A connect end holds what its client sends while the link is down, and sends it when the link
      * is back, before the new session's {@code Hello}; so a session hears requests first, which run once it has
-     * logged in. One that ended refuses them, through the handler.
+     * logged in, unless its {@code Hello} says that they will be sent again. One that ended refuses them, through the
+     * handler. Or whether request {@code id} was heard before, by a link since dropped, and is not to be done again.
      */
-    private boolean later(Peer from, Runnable request) {
+    private boolean later(Peer from, long id, Runnable request) {
+        if (again) {
+            again = false;
+            return false;
+        }
         Session s = opened(from);
         if (s.state != State.NEW && s.state != State.CHALLENGED) {
-            return false;
+            s.heardAt = System.nanoTime();
+            return !s.replies.fresh(id);
         }
         if (s.waiting.size() >= MAILBOX) {
             refuseLogin(from, s, -1);
-            s.waiting.clear();
             return true;
         }
         s.waiting.add(request);
@@ -602,7 +714,7 @@ public final class Sessions {
      * pool, after which it is handled in the order heard.
      */
     private boolean later(Peer from, long id, long txn, Runnable request) {
-        if (later(from, request)) {
+        if (later(from, id, request)) {
             return true;
         }
         Session s = sessions.get(from);
@@ -611,12 +723,22 @@ public final class Sessions {
         }
         ArrayDeque<Held> held = s.held.computeIfAbsent(txn, t -> new ArrayDeque<>());
         if (held.size() >= MAILBOX) {
-            refused.send(from, new Refused(id, Specs.REFUSED, "more than " + MAILBOX + " requests wait for transaction "
+            reply(from, refused, id, new Refused(id, Specs.REFUSED, "more than " + MAILBOX + " requests wait for transaction "
                     + txn, null));
         } else {
             held.add(new Held(id, request));
         }
         return true;
+    }
+
+    /** Runs a request that was heard before and held, whose handler asks {@link #later} once more. */
+    private void now(Runnable held) {
+        again = true;
+        try {
+            held.run();
+        } finally {
+            again = false;
+        }
     }
 
     /** Runs what waited for {@code s} to log in, in the order heard. */
@@ -647,24 +769,88 @@ public final class Sessions {
     }
 
     /**
-     * A session ends with its link: a peer lost, or the accept end closed. Its open transactions are abandoned, its
-     * cursors closed.
+     * A link ended. If it was lost, its session waits for its client to come back by another, if it may; or else it
+     * ends: its open transactions are abandoned, its cursors closed. So it does if this end closed the link.
      */
     @Subscribe(capacity = MAILBOX)
     public void link(LinkState state) {
-        if (state.state().equals(LinkState.LOST) || state.state().equals(LinkState.CLOSED)) {
-            logins.removeLink(state.runtime());
-            sessions.entrySet().removeIf(e -> {
-                if (!e.getKey().name().equals(state.runtime())) {
-                    return false;
-                }
-                end(e.getValue());
-                return true;
-            });
+        if (!state.state().equals(LinkState.LOST) && !state.state().equals(LinkState.CLOSED)) {
+            return;
+        }
+        logins.removeLink(state.runtime());
+        Peer peer = named(homes.keySet(), state.runtime());
+        Peer home = peer == null ? named(sessions.keySet(), state.runtime()) : homes.remove(peer);
+        Session s = home == null ? null : sessions.get(home);
+        Peer at = s == null ? null : s.replies.at();
+        if (at == null || !at.name().equals(state.runtime())) {
+            return;                         // it goes by another link since
+        }
+        if (state.state().equals(LinkState.LOST) && s.state == State.IN && s.replies.keeps()) {
+            dropped(s, System.nanoTime());
+            timer.after(limits.resume(), SessionDue.TOPIC, new SessionDue(home, s.drops));
+            return;
+        }
+        end(s);
+        sessions.remove(home);
+    }
+
+    /** The one of {@code peers} whose link is {@code link}, or null. */
+    private static Peer named(Set<Peer> peers, String link) {
+        for (Peer p : peers) {
+            if (p.name().equals(link)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    /** A client was away for as long as it may be: its session ends, unless it has been back. */
+    @Subscribe(capacity = MAILBOX)
+    public void sessionDue(SessionDue d) {
+        Session s = sessions.get(d.peer());
+        if (s == null || s.replies.at() != null || s.drops != d.drop()) {
+            return;
+        }
+        links.gone(System.nanoTime() / 1_000_000, s.login.role(), s.txns.size(), s.priority.size());
+        end(s);
+        sessions.remove(d.peer());
+    }
+
+    /** The client has had these replies, which need not be kept for it. */
+    @Subscribe(capacity = MAILBOX)
+    public void received(Received r, Peer peer) {
+        Session s = sessions.get(home(peer));
+        if (s != null) {
+            s.replies.received(r.below(), r.more());
         }
     }
 
-    private static void end(Session s) {
+    /** The client closes: its session ends now. */
+    @Subscribe(capacity = MAILBOX)
+    public void leave(Leave l, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, l.id(), () -> leave(l, from))) {
+            return;
+        }
+        Session s = opened(from);
+        if (s.state == State.IN) {
+            ended(s, "the session ended: its client left");
+        }
+        reply(from, done, l.id(), new Done(l.id()));
+    }
+
+    /** This runtime ends, and with it the sessions whose clients are away, which no link's end would tell of. */
+    @Stopping
+    public void stopping() {
+        sessions.values().forEach(this::end);
+        sessions.clear();
+        homes.clear();
+    }
+
+    private void end(Session s) {
+        if (s.named != null) {
+            names.remove(s.named);
+        }
         s.covering.values().forEach(Sessions::giveUp);
         s.covering.clear();
         s.cursors.values().forEach(Cursor::close);
@@ -690,16 +876,17 @@ public final class Sessions {
         try {
             reply = answer.get();
         } catch (RuntimeException e) {
-            refused.send(peer, Specs.refused(id, e));
+            reply(peer, refused, id, Specs.refused(id, e));
             return;
         }
-        to.send(peer, reply);
+        reply(peer, to, id, reply);
     }
 
     // ---- transactions ----
 
     @Subscribe(capacity = MAILBOX)
-    public void begin(Begin b, Peer from) {
+    public void begin(Begin b, Peer peer) {
+        Peer from = home(peer);
         if (later(from, b.id(), b.txn(), () -> begin(b, from))) {
             return;
         }
@@ -750,14 +937,14 @@ public final class Sessions {
             free(s, b.txn());
             wait = shard.covering(Specs.options(b), engine(from).role());
         } catch (RuntimeException e) {
-            refused.send(from, Specs.refused(b.id(), e));
+            reply(from, refused, b.id(), Specs.refused(b.id(), e));
             return;
         }
         await(from, b.id(), b.txn(), b.within(), wait, why -> {
             if (why.isEmpty()) {
-                begin(after, from);
+                now(() -> begin(after, from));
             } else {
-                refused.send(from, Specs.refused(b.id(), new EngineException(why)));
+                reply(from, refused, b.id(), Specs.refused(b.id(), new EngineException(why)));
             }
         });
     }
@@ -803,7 +990,7 @@ public final class Sessions {
             work(from, s, b.id(), b.txn(), PriorityWork.begin(() -> begin(as, b),
                     t -> new Began(b.id(), Specs.stamp(t.snapshot()))));
         } catch (RuntimeException e) {
-            refused.send(from, Specs.refused(b.id(), e));
+            reply(from, refused, b.id(), Specs.refused(b.id(), e));
         }
     }
 
@@ -837,10 +1024,10 @@ public final class Sessions {
             s.txns.put(r.txn(), work.txn());
         }
         switch (work.reply()) {
-            case Began b -> began.send(r.peer(), b);
-            case Inserted i -> inserted.send(r.peer(), i);
-            case Done d -> done.send(r.peer(), d);
-            case Refused x -> refused.send(r.peer(), x);
+            case Began b -> reply(r.peer(), began, r.id(), b);
+            case Inserted i -> reply(r.peer(), inserted, r.id(), i);
+            case Done d -> reply(r.peer(), done, r.id(), d);
+            case Refused x -> reply(r.peer(), refused, r.id(), x);
             default -> throw new IllegalStateException("not an answer to a begin or a write: " + work.reply());
         }
         while (!s.working.containsKey(r.txn())) {
@@ -849,7 +1036,7 @@ public final class Sessions {
                 s.held.remove(r.txn());
                 return;
             }
-            held.removeFirst().request().run();
+            now(held.removeFirst().request());
         }
     }
 
@@ -870,7 +1057,7 @@ public final class Sessions {
             t = txn(from, txn);
             write = prepare.get();
         } catch (RuntimeException e) {
-            refused.send(from, Specs.refused(id, e));
+            reply(from, refused, id, Specs.refused(id, e));
             return;
         }
         if (s.priority.contains(txn)) {
@@ -881,7 +1068,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void snapshot(Snapshot s, Peer from) {
+    public void snapshot(Snapshot s, Peer peer) {
+        Peer from = home(peer);
         if (later(from, s.id(), s.txn(), () -> snapshot(s, from))) {
             return;
         }
@@ -889,7 +1077,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void commit(Commit c, Peer from) {
+    public void commit(Commit c, Peer peer) {
+        Peer from = home(peer);
         if (later(from, c.id(), c.txn(), () -> commit(c, from))) {
             return;
         }
@@ -897,7 +1086,7 @@ public final class Sessions {
         try {
             t = txn(from, c.txn());
         } catch (RuntimeException e) {
-            refused.send(from, Specs.refused(c.id(), e));
+            reply(from, refused, c.id(), Specs.refused(c.id(), e));
             return;
         }
         session(from).txns.remove(c.txn());
@@ -907,13 +1096,13 @@ public final class Sessions {
                 if (x != null) {
                     Throwable cause = x instanceof java.util.concurrent.CompletionException && x.getCause() != null
                             ? x.getCause() : x;
-                    refused.send(from, Specs.refused(c.id(), cause));
+                    reply(from, refused, c.id(), Specs.refused(c.id(), cause));
                 } else {
-                    ended.send(from, new Ended(c.id(), Specs.outcome(o)));
+                    reply(from, ended, c.id(), new Ended(c.id(), Specs.outcome(o)));
                 }
             });
         } catch (RuntimeException e) {
-            refused.send(from, Specs.refused(c.id(), e));
+            reply(from, refused, c.id(), Specs.refused(c.id(), e));
         }
     }
 
@@ -923,8 +1112,9 @@ public final class Sessions {
      * the link was.
      */
     @Subscribe(capacity = MAILBOX)
-    public void settle(Settle s, Peer from) {
-        if (later(from, () -> settle(s, from))) {
+    public void settle(Settle s, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, s.id(), () -> settle(s, from))) {
             return;
         }
         try {
@@ -933,17 +1123,17 @@ public final class Sessions {
                 if (x != null) {
                     Throwable cause = x instanceof java.util.concurrent.CompletionException && x.getCause() != null
                             ? x.getCause() : x;
-                    refused.send(from, Specs.refused(s.id(), cause));
+                    reply(from, refused, s.id(), Specs.refused(s.id(), cause));
                 } else if (o.isPresent()) {
-                    ended.send(from, new Ended(s.id(), Specs.outcome(o.get())));
+                    reply(from, ended, s.id(), new Ended(s.id(), Specs.outcome(o.get())));
                 } else {
-                    refused.send(from, new Refused(s.id(), Specs.NOT_APPLIED,
+                    reply(from, refused, s.id(), new Refused(s.id(), Specs.NOT_APPLIED,
                             "the commit was not applied: its link was lost before it was decided, and now it never"
                                     + " will be", null));
                 }
             });
         } catch (RuntimeException e) {
-            refused.send(from, Specs.refused(s.id(), e));
+            reply(from, refused, s.id(), Specs.refused(s.id(), e));
         }
     }
 
@@ -956,8 +1146,9 @@ public final class Sessions {
      * copies held for that link too.
      */
     @Subscribe(capacity = MAILBOX)
-    public void stream(Stream s, Peer from) {
-        if (later(from, () -> stream(s, from))) {
+    public void stream(Stream s, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, s.id(), () -> stream(s, from))) {
             return;
         }
         Session session = session(from);
@@ -1009,32 +1200,33 @@ public final class Sessions {
                 if (x != null) {
                     Throwable cause = x instanceof java.util.concurrent.CompletionException && x.getCause() != null
                             ? x.getCause() : x;
-                    refused.send(from, Specs.refused(s.id(), cause));
-                    copies.forEach(id -> refused.send(from, Specs.refused(id, cause)));
+                    reply(from, refused, s.id(), Specs.refused(s.id(), cause));
+                    copies.forEach(id -> reply(from, refused, id, Specs.refused(id, cause)));
                 } else {
-                    streamed.send(from, new Streamed(s.id(), s.key(), Specs.outcome(o)));
+                    reply(from, streamed, s.id(), new Streamed(s.id(), s.key(), Specs.outcome(o)));
                     Outcome again = o instanceof Outcome.Duplicate ? o : new Outcome.Duplicate(o);
-                    copies.forEach(id -> streamed.send(from, new Streamed(id, s.key(), Specs.outcome(again))));
+                    copies.forEach(id -> reply(from, streamed, id, new Streamed(id, s.key(), Specs.outcome(again))));
                 }
             });
         } catch (RuntimeException e) {
             if (t != null) {
                 t.close();
             }
-            refused.send(from, Specs.refused(s.id(), e));
+            reply(from, refused, s.id(), Specs.refused(s.id(), e));
         }
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void abandon(Abandon a, Peer from) {
-        if (later(from, () -> abandon(a, from))) {
+    public void abandon(Abandon a, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, a.id(), () -> abandon(a, from))) {
             return;
         }
         Session of = sessions.get(from);
         if (of.working.containsKey(a.txn())) {
             // Answered once the call under way is done and its claims are gone; what waits behind it never runs.
             ArrayDeque<Held> held = of.held.computeIfAbsent(a.txn(), t -> new ArrayDeque<>());
-            held.forEach(h -> refused.send(from, new Refused(h.id(), Specs.REFUSED, "the transaction was abandoned",
+            held.forEach(h -> reply(from, refused, h.id(), new Refused(h.id(), Specs.REFUSED, "the transaction was abandoned",
                     null)));
             held.clear();
             held.add(new Held(a.id(), () -> abandon(a, from)));
@@ -1045,7 +1237,7 @@ public final class Sessions {
                 return false;
             }
             giveUp(e.getValue());
-            refused.send(from, new Refused(e.getKey(), Specs.REFUSED, "the transaction was abandoned", null));
+            reply(from, refused, e.getKey(), new Refused(e.getKey(), Specs.REFUSED, "the transaction was abandoned", null));
             return true;
         });
         answer(from, a.id(), done, () -> {
@@ -1091,7 +1283,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void get(Get g, Peer from) {
+    public void get(Get g, Peer peer) {
+        Peer from = home(peer);
         if (later(from, g.id(), g.txn(), () -> get(g, from))) {
             return;
         }
@@ -1100,7 +1293,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void insert(Insert i, Peer from) {
+    public void insert(Insert i, Peer peer) {
+        Peer from = home(peer);
         if (later(from, i.id(), i.txn(), () -> insert(i, from))) {
             return;
         }
@@ -1132,7 +1326,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void update(Update u, Peer from) {
+    public void update(Update u, Peer peer) {
+        Peer from = home(peer);
         if (later(from, u.id(), u.txn(), () -> update(u, from))) {
             return;
         }
@@ -1164,7 +1359,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void delete(Delete d, Peer from) {
+    public void delete(Delete d, Peer peer) {
+        Peer from = home(peer);
         if (later(from, d.id(), d.txn(), () -> delete(d, from))) {
             return;
         }
@@ -1175,7 +1371,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void reparent(Reparent r, Peer from) {
+    public void reparent(Reparent r, Peer peer) {
+        Peer from = home(peer);
         if (later(from, r.id(), r.txn(), () -> reparent(r, from))) {
             return;
         }
@@ -1186,7 +1383,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void embed(Embed e, Peer from) {
+    public void embed(Embed e, Peer peer) {
+        Peer from = home(peer);
         if (later(from, e.id(), e.txn(), () -> embed(e, from))) {
             return;
         }
@@ -1197,7 +1395,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void unembed(Unembed u, Peer from) {
+    public void unembed(Unembed u, Peer peer) {
+        Peer from = home(peer);
         if (later(from, u.id(), u.txn(), () -> unembed(u, from))) {
             return;
         }
@@ -1208,7 +1407,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void vector(Vector v, Peer from) {
+    public void vector(Vector v, Peer peer) {
+        Peer from = home(peer);
         if (later(from, v.id(), v.txn(), () -> vector(v, from))) {
             return;
         }
@@ -1217,7 +1417,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void spaceAt(SpaceAt s, Peer from) {
+    public void spaceAt(SpaceAt s, Peer peer) {
+        Peer from = home(peer);
         if (later(from, s.id(), s.txn(), () -> spaceAt(s, from))) {
             return;
         }
@@ -1306,7 +1507,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void scan(Scan sc, Peer from) {
+    public void scan(Scan sc, Peer peer) {
+        Peer from = home(peer);
         if (later(from, sc.id(), sc.txn(), () -> scan(sc, from))) {
             return;
         }
@@ -1315,7 +1517,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void scanIndex(ScanIndex sc, Peer from) {
+    public void scanIndex(ScanIndex sc, Peer peer) {
+        Peer from = home(peer);
         if (later(from, sc.id(), sc.txn(), () -> scanIndex(sc, from))) {
             return;
         }
@@ -1327,7 +1530,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void scanUnder(ScanUnder sc, Peer from) {
+    public void scanUnder(ScanUnder sc, Peer peer) {
+        Peer from = home(peer);
         if (later(from, sc.id(), sc.txn(), () -> scanUnder(sc, from))) {
             return;
         }
@@ -1338,7 +1542,8 @@ public final class Sessions {
 
     /** Hands the query to the job pool, with its transaction, which is busy until the reply ({@link #ran}). */
     @Subscribe(capacity = MAILBOX)
-    public void query(Query q, Peer from) {
+    public void query(Query q, Peer peer) {
+        Peer from = home(peer);
         if (later(from, q.id(), q.txn(), () -> query(q, from))) {
             return;
         }
@@ -1351,7 +1556,7 @@ public final class Sessions {
             run = new RunQuery(from, q.id(), q.txn(), q.cursor(), q.page(), txn(from, q.txn()), Specs.ir(q.ir()));
             s.busy.add(q.txn());
         } catch (RuntimeException e) {
-            refused.send(from, Specs.refused(q.id(), e));
+            reply(from, refused, q.id(), Specs.refused(q.id(), e));
             return;
         }
         queries.send(run);
@@ -1374,7 +1579,7 @@ public final class Sessions {
             return;
         }
         if (r.refused() != null) {
-            refused.send(r.peer(), r.refused());
+            reply(r.peer(), refused, r.id(), r.refused());
             return;
         }
         answer(r.peer(), r.id(), pages, () -> open(r.peer(), r.id(), r.cursor(), r.page(),
@@ -1391,7 +1596,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void nextPage(NextPage n, Peer from) {
+    public void nextPage(NextPage n, Peer peer) {
+        Peer from = home(peer);
         if (later(from, n.id(), scanned(from, n.cursor()), () -> nextPage(n, from))) {
             return;
         }
@@ -1406,7 +1612,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void closeCursor(CloseCursor c, Peer from) {
+    public void closeCursor(CloseCursor c, Peer peer) {
+        Peer from = home(peer);
         if (later(from, c.id(), scanned(from, c.cursor()), () -> closeCursor(c, from))) {
             return;
         }
@@ -1420,7 +1627,8 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void explain(Explain e, Peer from) {
+    public void explain(Explain e, Peer peer) {
+        Peer from = home(peer);
         if (later(from, e.id(), e.txn(), () -> explain(e, from))) {
             return;
         }
@@ -1431,8 +1639,9 @@ public final class Sessions {
     // ---- the schema ----
 
     @Subscribe(capacity = MAILBOX)
-    public void alter(Alter a, Peer from) {
-        if (later(from, () -> alter(a, from))) {
+    public void alter(Alter a, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, a.id(), () -> alter(a, from))) {
             return;
         }
         Ddl ddl;
@@ -1441,7 +1650,7 @@ public final class Sessions {
             ddl = Specs.ddl(a);
             filling = shard.filling(ddl, engine(from).role());
         } catch (RuntimeException e) {
-            refused.send(from, Specs.refused(a.id(), e));
+            reply(from, refused, a.id(), Specs.refused(a.id(), e));
             return;
         }
         await(from, a.id(), -1, a.within(), filling, why -> answer(from, a.id(), ended, () ->
@@ -1451,14 +1660,15 @@ public final class Sessions {
 
     /** Hands out embedding work, on the job pool (slice 6 plan §6.8). */
     @Subscribe(capacity = MAILBOX)
-    public void takeWork(TakeWork w, Peer from) {
-        if (later(from, () -> takeWork(w, from))) {
+    public void takeWork(TakeWork w, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, w.id(), () -> takeWork(w, from))) {
             return;
         }
         try {
             takes.send(new RunTake(from, w.id(), engine(from).role(), w.space(), w.n()));
         } catch (RuntimeException e) {
-            refused.send(from, Specs.refused(w.id(), e));
+            reply(from, refused, w.id(), Specs.refused(w.id(), e));
         }
     }
 
@@ -1466,23 +1676,25 @@ public final class Sessions {
     @Subscribe(capacity = MAILBOX)
     public void taken(TakeRan r) {
         if (r.refused() != null) {
-            refused.send(r.peer(), r.refused());
+            reply(r.peer(), refused, r.refused().id(), r.refused());
         } else {
-            works.send(r.peer(), r.work());
+            reply(r.peer(), works, r.work().id(), r.work());
         }
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void askCoverage(AskCoverage c, Peer from) {
-        if (later(from, () -> askCoverage(c, from))) {
+    public void askCoverage(AskCoverage c, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, c.id(), () -> askCoverage(c, from))) {
             return;
         }
         answer(from, c.id(), coverages, () -> Specs.coverage(c.id(), engine(from).coverage(c.space())));
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void register(Register r, Peer from) {
-        if (later(from, () -> register(r, from))) {
+    public void register(Register r, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, r.id(), () -> register(r, from))) {
             return;
         }
         answer(from, r.id(), ended, () -> {
@@ -1496,8 +1708,9 @@ public final class Sessions {
      * (M6 plan §6.3): a credential arrives as its verifier only.
      */
     @Subscribe(capacity = MAILBOX)
-    public void secure(Secure s, Peer from) {
-        if (later(from, () -> secure(s, from))) {
+    public void secure(Secure s, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, s.id(), () -> secure(s, from))) {
             return;
         }
         answer(from, s.id(), ended, () -> new Ended(s.id(),
@@ -1506,8 +1719,9 @@ public final class Sessions {
 
     /** A read of roles, grants, policies or tokens, as the session's role sees them (A-20). */
     @Subscribe(capacity = MAILBOX)
-    public void inspect(Inspect i, Peer from) {
-        if (later(from, () -> inspect(i, from))) {
+    public void inspect(Inspect i, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, i.id(), () -> inspect(i, from))) {
             return;
         }
         answer(from, i.id(), inspected, () -> inspected(i, engine(from).security()));
@@ -1515,8 +1729,9 @@ public final class Sessions {
 
     /** A read of the security audit, which needs AUDIT_READ (A-14). */
     @Subscribe(capacity = MAILBOX)
-    public void readAudit(ReadAudit r, Peer from) {
-        if (later(from, () -> readAudit(r, from))) {
+    public void readAudit(ReadAudit r, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, r.id(), () -> readAudit(r, from))) {
             return;
         }
         answer(from, r.id(), audited, () -> new Audited(r.id(), engine(from).security()
@@ -1526,18 +1741,30 @@ public final class Sessions {
 
     /** The open priority transactions, which needs ADMIN (slice 6). */
     @Subscribe(capacity = MAILBOX)
-    public void priorities(Priorities p, Peer from) {
-        if (later(from, () -> priorities(p, from))) {
+    public void priorities(Priorities p, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, p.id(), () -> priorities(p, from))) {
             return;
         }
-        answer(from, p.id(), priorities, () -> new PriorityList(p.id(), engine(from).security().priorities().stream()
-                .map(SecuritySpecs::priority).toList(), false));
+        answer(from, p.id(), priorities, () -> {
+            var open = engine(from).security().priorities();
+            Set<Long> away = new HashSet<>();
+            for (Session s : sessions.values()) {
+                if (s.replies.at() == null) {
+                    s.priority.stream().map(s.txns::get).filter(java.util.Objects::nonNull)
+                            .forEach(t -> away.add(ShardEngine.priority(t)));
+                }
+            }
+            return new PriorityList(p.id(), open.stream().map(i -> SecuritySpecs.priority(i.away(away.contains(i.id()))))
+                    .toList(), false);
+        });
     }
 
     /** How the shard's replicas stand, which needs ADMIN (slice 7). */
     @Subscribe(capacity = MAILBOX)
-    public void replicas(AskReplicas r, Peer from) {
-        if (later(from, () -> replicas(r, from))) {
+    public void replicas(AskReplicas r, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, r.id(), () -> replicas(r, from))) {
             return;
         }
         answer(from, r.id(), replicas, () -> new ReplicaList(r.id(), engine(from).replicas().list().stream()
@@ -1546,8 +1773,9 @@ public final class Sessions {
 
     /** Ends a priority transaction, whoever's it is, which needs ADMIN (slice 6). */
     @Subscribe(capacity = MAILBOX)
-    public void endPriority(EndPriority p, Peer from) {
-        if (later(from, () -> endPriority(p, from))) {
+    public void endPriority(EndPriority p, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, p.id(), () -> endPriority(p, from))) {
             return;
         }
         answer(from, p.id(), priorities, () -> new PriorityList(p.id(), List.of(),
@@ -1576,8 +1804,9 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void describe(Describe d, Peer from) {
-        if (later(from, () -> describe(d, from))) {
+    public void describe(Describe d, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, d.id(), () -> describe(d, from))) {
             return;
         }
         answer(from, d.id(), described, () -> switch (d.kind()) {
@@ -1602,8 +1831,9 @@ public final class Sessions {
     }
 
     @Subscribe(capacity = MAILBOX)
-    public void ids(Ids i, Peer from) {
-        if (later(from, () -> ids(i, from))) {
+    public void ids(Ids i, Peer peer) {
+        Peer from = home(peer);
+        if (later(from, i.id(), () -> ids(i, from))) {
             return;
         }
         answer(from, i.id(), blocks, () -> {

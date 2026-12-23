@@ -1,6 +1,7 @@
 package dev.vexelray.knowledge.runtime;
 
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.Outcome;
 import dev.vexelray.knowledge.api.security.Privilege;
 import dev.vexelray.knowledge.api.security.Role;
 import dev.vexelray.knowledge.api.security.SecurityChange;
@@ -38,10 +39,11 @@ public final class SessionsStarter {
     public SessionsStarter() {
     }
 
-    /** What a session may hold at once (C-12). */
+    /** What a session may hold at once (C-12), and for how long without a link (slice 7 plan N-10). */
     @Provides
-    public SessionLimits limits(@Setting(value = "knowledge.stream.inflight", def = "1000") int streamInflight) {
-        return new SessionLimits(streamInflight);
+    public SessionLimits limits(@Setting(value = "knowledge.stream.inflight", def = "1000") int streamInflight,
+                                @Setting(value = "knowledge.session.resume", def = "30s") String resume) {
+        return new SessionLimits(streamInflight, Durations.parse(resume));
     }
 
     /** Randomness for nonces and the server's secret: the operating system's. A default, so a test may seed it. */
@@ -140,7 +142,8 @@ public final class SessionsStarter {
     /**
      * Makes the first admin from {@code file}, its first line the role's name, its second the password, if the store
      * has no role that may log in with {@code ADMIN} (A-11). The file is read only then, and nothing of it is logged.
-     * Called once the shard's daemons run, since it commits.
+     * Called once the shard's daemons run, since it commits. Another security change at the same moment makes one
+     * of the two a conflict, and this one is then tried again.
      */
     static void initAdmin(Shard shard, Path file, SecretEntropy entropy, int iterations, boolean consume) {
         if (hasAdmin(shard)) {
@@ -169,20 +172,28 @@ public final class SessionsStarter {
             } finally {
                 Arrays.fill(password, '\0');
             }
-            Role existing = shard.security().roles().get(name);
-            Role admin = Role.user(name).with(Privilege.ADMIN);
-            SecurityChange make = existing == null ? new SecurityChange.CreateRole(admin)
-                    : new SecurityChange.AlterRole(new Role(name, true, false, existing.with(Privilege.ADMIN).privileges(),
-                    existing.streamInflight(), existing.sessionsMax()));
-            if (!shard.secure(make, Role.OWNER).committed()
-                    || !shard.secure(new SecurityChange.SetPassword(name, v), Role.OWNER).committed()) {
-                throw new EngineException("the first admin was not made: a concurrent change");
+            Outcome last = null;
+            for (int i = 0; i < ADMIN_TRIES && (last == null || !last.committed()); i++) {
+                Role existing = shard.security().roles().get(name);
+                last = shard.secure(existing == null ? new SecurityChange.CreateRole(Role.user(name).with(Privilege.ADMIN))
+                        : new SecurityChange.AlterRole(new Role(name, true, false,
+                        existing.with(Privilege.ADMIN).privileges(), existing.streamInflight(), existing.sessionsMax())),
+                        Role.OWNER);
+                if (last.committed()) {
+                    last = shard.secure(new SecurityChange.SetPassword(name, v), Role.OWNER);
+                }
+            }
+            if (!last.committed()) {
+                throw new EngineException("the first admin was not made: " + last);
             }
         } finally {
             Arrays.fill(text, '\0');
         }
         consume(file, consume);
     }
+
+    /** How often making the first admin is tried, each time another change came first. */
+    private static final int ADMIN_TRIES = 100;
 
     static void consume(Path file, boolean consume) {
         if (consume) {

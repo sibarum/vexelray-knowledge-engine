@@ -151,6 +151,11 @@ final class Transaction implements Txn {
         return this;
     }
 
+    /** What this priority transaction is known by, or -1 for any other. */
+    long priority() {
+        return priority == null ? -1 : priority.id;
+    }
+
     // ---- changes: each write call's, all or none, and a priority transaction's claims (slice 6 plan §6.2) ----
 
     /**

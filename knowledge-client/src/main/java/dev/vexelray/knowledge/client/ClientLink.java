@@ -1,6 +1,9 @@
 package dev.vexelray.knowledge.client;
 
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.NotLeader;
+import dev.vexelray.knowledge.api.OutcomeUnknown;
+import dev.vexelray.knowledge.api.SessionLost;
 import dev.vexelray.knowledge.api.query.QueryTooLarge;
 import dev.vexelray.knowledge.api.security.Credentials;
 import dev.vexelray.knowledge.auth.Crypto;
@@ -19,6 +22,7 @@ import dev.vexelray.knowledge.wire.AskReplicas;
 import dev.vexelray.knowledge.wire.ReplicaList;
 import dev.vexelray.knowledge.wire.Proof;
 import dev.vexelray.knowledge.wire.Welcome;
+import dev.vexelray.knowledge.wire.Wire;
 import dev.vexelray.knowledge.wire.Abandon;
 import dev.vexelray.knowledge.wire.Alter;
 import dev.vexelray.knowledge.wire.Began;
@@ -41,10 +45,12 @@ import dev.vexelray.knowledge.wire.IdBlock;
 import dev.vexelray.knowledge.wire.Ids;
 import dev.vexelray.knowledge.wire.Insert;
 import dev.vexelray.knowledge.wire.Inserted;
+import dev.vexelray.knowledge.wire.Leave;
 import dev.vexelray.knowledge.wire.NextPage;
 import dev.vexelray.knowledge.wire.Page;
 import dev.vexelray.knowledge.wire.Planned;
 import dev.vexelray.knowledge.wire.Query;
+import dev.vexelray.knowledge.wire.Received;
 import dev.vexelray.knowledge.wire.Refused;
 import dev.vexelray.knowledge.wire.Register;
 import dev.vexelray.knowledge.wire.Reparent;
@@ -76,6 +82,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -89,23 +96,28 @@ import java.util.function.LongFunction;
  * wait on a future that this daemon completes when the reply naming the request arrives. A refusal fails the future
  * with the server's text.
  *
- * <p><b>A lost link</b> (C-6). The runtime's connect end tries again with backoff, and holds what is sent meanwhile;
- * each connection is a new session on the server, which abandons the old one's transactions and cursors. So when the
- * link drops:
+ * <p><b>A link that drops</b> (C-6, slice 7 plan §6.6) costs a pause. The runtime's connect end tries again with backoff,
+ * and this logs in again and names its session, which the server keeps for a while. Requests wait meanwhile, in {@link
+ * #waiting}, where each is until it is answered. Once welcomed, every one of them is sent, in the order made and under its
+ * number, before any new one; the server does those it had not heard, and repeats its reply to the others. What the
+ * connect end itself held for the link, the server leaves out. Every so often it is told which replies came
+ * ({@link Received}), so that it need not keep them.
+ *
+ * <p><b>If the server no longer has the session</b>, a new one is begun:
  * <ul>
- *   <li>the {@link #session} number rises, and a request made for an older one, a transaction's or a cursor's, fails at
- *       once with {@code link lost};</li>
- *   <li>a request still waiting fails the same way, except a commit, which is resent by its idempotency key as a
- *       {@link Settle} once the link is back, and answered with its first outcome, or refused as not applied;</li>
+ *   <li>the {@link #session} number rises, and a request made for an older one, a transaction's or a cursor's, fails with
+ *       {@link SessionLost};</li>
+ *   <li>a commit still waiting is asked after by its idempotency key, as a {@link Settle}, and answered with its first
+ *       outcome, or refused as not applied;</li>
  *   <li>a micro-commit ({@link Stream}) holds its whole write set, so it is sent again whole, under the same key, and
  *       is applied once: if the first was decided, the server answers the resend as a duplicate, and its caller gets
  *       the first outcome;</li>
- *   <li>a request for a block of IDs is sent again; a block the cut took is a gap;</li>
+ *   <li>what changes nothing, or only as an ID block does, whose loss is a gap, is asked again;</li>
+ *   <li>a schema or security change fails as {@link OutcomeUnknown}, unless it was never sent;</li>
  *   <li>a commit sent longer ago than {@link #SETTLE_WITHIN_NANOS} is not settled or resent, since the server forgets
  *       keys after its idempotency window, and fails as unknown.</li>
  * </ul>
- * A request made for no session in particular, such as a begin, is held while the link is down and sent once it is
- * back. Only a link closed or refused for good fails everything.
+ * Changefeeds end with the link, and subscribe again. Only a link closed or refused for good fails everything.
  *
  * <p>Paced back to back, as the server's {@code Sessions} is: a caller waits on every reply.
  */
@@ -153,6 +165,8 @@ public final class ClientLink {
     private final Sender<EndPriority> endPriority;
     private final Sender<TakeWork> takeWork;
     private final Sender<AskCoverage> askCoverage;
+    private final Sender<Received> received;
+    private final Sender<Leave> leave;
     private final Sender<Settle> settle;
     private final Sender<Stream> stream;
     private final Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe;
@@ -170,19 +184,33 @@ public final class ClientLink {
      */
     static final long SETTLE_WITHIN_NANOS = TimeUnit.MINUTES.toNanos(5);
 
-    /**
-     * A request waiting for its reply. {@code key} is a commit's idempotency key, by which it is settled; {@code again}
-     * is a request sent again whole after a lost link, a micro-commit or a block of IDs, or null; {@code resent} says it
-     * has been.
-     */
-    private record Waiting(CompletableFuture<Record> reply, byte[] key, long sent, boolean settling, long begins,
-                           String onLoss, Record again, boolean resent) {
+    /** A request waiting for its reply. Guarded by {@link #lock}, but for what is final. */
+    private static final class Waiting {
+        final Record request;
+        final CompletableFuture<Record> reply;
+        /** When it was first made. */
+        final long made;
+        /** Whether it is, or stands for, something sent in a session before. */
+        final boolean resent;
+        /** Whether it is of one session and ends with it. */
+        final boolean bound;
+        /** Whether it was given to the connect end, on this connection, and on any. */
+        boolean out;
+        boolean ever;
+
+        Waiting(Record request, CompletableFuture<Record> reply, long made, boolean resent, boolean bound) {
+            this.request = request;
+            this.reply = reply;
+            this.made = made;
+            this.resent = resent;
+            this.bound = bound;
+        }
     }
 
     /**
-     * Begins given up on when the link dropped, by request id: the transaction each would open. One sent as the link
-     * dropped is held and delivered to the next session, which opens it; its {@link Began} then finds it here, and it
-     * is abandoned, so the server holds nothing this client has forgotten.
+     * Begins given up on with their session, by request id: the transaction each would open. One may have been on its way
+     * to the connect end as the session was replaced, and reach the new one, which opens it; its {@link Began} then
+     * finds it here, and it is abandoned, so the server holds nothing this client has forgotten.
      */
     private final Map<Long, Long> orphans = new HashMap<>();        // guarded by lock
 
@@ -194,7 +222,21 @@ public final class ClientLink {
     final AtomicLong resubscribed = new AtomicLong();
 
     private final Object lock = new Object();
-    private final Map<Long, Waiting> waiting = new HashMap<>();     // guarded by lock
+    /** By request id, so in the order made. */
+    private final TreeMap<Long, Waiting> waiting = new TreeMap<>();  // guarded by lock
+    /** Whether requests go out as they are made; if not, they wait here to be sent in order ({@link #sendWaiting}). */
+    private boolean open;                                            // guarded by lock
+    /** What the server knows its session by, once it has said, or null. */
+    private byte[] name;                                             // guarded by lock
+    /** Replies had since the server was last told, and about how many bytes they were. */
+    private List<Long> had = new ArrayList<>();                      // guarded by lock
+    private long hadBytes;                                           // guarded by lock
+    private final AtomicLong resumed = new AtomicLong();
+
+    /** The server is told after this many replies, or this many bytes of them. */
+    static final int SAID = 64;
+    static final long SAID_BYTES = 64 << 10;
+
     private long next;                                               // guarded by lock
     private long session;                                            // guarded by lock
     private String lost;                                             // guarded by lock: lost for good
@@ -210,7 +252,10 @@ public final class ClientLink {
                       Sender<dev.vexelray.knowledge.wire.Subscribe> subscribe, Sender<Unsubscribe> unsubscribe,
                       Sender<Hello> hello, Sender<Proof> proof, Sender<Secure> secure, Sender<Inspect> inspect,
                       Sender<ReadAudit> readAudit, Sender<Priorities> priorities, Sender<EndPriority> endPriority,
-                      Sender<TakeWork> takeWork, Sender<AskCoverage> askCoverage, Sender<AskReplicas> askReplicas) {
+                      Sender<TakeWork> takeWork, Sender<AskCoverage> askCoverage, Sender<AskReplicas> askReplicas,
+                      Sender<Received> received, Sender<Leave> leave) {
+        this.received = received;
+        this.leave = leave;
         this.askReplicas = askReplicas;
         this.takeWork = takeWork;
         this.askCoverage = askCoverage;
@@ -279,8 +324,8 @@ public final class ClientLink {
     private final CompletableFuture<String> loggedIn = new CompletableFuture<>();
 
     /**
-     * Logs in with {@code credentials}, or as the owner over an in-VM link if null, and again after every reconnect: a
-     * reconnect is a new session, which logs in before anything is sent on it. Answers the role, once the first login
+     * Logs in with {@code credentials}, or as the owner over an in-VM link if null, and again after every reconnect,
+     * before anything is sent on it. Answers the role, once the first login
      * is done; a refusal fails it, and this link for good, since the credentials will not do better a second time. The
      * server closes the link of a login it refuses, and the connect end makes it again: nothing logs in on that one.
      */
@@ -308,10 +353,15 @@ public final class ClientLink {
         helloId = ++next;
         if (scram == null) {
             exchange = null;
-            return new Hello(helloId, ClientEngine.WITHIN_MILLIS, OWNER, "");
+            return new Hello(helloId, ClientEngine.WITHIN_MILLIS, OWNER, "", mine());
         }
         exchange = scram.start(entropy);
-        return new Hello(helloId, ClientEngine.WITHIN_MILLIS, scram.mechanism(), exchange.first());
+        return new Hello(helloId, ClientEngine.WITHIN_MILLIS, scram.mechanism(), exchange.first(), mine());
+    }
+
+    /** The name of its session, or an empty one to be given one. Called with the lock held. */
+    private byte[] mine() {
+        return name == null ? new byte[0] : name;
     }
 
     @Subscribe(capacity = MAILBOX)
@@ -334,6 +384,7 @@ public final class ClientLink {
 
     @Subscribe(capacity = MAILBOX)
     public void welcome(Welcome w) {
+        List<Runnable> again = List.of();
         synchronized (lock) {
             boolean ours = exchange == null ? w.id() == helloId : w.id() == proofId;
             if (!ours) {
@@ -348,13 +399,51 @@ public final class ClientLink {
                 }
             }
             in = true;
+            if (!w.resumed() && !first) {
+                again = newSession();
+            }
+            first = false;
+            name = w.session();
         }
+        if (w.resumed()) {
+            resumed.incrementAndGet();
+        }
+        again.forEach(Runnable::run);
+        sendWaiting();
         loggedIn.complete(w.role());
+    }
+
+    /** Whether no session has been begun yet. */
+    private boolean first = true;                                    // guarded by lock
+
+    /** Sends what waits, in the order made, and then lets requests go as they are made. */
+    private void sendWaiting() {
+        while (true) {
+            List<Record> some = new ArrayList<>();
+            synchronized (lock) {
+                if (!in) {
+                    return;
+                }
+                for (Waiting w : waiting.values()) {
+                    if (!w.out && some.size() < SAID) {
+                        w.out = true;
+                        w.ever = true;
+                        some.add(w.request);
+                    }
+                }
+                if (some.isEmpty()) {
+                    open = true;
+                    return;
+                }
+            }
+            some.forEach(this::emit);
+        }
     }
 
     /** Forgets this connection's login, keeping its ids for a refusal still to be handled. Called with the lock held. */
     private void forgetLogin() {
         in = false;
+        open = false;
         if (helloId >= 0) {
             droppedHello = helloId;
             droppedProof = proofId >= 0 ? proofId : -2;
@@ -371,13 +460,13 @@ public final class ClientLink {
         waiting.clear();
         EngineException x = new EngineException(why);
         loggedIn.completeExceptionally(x);
-        all.forEach(w -> w.reply().completeExceptionally(x));
+        all.forEach(w -> w.reply.completeExceptionally(x));
         new ArrayList<>(feeds.values()).forEach(f -> f.ended(why));
     }
 
     // ---- asking ----
 
-    /** The session requests go to now: it rises each time the link drops (C-6). */
+    /** The session requests go to now: it rises each time the server no longer has the one before (C-6). */
     public long session() {
         synchronized (lock) {
             return session;
@@ -394,35 +483,44 @@ public final class ClientLink {
      * completes it exceptionally with an {@link EngineException} carrying the server's text.
      *
      * @param session the {@link #session} the request belongs to, as a transaction's does; {@link #ANY} for none. A
-     *                request for a session the link has since lost fails at once.
+     *                request for a session since lost fails at once.
      */
     public CompletableFuture<Record> send(long session, LongFunction<Record> make) {
         long id;
         Record request;
+        boolean go;
         CompletableFuture<Record> reply = new CompletableFuture<>();
         synchronized (lock) {
             if (lost != null) {
                 return CompletableFuture.failedFuture(new EngineException("link lost: " + lost));
             }
             if (session != ANY && session != this.session) {
-                return CompletableFuture.failedFuture(new EngineException(LINK_LOST));
+                return CompletableFuture.failedFuture(new SessionLost(LINK_LOST));
             }
             id = ++next;
             request = make.apply(id);
-            byte[] key = request instanceof Commit c && c.key().length > 0 ? c.key() : null;
-            Record again = request instanceof Stream || request instanceof Ids ? request : null;
-            waiting.put(id, new Waiting(reply, key, System.nanoTime(), false, request instanceof Begin b ? b.txn() : -1,
-                    onLoss(session, request), again, false));
+            Waiting w = new Waiting(request, reply, System.nanoTime(), false, session != ANY);
+            go = open;
+            w.out = go;
+            w.ever = go;
+            waiting.put(id, w);
         }
-        try {
-            emit(request);
-        } catch (IllegalArgumentException e) {
-            synchronized (lock) {
-                waiting.remove(id);
+        if (go) {
+            try {
+                emit(request);
+            } catch (IllegalArgumentException e) {
+                synchronized (lock) {
+                    waiting.remove(id);
+                }
+                throw e;
             }
-            throw e;
         }
         return reply;
+    }
+
+    /** How often the server gave this client its session back after a dropped link. */
+    public long resumed() {
+        return resumed.get();
     }
 
     /** How many commits have been resent to be settled after a lost link: each resend counts, so one lost twice is two. */
@@ -455,25 +553,6 @@ public final class ClientLink {
         return resubscribed.get();
     }
 
-    /** What a request waiting when the link dropped fails with: whether what it asked for may yet have been done. */
-    private static String onLoss(long session, Record request) {
-        return switch (request) {
-            case Alter a -> "link lost: whether the schema change was applied is unknown";
-            case Register r -> "link lost: whether the registration was applied is unknown";
-            case Describe d -> "link lost before the server answered";
-            case Secure s -> "link lost: whether the security change was applied is unknown";
-            case Inspect i -> "link lost before the server answered";
-            case ReadAudit r -> "link lost before the server answered";
-            case Priorities p -> "link lost before the server answered";
-            case AskReplicas r -> "link lost before the server answered";
-            case EndPriority e -> "link lost: whether the priority transaction was ended is unknown";
-            case Ids i -> "link lost before the server answered";
-            case TakeWork t -> "link lost before the server answered";
-            case AskCoverage c -> "link lost before the server answered";
-            default -> LINK_LOST;
-        };
-    }
-
     /**
      * {@code x}, a refusal, made again on the caller's thread, so its stack is the caller's: of the same type where
      * the type means something to the caller ({@code QueryTooLarge}, {@code AccessDenied}, {@code WriteRefused}).
@@ -485,9 +564,14 @@ public final class ClientLink {
                     new dev.vexelray.knowledge.api.WriteRefused(w.outcome());
             case dev.vexelray.knowledge.api.security.AccessDenied d ->
                     new dev.vexelray.knowledge.api.security.AccessDenied(d.getMessage());
+            case SessionLost s -> new SessionLost(s.getMessage());
+            case NotLeader n -> new NotLeader(n.getMessage(), n.inDoubt());
+            case OutcomeUnknown u -> new OutcomeUnknown(u.getMessage());
             default -> new EngineException(x.getMessage());
         };
-        made.initCause(x);
+        if (made.getCause() == null) {
+            made.initCause(x);
+        }
         return made;
     }
 
@@ -497,6 +581,7 @@ public final class ClientLink {
     private void emit(Record request) {
         switch (request) {
             case Settle r -> settle.send(r);
+            case Leave r -> leave.send(r);
             case Stream r -> stream.send(r);
             case dev.vexelray.knowledge.wire.Subscribe r -> subscribe.send(r);
             case Unsubscribe r -> unsubscribe.send(r);
@@ -574,19 +659,43 @@ public final class ClientLink {
         return reply.cast(r);
     }
 
-    private Waiting taken(long id) {
+    /**
+     * The request {@code reply} answers, or null if none waits for it. Before the server has proved who it is, nothing
+     * is taken from it; what was sent then is sent again.
+     */
+    private Waiting taken(long id, Record reply) {
+        Waiting w;
+        Received said = null;
         synchronized (lock) {
-            return waiting.remove(id);
+            if (!in) {
+                return null;
+            }
+            w = waiting.remove(id);
+            if (w != null) {
+                had.add(id);
+                hadBytes += Wire.weight(reply);
+                if (had.size() >= SAID || hadBytes >= SAID_BYTES) {
+                    long below = waiting.isEmpty() ? next + 1 : waiting.firstKey();
+                    said = new Received(++next, ClientEngine.WITHIN_MILLIS, Math.min(below, next),
+                            had.stream().filter(i -> i >= below).toList());
+                    had = new ArrayList<>();
+                    hadBytes = 0;
+                }
+            }
         }
+        if (said != null) {
+            received.send(said);
+        }
+        return w;
     }
 
     private void complete(long id, Record reply) {
-        Waiting w = taken(id);
+        Waiting w = taken(id, reply);
         if (w != null) {
-            if (w.settling()) {
+            if (w.request instanceof Settle && w.resent) {
                 settledDecided.incrementAndGet();
             }
-            w.reply().complete(reply);
+            w.reply.complete(reply);
         }
     }
 
@@ -688,16 +797,16 @@ public final class ClientLink {
      */
     @Subscribe(capacity = MAILBOX)
     public void streamed(Streamed r) {
-        Waiting w = taken(r.id());
+        Waiting w = taken(r.id(), r);
         if (w == null) {
             return;
         }
         Streamed reply = r;
-        if (w.resent() && r.outcome() != null && r.outcome().original() != null) {
+        if (w.resent && r.outcome() != null && r.outcome().original() != null) {
             resentDecided.incrementAndGet();
             reply = new Streamed(r.id(), r.key(), r.outcome().original());
         }
-        w.reply().complete(reply);
+        w.reply.complete(reply);
     }
 
     // ---- changefeeds: each record to the feed it names, if one listens ----
@@ -734,18 +843,18 @@ public final class ClientLink {
                 return;
             }
         }
-        Waiting w = taken(r.id());
+        Waiting w = taken(r.id(), r);
         if (w != null) {
-            if (w.settling() && Specs.NOT_APPLIED.equals(r.kind())) {
+            if (w.request instanceof Settle && w.resent && Specs.NOT_APPLIED.equals(r.kind())) {
                 settledNot.incrementAndGet();
             }
-            w.reply().completeExceptionally(Specs.exception(r));
+            w.reply.completeExceptionally(Specs.exception(r));
         }
     }
 
     /**
-     * The link dropped, or ended for good. Dropped, the session is lost and a new one begins: what was waiting fails,
-     * except the commits, which are settled by their keys once the link is back. Ended, everything fails.
+     * The link dropped, or ended for good. Dropped, what waits goes on waiting, until it is known whether the session is
+     * still there. Ended, everything fails.
      */
     @Subscribe(key = END)
     public void link(LinkState state) {
@@ -763,7 +872,7 @@ public final class ClientLink {
                     waiting.clear();
                 }
                 EngineException x = new EngineException("link lost: " + why);
-                all.forEach(w -> w.reply().completeExceptionally(x));
+                all.forEach(w -> w.reply.completeExceptionally(x));
                 new ArrayList<>(feeds.values()).forEach(f -> f.ended(why));
             }
             default -> {
@@ -771,9 +880,16 @@ public final class ClientLink {
         }
     }
 
-    /** A connection made: a new session, which logs in before anything is sent on it. */
+    /** A connection made, which logs in before anything is sent on it. */
     private void connected() {
         Hello h;
+        boolean missed;
+        synchronized (lock) {
+            missed = connected;         // of two states heard at once, only the last is told
+        }
+        if (missed) {
+            dropped();
+        }
         synchronized (lock) {
             connected = true;
             forgetLogin();
@@ -784,58 +900,156 @@ public final class ClientLink {
         }
     }
 
+    /** What has no answer is to be sent again. What was asked of the feeds is not: they ended with the link. */
     private void dropped() {
+        List<Waiting> failed = new ArrayList<>();
         synchronized (lock) {
             connected = false;
             forgetLogin();
-        }
-        List<Waiting> failed = new ArrayList<>();
-        List<Record> resent = new ArrayList<>();
-        Map<Long, Waiting> retried = new HashMap<>();
-        long now = System.nanoTime();
-        long streams = 0;
-        long settling = 0;
-        synchronized (lock) {
-            session++;
-            for (Map.Entry<Long, Waiting> e : new java.util.TreeMap<>(waiting).entrySet()) {     // in the order sent
-                Waiting w = e.getValue();
-                if (w.again() instanceof Ids i) {
-                    long id = ++next;
-                    resent.add(new Ids(id, i.within(), i.table(), i.count()));
-                    retried.put(id, w);
-                } else if (w.again() instanceof Stream s) {
-                    if (now - w.sent() > SETTLE_WITHIN_NANOS) {
-                        w.reply().completeExceptionally(new EngineException("link lost: whether the micro-commit was"
-                                + " applied is unknown, since it was sent too long ago to be sent again by its key"));
-                        continue;
-                    }
-                    long id = ++next;
-                    Stream again = new Stream(id, s.within(), s.key(), s.snapshot(), s.writes());
-                    resent.add(again);
-                    retried.put(id, new Waiting(w.reply(), null, w.sent(), false, -1, w.onLoss(), again, true));
-                    streams++;
-                } else if (w.key() == null) {
+            waiting.values().removeIf(w -> {
+                w.out = false;
+                boolean feeds = w.request instanceof dev.vexelray.knowledge.wire.Subscribe
+                        || w.request instanceof Unsubscribe;
+                if (feeds) {
                     failed.add(w);
-                    if (w.begins() >= 0) {
-                        orphans.put(e.getKey(), w.begins());
-                    }
-                } else if (now - w.sent() > SETTLE_WITHIN_NANOS) {
-                    w.reply().completeExceptionally(new EngineException("link lost: whether the commit was applied"
-                            + " is unknown, since it was sent too long ago to be settled by its key"));
-                } else {
-                    long id = ++next;
-                    resent.add(new Settle(id, ClientEngine.WITHIN_MILLIS, w.key()));
-                    retried.put(id, new Waiting(w.reply(), w.key(), w.sent(), true, -1, w.onLoss(), null, true));
-                    settling++;
                 }
-            }
-            waiting.clear();
-            waiting.putAll(retried);
+                return feeds;
+            });
         }
-        new ArrayList<>(feeds.values()).forEach(ClientChangefeed::dropped);     // the session's feeds went with it
-        failed.forEach(w -> w.reply().completeExceptionally(new EngineException(w.onLoss())));
-        this.settles.addAndGet(settling);
-        this.resends.addAndGet(streams);
-        resent.forEach(this::emit);         // in the order first sent; held by the connect end until it is back
+        new ArrayList<>(feeds.values()).forEach(ClientChangefeed::dropped);
+        failed.forEach(w -> w.reply.completeExceptionally(new EngineException(FEED_LOST)));
+    }
+
+    /** What a changefeed's request fails with if the link drops before its answer. */
+    static final String FEED_LOST = "link lost before the server answered";
+
+    /**
+     * The server has begun a new session, and what was open in the last is gone: what waits is made into what the new one
+     * can answer, or fails. Called with the lock held; what it answers is to be run without it.
+     */
+    private List<Runnable> newSession() {
+        List<Runnable> tell = new ArrayList<>();
+        Map<Long, Waiting> before = new TreeMap<>(waiting);
+        waiting.clear();
+        had = new ArrayList<>();
+        hadBytes = 0;
+        session++;
+        long now = System.nanoTime();
+        before.forEach((old, w) -> {
+            boolean late = now - w.made > SETTLE_WITHIN_NANOS;
+            byte[] key = switch (w.request) {
+                case Commit c when c.key().length > 0 -> c.key();
+                case Settle s -> s.key();
+                default -> null;
+            };
+            if (!w.ever && !w.resent && w.bound) {
+                tell.add(() -> w.reply.completeExceptionally(new SessionLost(LINK_LOST)));
+            } else if (!w.ever && !w.resent) {
+                again(w, w.request, false);
+            } else if (key != null) {
+                if (late) {
+                    tell.add(() -> w.reply.completeExceptionally(new OutcomeUnknown("link lost: whether the commit was"
+                            + " applied is unknown, since it was sent too long ago to be settled by its key")));
+                } else {
+                    again(w, new Settle(0, ClientEngine.WITHIN_MILLIS, key), true);
+                    settles.incrementAndGet();
+                }
+            } else if (w.request instanceof Stream s) {
+                if (late) {
+                    tell.add(() -> w.reply.completeExceptionally(new OutcomeUnknown("link lost: whether the micro-commit"
+                            + " was applied is unknown, since it was sent too long ago to be sent again by its key")));
+                } else {
+                    again(w, s, true);
+                    resends.incrementAndGet();
+                }
+            } else if (!w.bound && !changes(w.request)) {
+                again(w, w.request, true);
+            } else {
+                if (w.request instanceof Begin b) {
+                    orphans.put(old, b.txn());
+                }
+                tell.add(() -> w.reply.completeExceptionally(w.bound ? new SessionLost(LINK_LOST)
+                        : new OutcomeUnknown(unknown(w.request))));
+            }
+        });
+        return tell;
+    }
+
+    /** {@code w} waits on, for {@code request}, which is of no session, under a new number. Called with the lock held. */
+    private void again(Waiting w, Record request, boolean resent) {
+        long id = ++next;
+        waiting.put(id, new Waiting(numbered(request, id), w.reply, w.made, resent, false));
+    }
+
+    /** Whether asking {@code request}, which belongs to no session, twice may do something twice. */
+    private static boolean changes(Record request) {
+        return request instanceof Alter || request instanceof Register || request instanceof Secure
+                || request instanceof EndPriority;
+    }
+
+    private static String unknown(Record request) {
+        return "link lost: whether the " + switch (request) {
+            case Alter a -> "schema change was applied";
+            case Register r -> "registration was applied";
+            case Secure s -> "security change was applied";
+            default -> "priority transaction was ended";
+        } + " is unknown";
+    }
+
+    /** {@code request}, which belongs to no session, as request {@code id}. */
+    private static Record numbered(Record request, long id) {
+        return switch (request) {
+            case Settle r -> new Settle(id, r.within(), r.key());
+            case Stream r -> new Stream(id, r.within(), r.key(), r.snapshot(), r.writes());
+            case Ids r -> new Ids(id, r.within(), r.table(), r.count());
+            case Describe r -> new Describe(id, r.within(), r.kind(), r.name());
+            case Inspect r -> new Inspect(id, r.within(), r.kind(), r.name());
+            case ReadAudit r -> new ReadAudit(id, r.within(), r.from(), r.to());
+            case Priorities r -> new Priorities(id, r.within());
+            case EndPriority r -> new EndPriority(id, r.within(), r.priority());
+            case AskReplicas r -> new AskReplicas(id, r.within());
+            case AskCoverage r -> new AskCoverage(id, r.within(), r.space());
+            case TakeWork r -> new TakeWork(id, r.within(), r.space(), r.n());
+            case Alter r -> new Alter(id, r.within(), r.kind(), r.name(), r.table(), r.column(), r.type(), r.index(), r.check(),
+                    r.graph(), r.space(), r.state());
+            case Register r -> new Register(id, r.within(), r.tables(), r.graphs(), r.spaces());
+            case Secure r -> new Secure(id, r.within(), r.kind(), r.name(), r.other(), r.role(), r.grant(), r.policy(), r.on(),
+                    r.life(), r.verifier());
+            case dev.vexelray.knowledge.wire.Subscribe r -> new dev.vexelray.knowledge.wire.Subscribe(id, r.within(),
+                    r.feed(), r.tables(), r.from(), r.snapshot());
+            case Unsubscribe r -> new Unsubscribe(id, r.within(), r.feed());
+            case Leave r -> new Leave(id, r.within());
+            default -> throw new IllegalStateException("not a request of no session: " + request);
+        };
+    }
+
+    // ---- leaving ----
+
+    /** How long closing waits for the server to say it has ended the session. */
+    static final long LEAVE_MILLIS = 1_000;
+
+    /**
+     * Tells the server that this client closes, so that it ends the session now and does not wait for it to come back.
+     * Nothing is said while the link is down: then it ends as one whose client is away.
+     */
+    void leave() {
+        synchronized (lock) {
+            if (!open) {
+                return;
+            }
+        }
+        try {
+            await(Done.class, LEAVE_MILLIS, send(id -> new Leave(id, LEAVE_MILLIS)));
+        } catch (EngineException e) {
+            // the session ends once the server has waited for it, as after a lost link
+        }
+    }
+
+    /**
+     * Gives up on a begin whose answer did not come in time: if it comes after all, the transaction it opened is
+     * abandoned, so the server does not hold it for as long as this client lives.
+     */
+    void forsake(CompletableFuture<Record> begin, long txn) {
+        begin.thenAccept(r -> send(id -> new Abandon(id, ClientEngine.WITHIN_MILLIS, txn)));
     }
 }

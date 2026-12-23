@@ -8,6 +8,7 @@ import dev.vexelray.knowledge.api.Definitions;
 import dev.vexelray.knowledge.api.EmbeddingDef;
 import dev.vexelray.knowledge.api.Engine;
 import dev.vexelray.knowledge.api.EngineException;
+import dev.vexelray.knowledge.api.SessionLost;
 import dev.vexelray.knowledge.api.security.Credentials;
 import dev.vexelray.knowledge.api.GraphDef;
 import dev.vexelray.knowledge.api.Outcome;
@@ -52,9 +53,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * has the tables. Stored table definitions are cached until this client changes the schema: a column another client
  * adds is seen once this client registers or alters again, as a refused row tells it to.
  *
- * <p><b>A lost link</b> (C-6): the client reconnects as a new session. A transaction or cursor of the old one fails
- * with {@code link lost}; a commit whose outcome was lost is settled by its key ({@link ClientLink}). Every commit
- * carries a key: the caller's, or one this client makes.
+ * <p><b>A link that drops</b> (C-6, slice 7 plan N-10): calls wait for it to be back, and go on where they were. If that
+ * takes so long that the server has given up the session, or it is another server's by then, a transaction or cursor of
+ * it fails with {@link SessionLost}, and a commit whose outcome was lost is settled by its key ({@link ClientLink}).
+ * Every commit carries a key: the caller's, or one this client makes. {@link #run} begins again by itself.
  *
  * <p><b>New IDs</b> (C-11) come from blocks this client holds, a block per table ({@link IdBlocks}), so an insert
  * needs no answer to know its ID and does not wait for one ({@link ClientTxn}).
@@ -151,7 +153,10 @@ public final class ClientEngine implements Engine {
                 credentials.wipe();
             }
         }
-        return new ClientEngine(link, stop);
+        return new ClientEngine(link, () -> {
+            link.leave();
+            stop.close();
+        });
     }
 
     // ---- the floor ----
@@ -336,11 +341,45 @@ public final class ClientEngine implements Engine {
         if (closed.get()) {
             throw new EngineException("the engine is closed");
         }
-        long txn = txns.incrementAndGet();
-        long session = link.session();
-        Timestamp at = options.trustedSnapshot() == null ? floor.get() : null;
-        Began b = link.ask(session, Began.class, within, id -> Specs.begin(id, within, txn, options, at));
-        return new ClientTxn(this, txn, Specs.timestamp(b.snapshot()), session);
+        long until = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(within);
+        while (true) {
+            long txn = txns.incrementAndGet();
+            long session = link.session();
+            Timestamp at = options.trustedSnapshot() == null ? floor.get() : null;
+            var began = link.send(session, id -> Specs.begin(id, within, txn, options, at));
+            try {
+                Began b = ClientLink.await(Began.class, Math.max(1, (until - System.nanoTime()) / 1_000_000), began);
+                return new ClientTxn(this, txn, Specs.timestamp(b.snapshot()), session);
+            } catch (SessionLost e) {
+                // Nothing was open in it yet, so it is begun in the new one.
+                if (System.nanoTime() >= until) {
+                    throw e;
+                }
+            } catch (EngineException e) {
+                if (!began.isDone()) {
+                    link.forsake(began, txn);
+                }
+                throw e;
+            }
+        }
+    }
+
+    @Override
+    public <T> T run(dev.vexelray.knowledge.api.RunOptions options, java.util.function.Function<Txn, T> work) {
+        return dev.vexelray.knowledge.api.Attempts.run(this, options, this::newKey, work);
+    }
+
+    @Override
+    public Optional<Outcome> settle(byte[] key) {
+        if (key == null || key.length == 0) {
+            throw new EngineException("only a commit with an idempotency key can be settled");
+        }
+        try {
+            return Optional.of(saw(Specs.outcome(link.ask(Ended.class, within,
+                    id -> new dev.vexelray.knowledge.wire.Settle(id, within, key)).outcome())));
+        } catch (SessionLost notApplied) {
+            return Optional.empty();        // what a key decided as not applied is answered with
+        }
     }
 
     @Override

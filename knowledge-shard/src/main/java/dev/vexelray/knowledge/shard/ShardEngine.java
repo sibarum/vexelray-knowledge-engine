@@ -192,6 +192,22 @@ public final class ShardEngine implements Engine {
         };
     }
 
+    @Override
+    public <T> T run(dev.vexelray.knowledge.api.RunOptions options, java.util.function.Function<Txn, T> work) {
+        return dev.vexelray.knowledge.api.Attempts.run(this, options,
+                () -> dev.vexelray.knowledge.auth.Crypto.secretEntropy().bytes(16), work);
+    }
+
+    /** The number {@code t}, one of a shard's engine's, has in {@code priorities()}, or -1 if it has none. */
+    public static long priority(Txn t) {
+        return t instanceof QueryTxn q ? q.priority() : Shard.priority(t);
+    }
+
+    @Override
+    public Optional<Outcome> settle(byte[] key) {
+        return shard.settled(key, role);
+    }
+
     /** The replicas as the one that {@code r} is of knows them: if it does not lead, it knows only itself. */
     static List<dev.vexelray.knowledge.api.ReplicaInfo> replicas(dev.vexelray.knowledge.txn.Replication r) {
         List<dev.vexelray.knowledge.api.ReplicaInfo> all = new java.util.ArrayList<>();

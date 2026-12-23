@@ -164,7 +164,8 @@ public final class ClientHost implements Hosts.Host {
      * address, or one that leads there, as a relay's does. Given the same address, the client connects where the
      * server's accept end says it listens, so {@code tcp:<host>:0} is the port the system picked.
      */
-    static Linked open(FileIO io, ShardSettings settings, String accept, String connect) throws IOException {
+    static Linked open(FileIO io, ShardSettings settings, String accept, String connect, String... more)
+            throws IOException {
         SuiteShardWiring server = new SuiteShardWiring();
         String key = SuiteStarter.hand(io, settings);
         Runtimes.Running s;
@@ -172,6 +173,7 @@ public final class ClientHost implements Hosts.Host {
             List<String> args = new java.util.ArrayList<>(List.of("--suite.shard=" + key,
                     "--accept.clients.address=" + accept));
             args.addAll(initAdmin());
+            args.addAll(List.of(more));
             s = Runtimes.of(server).hearing(Listening.TOPIC, LinkState.TOPIC).launch(args.toArray(String[]::new));
         } finally {
             SuiteStarter.forget(key);

@@ -54,6 +54,11 @@ final class QueryTxn implements Txn {
         this.sink = sink;
     }
 
+    /** The number of the priority transaction it is, or -1. */
+    long priority() {
+        return Shard.priority(txn);
+    }
+
     /** A query run, with its audit record, which has gone to the sink. */
     private record Ran(Executor.Output out, QueryReads reads, AuditRecord audit) {
     }

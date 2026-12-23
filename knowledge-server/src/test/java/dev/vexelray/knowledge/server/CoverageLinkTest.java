@@ -81,7 +81,7 @@ final class CoverageLinkTest {
         int port = ClientHost.freePort();
         try (Relay relay = new Relay(port)) {
             ClientHost.Linked l = ClientHost.open(new DirectoryFileIO(dir), ShardSettings.defaults(),
-                    "tcp:127.0.0.1:" + port, relay.address());
+                    "tcp:127.0.0.1:" + port, relay.address(), "--knowledge.session.resume=0s");
             Shard shard = l.server().shard();
             try (ClientEngine e = l.engine()) {
                 notes(e);
@@ -90,12 +90,15 @@ final class CoverageLinkTest {
                         e.begin(TxnOptions.snapshot().covering(N1)));
                 PriorityLinkTest.until(() -> shard.coverageWaits() == 1, "the begin waits");
                 assertFalse(begin.isDone());
+                relay.refusing = true;
                 relay.cut();
-                assertTrue(assertThrows(Exception.class, () -> begin.get(30, TimeUnit.SECONDS)).getMessage()
-                        .contains("link lost"));
                 PriorityLinkTest.until(() -> shard.coverageWaits() == 0, "it ended with its link");
+                relay.refusing = false;
+                PriorityLinkTest.until(() -> shard.coverageWaits() == 1, "the client asks again in its new session");
+                assertFalse(begin.isDone());
                 embedAll(e, 1);
-                PriorityLinkTest.until(() -> shard.openTransactions() == 0, "and never began");
+                begin.get(30, TimeUnit.SECONDS).close();
+                PriorityLinkTest.until(() -> shard.openTransactions() == 0, "it began once");
                 e.begin(TxnOptions.snapshot().covering(N1)).close();
             }
         }

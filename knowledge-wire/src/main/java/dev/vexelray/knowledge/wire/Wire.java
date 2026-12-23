@@ -40,7 +40,7 @@ public final class Wire {
             Abandon.class, Alter.class, Register.class, Describe.class, Ids.class, Subscribe.class, Unsubscribe.class,
             Stream.class, Reparent.class, Snapshot.class, Settle.class, Hello.class, Proof.class, Secure.class,
             Inspect.class, ReadAudit.class, Priorities.class, EndPriority.class, TakeWork.class, AskCoverage.class,
-            AskReplicas.class);
+            AskReplicas.class, Received.class, Leave.class);
 
     /** What a server sends: replies, each naming its request, and feed records. FULL (C-15). */
     public static final List<Class<? extends Record>> DOWN = List.of(Challenge.class, Welcome.class, Done.class,
@@ -58,6 +58,32 @@ public final class Wire {
             PeerStandNow.class, PeerOffer.class, PeerAskPiece.class, PeerPiece.class, PeerPing.class, PeerPong.class);
 
     private Wire() {
+    }
+
+    /** What a reply without rows is counted as by {@link #weight}. */
+    public static final int SMALL = 64;
+
+    /** About how many bytes a reply holds: its rows, which are all that can make one large. For what is kept. */
+    public static long weight(Record reply) {
+        return SMALL + switch (reply) {
+            case Page p -> weight(p.rows()) + weight(p.fetchedRows());
+            case Got g -> weight(g.row());
+            case WorkList w -> w.work().stream().mapToLong(x -> weight(x.sources())).sum();
+            case Audited a -> (long) SMALL * a.events().size();
+            default -> 0;
+        };
+    }
+
+    private static long weight(List<RowBytes> rows) {
+        long n = 0;
+        for (RowBytes r : rows) {
+            n += weight(r);
+        }
+        return n;
+    }
+
+    private static long weight(RowBytes row) {
+        return row == null ? 0 : row.types().length + row.row().length;
     }
 
     /**

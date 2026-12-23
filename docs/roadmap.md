@@ -25,8 +25,8 @@ throughout, and switched on afterwards.
 ## Next: distribution
 
 M8 is planned as [slice 7](plans/slice-7-replication.md), drafted 2026-12-22. Its decisions are ruled, and its proof,
-file formats and replication core are done, and three servers replicate and fail over (W5). Clients do not find the new
-leader by themselves yet (W7).
+file formats and replication core are done, three servers replicate and fail over, and a session outlives a dropped link
+(W6). Clients do not find the new leader by themselves yet (W7).
 
 | # | Milestone | What |
 |---|---|---|

@@ -141,6 +141,10 @@ final class ClientTxn implements Txn {
                         case WriteRefused w -> new WriteRefused(p.what() + " failed", w.outcome());
                         case dev.vexelray.knowledge.api.security.AccessDenied d ->
                                 new dev.vexelray.knowledge.api.security.AccessDenied(why);
+                        case dev.vexelray.knowledge.api.SessionLost s ->
+                                new dev.vexelray.knowledge.api.SessionLost(why);
+                        case dev.vexelray.knowledge.api.NotLeader n ->
+                                new dev.vexelray.knowledge.api.NotLeader(why, n.inDoubt());
                         default -> new EngineException(why);
                     };
                     first.initCause(e);

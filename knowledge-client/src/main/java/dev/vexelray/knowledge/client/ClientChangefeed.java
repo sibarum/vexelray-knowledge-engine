@@ -65,17 +65,29 @@ final class ClientChangefeed implements Changefeed {
         this.engine = engine;
         this.tables = List.copyOf(options.tables());
         this.inSnapshot = options.snapshot();
-        long no = engine.nextFeed();
-        synchronized (lock) {
-            feed = no;
-        }
-        engine.link.feeds.put(no, this);
-        Began b;
-        try {
-            b = subscribe(no, options.from(), options.snapshot());
-        } catch (RuntimeException e) {
-            engine.link.feeds.remove(no);
-            throw e;
+        long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(engine.within);
+        Began b = null;
+        while (b == null) {
+            long no = engine.nextFeed();
+            synchronized (lock) {
+                feed = no;
+                seq = 1;
+                behind = false;
+                queue.clear();
+                rows = 0;
+                received = null;
+                inSnapshot = options.snapshot();
+            }
+            engine.link.feeds.put(no, this);
+            try {
+                b = subscribe(no, options.from(), options.snapshot());
+            } catch (RuntimeException e) {
+                engine.link.feeds.remove(no);
+                // The link dropped before it was told where it starts, so it starts afresh once the link is back.
+                if (!ClientLink.FEED_LOST.equals(e.getMessage()) || System.nanoTime() >= until) {
+                    throw e;
+                }
+            }
         }
         Timestamp start = Specs.timestamp(b.snapshot());
         synchronized (lock) {

@@ -19,7 +19,7 @@ JPA rather than JDBC, builds natively with no reflection, and runs embedded, as 
   or asynchronous commits.
 - **Secured by row.** Roles, grants and row policies hold for queries, graph hops and vector search alike.
 - **Embedded or remote, same API.** `KnowledgeEmbedded.start(dir)` or `KnowledgeClient.connect(address, credentials)`. A
-  lost link loses nothing.
+  dropped link is a pause: open transactions go on once it is back.
 - **Streams.** Changefeeds with watermarks, and pipelined micro-commits for bulk and sync-heavy work.
 - **Native-image first.** Every deployable builds with GraalVM `native-image` and empty reachability config.
 - **Proved, then built.** The commit protocol is modelled and proved in Lean 4, and the Java is tested against the model.

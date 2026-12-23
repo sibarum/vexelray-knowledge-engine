@@ -205,7 +205,16 @@ final class FormTest {
             r.stop(down);
             assertTrue(r.launch(down).started());
             long until = System.nanoTime() + 10_000_000_000L;
+            int copies = 1;
             while (r.shard(down).replication().applied() < r.shard(leader).replication().applied()) {
+                // With so short a log, the leader may drop more of it before the first copy is in use: then it is sent
+                // another, and is started again once more, as its server would.
+                if (log.records().stream().filter(e -> e.message().contains("has taken the place of this one's store"))
+                        .count() > copies) {
+                    copies++;
+                    r.stop(down);
+                    assertTrue(r.launch(down).started());
+                }
                 assertTrue(System.nanoTime() < until, r.shard(down).replication() + " of "
                         + r.shard(leader).replication());
                 Thread.sleep(5);

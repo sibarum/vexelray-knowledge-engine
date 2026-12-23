@@ -63,6 +63,8 @@ public final class Requests {
             Map.entry(Snapshot.class, "its own transaction"),
             Map.entry(Commit.class, "its own transaction; each write was checked as made"),
             Map.entry(Abandon.class, "its own transaction"),
+            Map.entry(dev.vexelray.knowledge.wire.Received.class, "its own session"),
+            Map.entry(dev.vexelray.knowledge.wire.Leave.class, "its own session"),
             Map.entry(Settle.class, "a key its role committed under (A-17, W5)"),
             Map.entry(Get.class, "SELECT on every column of the table, and row security (the transaction)"),
             Map.entry(Scan.class, "SELECT on every column of the table, and row security (the transaction)"),
